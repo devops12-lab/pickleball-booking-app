@@ -238,19 +238,36 @@ Middleware: `auth:sanctum`, `account.active`, `role:system-admin`, `throttle:api
 | `PATCH` | `/api/v1/admin/subscription-plans/{code}` | Update plan limits and pricing |
 | `DELETE`| `/api/v1/admin/subscription-plans/{code}` | Delete a subscription plan |
 
+### Platform Payment Methods (`/api/v1/admin/payment-methods/*`)
+Middleware: `auth:sanctum`, `account.active`, `role:system-admin`, `throttle:api`
+
+Payment methods that owners use to pay subscription invoices. Only system admins can manage these.
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/admin/payment-methods` | List all platform payment methods |
+| `POST` | `/api/v1/admin/payment-methods` | Create a platform payment method (supports QR image upload) |
+| `GET` | `/api/v1/admin/payment-methods/{paymentMethod}` | View payment method details |
+| `PATCH` | `/api/v1/admin/payment-methods/{paymentMethod}` | Update a payment method |
+| `DELETE`| `/api/v1/admin/payment-methods/{paymentMethod}` | Delete a payment method |
+
+Accepted `type` values: `cash`, `gcash`, `maya`, `qrph`, `bank_transfer`, `other`.
+
 ### Billing & Revenue (`/api/v1/admin/*`)
 Middleware: `auth:sanctum`, `account.active`, `role:system-admin`, `throttle:api`
+
+List endpoints support pagination with `per_page` (default 25) and return paginated responses.
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/api/v1/admin/plans` | List compat billing plans |
 | `POST` | `/api/v1/admin/plans` | Create a compat billing plan |
 | `PATCH` | `/api/v1/admin/plans/{code}` | Update a compat billing plan |
-| `GET` | `/api/v1/admin/subscriptions` | List tenant subscriptions |
+| `GET` | `/api/v1/admin/subscriptions` | List tenant subscriptions (paginated, filterable by `q`, `status`) |
 | `GET` | `/api/v1/admin/subscriptions/{subscription}` | View subscription details |
 | `POST` | `/api/v1/admin/subscriptions/{subscription}/extend-trial` | Extend a subscription trial period |
 | `POST` | `/api/v1/admin/subscriptions/{subscription}/change-plan` | Change a subscription's plan |
-| `GET` | `/api/v1/admin/invoices` | List all invoices |
+| `GET` | `/api/v1/admin/invoices` | List all invoices (paginated, filterable by `q`, `status`) |
 | `POST` | `/api/v1/admin/invoices/{invoice}/mark-paid` | Mark an invoice as paid |
 | `POST` | `/api/v1/admin/invoices/{invoice}/void` | Void an invoice |
 | `GET` | `/api/v1/admin/revenue` | Platform revenue summary |
@@ -263,7 +280,7 @@ Middleware: `auth:sanctum`, `account.active`, `role:system-admin`, `throttle:api
 | `GET` | `/api/v1/admin/disputes` | List disputed match results |
 | `POST` | `/api/v1/admin/matches/{match}/resolve` | Resolve a disputed match |
 | `POST` | `/api/v1/admin/matches/{match}/reverse` | Reverse a match result |
-| `GET` | `/api/v1/admin/ratings` | View player rating list |
+| `GET` | `/api/v1/admin/ratings` | View player rating list (paginated, filterable by `q`) |
 | `GET` | `/api/v1/admin/ratings/adjustments` | View manual rating adjustments |
 | `POST` | `/api/v1/admin/ratings/adjust` | Apply a manual rating correction |
 | `GET` | `/api/v1/admin/rating-rules` | View ELO rating rules |
@@ -274,10 +291,10 @@ Middleware: `auth:sanctum`, `account.active`, `role:system-admin`, `throttle:api
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/admin/venues` | List all venues |
+| `GET` | `/api/v1/admin/venues` | List all venues (paginated, filterable by `q`, `status`) |
 | `GET` | `/api/v1/admin/venues/{venue}` | View venue details |
 | `POST` | `/api/v1/admin/venues/{venue}/decision` | Approve or reject a venue |
-| `GET` | `/api/v1/admin/clubs` | List all clubs |
+| `GET` | `/api/v1/admin/clubs` | List all clubs (paginated, filterable by `q`, `status`) |
 | `GET` | `/api/v1/admin/clubs/{club}` | View club details |
 | `POST` | `/api/v1/admin/clubs` | Create a club (admin) |
 | `PATCH` | `/api/v1/admin/clubs/{club}/admin` | Update a club (admin) |
@@ -289,7 +306,7 @@ Middleware: `auth:sanctum`, `account.active`, `role:system-admin`, `throttle:api
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/admin/users` | List all users with filters |
+| `GET` | `/api/v1/admin/users` | List all users (paginated, filterable by `q`, `role`, `status`) |
 | `GET` | `/api/v1/admin/users/{user}` | View user details |
 | `PATCH` | `/api/v1/admin/users/{user}/status` | Update user account status |
 | `POST` | `/api/v1/admin/users/{user}/password-reset` | Send password reset email to user |
@@ -446,6 +463,7 @@ Middleware: `auth:sanctum`, `account.active`, `tenant.context`, `tenant.access`,
 | `POST` | `/api/v1/owners/subscription/downgrade` | Downgrade to a lower plan |
 | `POST` | `/api/v1/owners/subscription/cancel` | Cancel subscription |
 | `GET` | `/api/v1/owners/subscription/invoices` | View billing history |
+| `GET` | `/api/v1/owners/subscription/payment-methods` | View active platform payment methods for paying invoices |
 | `GET` | `/api/v1/owners/subscription/usage` | View resource usage vs limits |
 
 ### Advertisement Requests (`/api/v1/owners/advertisement-requests/*`)

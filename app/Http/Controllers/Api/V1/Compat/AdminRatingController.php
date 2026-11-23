@@ -31,57 +31,48 @@ class AdminRatingController extends Controller
 
         $q = strtolower(trim((string) $request->query('q', '')));
         $rules = RatingRules::current();
-        $profiles = PlayerProfile::query()
-            ->with('user')
-            ->whereHas('user', function ($query) use ($q): void {
-                if ($q !== '') {
-                    $query->where(function ($inner) use ($q): void {
-                        $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                            ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
-                    });
-                }
+        $perPage = (int) $request->query('per_page', 50);
+
+        $paginated = PlayerProfile::query()
+            ->with(['user', 'statistic'])
+            ->whereHas('user')
+            ->when($q !== '', function ($builder) use ($q): void {
+                $builder->whereHas('user', function ($inner) use ($q): void {
+                    $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
+                        ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
+                });
             })
-            ->get();
+            ->paginate($perPage);
 
-        $stats = PlayerStatistic::query()
-            ->whereIn('user_id', $profiles->pluck('user_id'))
-            ->get()
-            ->keyBy('user_id');
+        $geoChains = GeoLocation::chains($paginated->getCollection()->pluck('barangay_id')->all());
 
-        $filtered = $profiles->filter(fn (PlayerProfile $profile): bool => $profile->user !== null);
-        $geoChains = GeoLocation::chains($filtered->pluck('barangay_id')->all());
-
-        $rows = $filtered
-            ->map(function (PlayerProfile $profile) use ($stats, $rules, $geoChains): array {
-                $stat = $stats->get($profile->user_id);
-                $side = function (string $type) use ($stat, $rules): array {
-                    $rating = (int) round((float) ($stat?->{$type.'_rating'} ?? $stat?->current_rating ?? $rules['initial']));
-                    $games = (int) ($stat?->{$type.'_matches'} ?? 0);
-
-                    return [
-                        'rating' => $rating,
-                        'games' => $games,
-                        'provisional' => $games < $rules['provisional_matches'],
-                    ];
-                };
-                $chain = $geoChains[$profile->barangay_id] ?? null;
+        $paginated->getCollection()->transform(function (PlayerProfile $profile) use ($rules, $geoChains): array {
+            $stat = $profile->statistic;
+            $side = function (string $type) use ($stat, $rules): array {
+                $rating = (int) round((float) ($stat?->{$type.'_rating'} ?? $stat?->current_rating ?? $rules['initial']));
+                $games = (int) ($stat?->{$type.'_matches'} ?? 0);
 
                 return [
-                    'player' => [
-                        'id' => (string) $profile->user_id,
-                        'name' => (string) ($profile->display_name ?: $profile->user?->name),
-                        'email' => (string) ($profile->user?->email ?? ''),
-                        'city' => $chain === null ? null : (string) $chain['city']->name,
-                    ],
-                    'singles' => $side('singles'),
-                    'doubles' => $side('doubles'),
+                    'rating' => $rating,
+                    'games' => $games,
+                    'provisional' => $games < $rules['provisional_matches'],
                 ];
-            })
-            ->sortByDesc(fn (array $row): int => $row['doubles']['rating'])
-            ->take(50)
-            ->values();
+            };
+            $chain = $geoChains[$profile->barangay_id] ?? null;
 
-        return $this->successResponse(data: $rows->all());
+            return [
+                'player' => [
+                    'id' => (string) $profile->user_id,
+                    'name' => (string) ($profile->display_name ?: $profile->user?->name),
+                    'email' => (string) ($profile->user?->email ?? ''),
+                    'city' => $chain === null ? null : (string) $chain['city']->name,
+                ],
+                'singles' => $side('singles'),
+                'doubles' => $side('doubles'),
+            ];
+        });
+
+        return $this->successResponse(data: $paginated);
     }
 
     public function adjustments(): JsonResponse

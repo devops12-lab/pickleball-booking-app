@@ -19,6 +19,9 @@ sources:
   - database/migrations/2026_11_05_110000_create_user_auth_providers_table.php
   - database/migrations/2026_11_05_110001_create_staff_invitations_table.php
   - database/migrations/2026_11_05_110002_add_mfa_fields_to_users_table.php
+  - database/migrations/2026_11_16_000004_subscription_entitlements_and_billing.php
+  - database/migrations/2026_11_23_000001_create_platform_payment_methods_table.php
+  - database/migrations/2026_11_23_000002_add_missing_indexes.php
   - app/Models/User.php
   - app/Models/Tenant.php
 ---
@@ -43,6 +46,7 @@ erDiagram
     TENANTS ||--o{ TENANT_SUBSCRIPTIONS : "subscribes"
     SUBSCRIPTION_PLANS ||--o{ TENANT_SUBSCRIPTIONS : "plan"
     TENANT_SUBSCRIPTIONS ||--o{ SUBSCRIPTION_INVOICES : "billed"
+    PLATFORM_PAYMENT_METHODS ||--|| PLATFORM_PAYMENT_METHODS : "subscription billing channels"
     TENANTS ||--o{ FACILITIES : "owns"
     FACILITIES ||--o{ COURTS : "has"
     COURTS ||--o{ COURT_OPERATING_HOURS : "weekly hours"
@@ -78,7 +82,7 @@ erDiagram
 | --- | --- | --- |
 | Identity | `users`, `user_auth_providers`, `password_reset_tokens`, `personal_access_tokens`, `sessions` | `users.email` unique; providers unique on (`provider`, `provider_user_id`) and (`user_id`, `provider`) |
 | Tenancy and RBAC | `tenants`, `roles`, `permissions`, `role_permissions`, `tenant_users`, `user_permissions`, `staff_invitations` | `tenants.slug`, `roles.name`, `permissions.name` unique; `tenant_users` unique on (`tenant_id`, `user_id`), so a user has one role per tenant; invitation `token` unique |
-| SaaS | `subscription_plans`, `tenant_subscriptions`, `subscription_invoices`, `platform_settings` | plan `slug`, `invoice_number` and setting `key` unique |
+| SaaS | `subscription_plans`, `tenant_subscriptions`, `subscription_invoices`, `platform_settings`, `platform_payment_methods` | plan `slug`, `invoice_number` and setting `key` unique; `platform_payment_methods.is_active` indexed |
 | Facilities | `facilities`, `courts`, `court_operating_hours`, `court_blocked_schedules` | facility unique on (`tenant_id`, `slug`); one operating-hours row per court and weekday |
 | Bookings | `bookings`, `booking_participants`, `booking_status_histories` | `booking_reference` unique; index on (`court_id`, `starts_at`, `ends_at`) for overlap checks |
 | Payments | `payments`, `payment_verifications`, `refunds`, `payment_methods` | `transaction_reference` unique |
@@ -111,3 +115,16 @@ There are **no soft deletes**. Deletes are permanent and follow these foreign ke
 - Deleting a court through `DELETE /owners/courts/{court}` permanently removes its booking history. The related payments stay but lose their `booking_id`.
 - Deleting a user removes financial records they created or verified (`payments`, `payment_verifications`, `refunds`).
 - Status columns are plain strings with no database enum or check constraint. Allowed values are only documented in migration comments, and code uses some values that differ from older docs (for example `pending`, not `pending_payment`).
+
+## Performance indexes
+
+Beyond the standard foreign key indexes, the following additional indexes exist for query performance:
+
+| Table | Column(s) | Purpose |
+| --- | --- | --- |
+| `users` | `email_verified_at` | Filter verified/unverified users |
+| `sessions` | `ip_address` | Admin user searches by IP |
+| `tournament_categories` | `division`, `skill_level` | Filter tournament categories |
+| `subscription_invoices` | `due_at`, `paid_at` | Renewal and billing queries |
+| `tenant_subscriptions` | `(tenant_id, status)`, `(current_period_end, status)` | Subscription lifecycle commands |
+| `platform_payment_methods` | `is_active` | Active payment method lookups |

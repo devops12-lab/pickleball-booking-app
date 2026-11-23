@@ -13,7 +13,8 @@
       "mcp__claude_ai_Claude_Docs__update",
       "Bash(xargs grep:*)",
       "Bash(npm run:*)",
-      "Bash(find:*)"
+      "Bash(find:*)",
+      "Bash(grep -v \"^$\")"
     ]
   },
   "enableAllProjectMcpServers": true,

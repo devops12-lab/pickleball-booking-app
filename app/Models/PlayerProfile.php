@@ -5,6 +5,7 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class PlayerProfile extends Model
 {
@@ -45,5 +46,10 @@ class PlayerProfile extends Model
     public function barangay(): BelongsTo
     {
         return $this->belongsTo(GeoLocation::class, 'barangay_id');
+    }
+
+    public function statistic(): HasOne
+    {
+        return $this->hasOne(PlayerStatistic::class, 'user_id', 'user_id');
     }
 }

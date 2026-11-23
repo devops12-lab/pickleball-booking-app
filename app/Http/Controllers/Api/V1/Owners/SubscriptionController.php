@@ -8,7 +8,9 @@ use App\Http\Requests\Subscriptions\ChangeIntervalRequest;
 use App\Http\Requests\Subscriptions\DowngradePlanRequest;
 use App\Http\Requests\Subscriptions\SubscribeRequest;
 use App\Http\Requests\Subscriptions\UpgradePlanRequest;
+use App\Http\Resources\PlatformPaymentMethodResource;
 use App\Http\Traits\ApiResponse;
+use App\Models\PlatformPaymentMethod;
 use App\Models\SubscriptionInvoice;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
@@ -289,6 +291,23 @@ class SubscriptionController extends Controller
         return $this->successResponse(
             data: $this->entitlements->usage($this->tenant()),
             message: 'Usage retrieved.'
+        );
+    }
+
+    /**
+     * Active platform payment methods owners can use to pay subscription invoices.
+     */
+    public function paymentMethods(): JsonResponse
+    {
+        $methods = PlatformPaymentMethod::query()
+            ->where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get();
+
+        return $this->successResponse(
+            data: PlatformPaymentMethodResource::collection($methods),
+            message: 'Subscription payment methods retrieved.'
         );
     }
 

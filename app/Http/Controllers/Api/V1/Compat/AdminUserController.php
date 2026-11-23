@@ -38,42 +38,39 @@ class AdminUserController extends Controller
         $status = trim((string) $request->query('status', ''));
         $digits = $this->phoneDigits($q);
 
-        $rows = User::query()
+        $query = User::query()
             ->with([
                 'tenantUsers.role', 'tenantUsers.tenant', 'clubMemberships.club',
                 'playerProfile', 'suspensions',
             ])
-            ->get()
-            ->map(fn (User $user): array => AdminView::userRow($user))
-            ->filter(function (array $row) use ($q, $role, $status, $digits): bool {
-                if ($role !== '' && ! in_array($role, $row['roles'], true)) {
-                    return false;
-                }
+            ->when($q !== '', function ($builder) use ($q, $digits): void {
+                $builder->where(function ($inner) use ($q, $digits): void {
+                    $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
+                        ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
 
-                if ($status !== '' && $row['status'] !== $status) {
-                    return false;
-                }
-
-                if ($q === '') {
-                    return true;
-                }
-
-                if (str_contains(mb_strtolower($row['name']), $q) || str_contains($row['email'], $q)) {
-                    return true;
-                }
-
-                return $digits !== null
-                    && $row['phone'] !== null
-                    && str_contains($this->phoneDigits((string) $row['phone']) ?? '', $digits);
+                    if ($digits !== null) {
+                        $inner->orWhere('phone', 'LIKE', '%'.$digits.'%');
+                    }
+                });
             })
-            ->values()
-            ->all();
+            ->when($status !== '', function ($builder) use ($status): void {
+                $builder->where('account_status', $status);
+            })
+            ->when($role !== '', function ($builder) use ($role): void {
+                $builder->whereHas('tenantUsers.role', fn ($r) => $r->where('name', $role));
+            })
+            ->orderByRaw("CASE WHEN account_status = 'suspended' THEN 0 ELSE 1 END")
+            ->orderBy('name');
 
-        usort($rows, fn (array $a, array $b): int => (
-            (int) ($b['status'] === 'suspended') - (int) ($a['status'] === 'suspended')
-        ) ?: strcasecmp($a['name'], $b['name']));
+        $paginated = $query->paginate(
+            perPage: (int) $request->query('per_page', 25),
+        );
 
-        return $this->successResponse(data: $rows);
+        $paginated->getCollection()->transform(
+            fn (User $user): array => AdminView::userRow($user),
+        );
+
+        return $this->successResponse(data: $paginated);
     }
 
     public function show(User $user): JsonResponse

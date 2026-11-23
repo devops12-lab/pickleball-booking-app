@@ -1,13 +1,16 @@
 ---
 title: Background jobs, events and notifications
 category: Background jobs & notifications
-status: Planned
+status: Partially Implemented
 order: 10
-summary: The queue, cache and session infrastructure that exists, and the jobs, events, mail and notifications that do not exist yet.
+summary: The queue, cache and session infrastructure, subscription lifecycle scheduled commands, and the jobs, events, mail and notifications that do not exist yet.
 sources:
   - database/migrations/0001_01_01_000001_create_cache_table.php
   - database/migrations/0001_01_01_000002_create_jobs_table.php
   - routes/console.php
+  - app/Console/Commands/GenerateRenewalInvoicesCommand.php
+  - app/Console/Commands/ProcessExpiredSubscriptionsCommand.php
+  - app/Console/Commands/ProcessPendingDowngradesCommand.php
 ---
 
 # Background jobs, events and notifications
@@ -17,6 +20,16 @@ sources:
 - The `jobs`, `job_batches` and `failed_jobs` tables, and `.env.example` sets `QUEUE_CONNECTION=database`.
 - The `cache` and `cache_locks` tables for the database cache store, and the `sessions` table for database sessions.
 - One scheduled task in `routes/console.php`: `sanctum:prune-expired --hours=24` runs daily. Because `sanctum.expiration` is not set, it only removes tokens that were given their own `expires_at`; normal login tokens never expire and are not pruned. The scheduler only runs if `php artisan schedule:run` is triggered by cron or `schedule:work`.
+
+### Subscription scheduled commands
+
+Three Artisan commands handle subscription lifecycle processing:
+
+| Command | Description | Error handling |
+| --- | --- | --- |
+| `subscriptions:generate-renewals` | Creates renewal invoices (sequential `INV-YYYYMMDD-NNNN` format) for subscriptions ending within 7 days. Each invoice is created inside a `DB::transaction`. | Per-record try/catch with `Log::error`; one failure does not halt others. |
+| `subscriptions:process-expiration` | Moves `past_due` subscriptions to `expired` after a 7-day grace period, and expires `cancelled` subscriptions past their period end. | Outer try/catch with `Log::error`. |
+| `subscriptions:process-downgrades` | Applies pending plan or billing interval changes at the end of the billing period. Subscription and tenant updates are wrapped in `DB::transaction`. | Per-record try/catch with `Log::error`; one failure does not halt others. |
 
 ## What does not exist
 

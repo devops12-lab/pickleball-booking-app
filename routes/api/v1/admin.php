@@ -8,6 +8,7 @@ use App\Http\Controllers\Api\V1\Admin\ClubController as AdminClubController;
 use App\Http\Controllers\Api\V1\Admin\DatabaseBackupController;
 use App\Http\Controllers\Api\V1\Admin\DatabaseBackupLogController;
 use App\Http\Controllers\Api\V1\Admin\DatabaseBackupScheduleController;
+use App\Http\Controllers\Api\V1\Admin\PlatformPaymentMethodController;
 use App\Http\Controllers\Api\V1\Admin\SubscriptionController;
 use App\Http\Controllers\Api\V1\Admin\TenantController;
 use App\Http\Controllers\Api\V1\Auth\AdminAuthController;
@@ -100,6 +101,20 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throt
     Route::get('/subscription-plans/{code}', [SubscriptionController::class, 'showPlan'])->name('subscriptions.plans.show');
     Route::patch('/subscription-plans/{code}', [SubscriptionController::class, 'updatePlan'])->name('subscriptions.plans.update');
     Route::delete('/subscription-plans/{code}', [SubscriptionController::class, 'destroyPlan'])->name('subscriptions.plans.destroy');
+
+    /*
+    |--------------------------------------------------------------------------
+    | Platform Payment Methods (/api/v1/admin/payment-methods)
+    |--------------------------------------------------------------------------
+    | Payment channels owners use to pay subscription invoices.
+    */
+    Route::prefix('payment-methods')->name('payment_methods.')->group(function (): void {
+        Route::get('/', [PlatformPaymentMethodController::class, 'index'])->name('index');
+        Route::post('/', [PlatformPaymentMethodController::class, 'store'])->middleware('throttle:resource-creation')->name('store');
+        Route::get('/{paymentMethod}', [PlatformPaymentMethodController::class, 'show'])->whereNumber('paymentMethod')->name('show');
+        Route::patch('/{paymentMethod}', [PlatformPaymentMethodController::class, 'update'])->whereNumber('paymentMethod')->name('update');
+        Route::delete('/{paymentMethod}', [PlatformPaymentMethodController::class, 'destroy'])->whereNumber('paymentMethod')->name('destroy');
+    });
 
     Route::get('/analytics', [AnalyticsController::class, 'analytics'])->name('analytics');
 

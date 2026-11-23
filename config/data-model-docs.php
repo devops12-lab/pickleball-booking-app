@@ -74,7 +74,7 @@ return [
         ],
         'Subscriptions & Billing' => [
             'subscription_plans', 'tenant_subscriptions', 'subscription_invoices',
-            'platform_settings',
+            'platform_settings', 'platform_payment_methods',
         ],
         'Facilities & Courts' => [
             'facilities', 'courts', 'court_operating_hours', 'court_blocked_schedules',

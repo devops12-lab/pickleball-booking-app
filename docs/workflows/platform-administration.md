@@ -10,11 +10,18 @@ sources:
   - app/Http/Controllers/Api/V1/Admin/SubscriptionController.php
   - app/Http/Controllers/Api/V1/Admin/AnalyticsController.php
   - app/Http/Controllers/Api/V1/Admin/DashboardController.php
+  - app/Http/Controllers/Api/V1/Admin/PlatformPaymentMethodController.php
+  - app/Http/Controllers/Api/V1/Admin/AdminSettingsController.php
+  - app/Http/Controllers/Api/V1/Compat/AdminUserController.php
+  - app/Http/Controllers/Api/V1/Compat/AdminOrgController.php
+  - app/Http/Controllers/Api/V1/Compat/AdminBillingController.php
+  - app/Http/Controllers/Api/V1/Compat/AdminRatingController.php
   - app/Http/Requests/Admin/StoreTenantRequest.php
   - app/Http/Requests/Admin/UpdateTenantStatusRequest.php
   - app/Http/Requests/Admin/StoreSubscriptionPlanRequest.php
   - app/Http/Middleware/IdentifyTenant.php
   - app/Models/Tenant.php
+  - app/Models/PlatformPaymentMethod.php
 ---
 
 # Platform administration
@@ -35,6 +42,14 @@ All admin business routes use `auth:sanctum`, `account.active`, `role:system-adm
 | `GET /admin/analytics` | User growth per day. |
 | `GET /admin/audit-logs` | Paginated audit logs with the acting user. |
 | `GET /admin/settings` | All rows of `platform_settings`. |
+| `GET /admin/payment-methods` | List platform payment methods for subscription billing. |
+| `POST /admin/payment-methods` | Create a platform payment method (cash, gcash, maya, qrph, bank_transfer, other). |
+| `PATCH /admin/payment-methods/{id}` | Update a platform payment method. |
+| `DELETE /admin/payment-methods/{id}` | Delete a platform payment method. |
+
+### Pagination
+
+The SPA compatibility admin endpoints (`/admin/users`, `/admin/venues`, `/admin/clubs`, `/admin/subscriptions`, `/admin/invoices`, `/admin/ratings`) return paginated responses. All accept `per_page` (default 25) and standard page parameters. Filtering is performed at the SQL level with `WHERE`/`whereHas` clauses instead of loading all rows into memory.
 
 ## Tenant status and facility access
 
@@ -50,7 +65,5 @@ flowchart LR
 
 ## Not implemented
 
-- Subscription billing: `tenant_subscriptions` and `subscription_invoices` are read but never created or charged.
-- Plan limits (`max_courts`, `max_staff`) are not enforced.
-- Editing platform settings (read only).
-- Audit logging of admin actions: changing a tenant's status or creating plans is not audit-logged.
+- Online payment gateway integration (GCash, Maya, Stripe webhooks) — invoices are manually marked as paid by admins.
+- Automated email notifications when invoices are issued or subscriptions expire.

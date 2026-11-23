@@ -6,16 +6,22 @@ order: 30
 summary: How facility owners subscribe to plans, change billing intervals, upgrade or downgrade, cancel, and how subscription entitlements enforce resource limits.
 sources:
   - app/Http/Controllers/Api/V1/Owners/SubscriptionController.php
+  - app/Http/Controllers/Api/V1/Admin/PlatformPaymentMethodController.php
   - app/Services/SubscriptionEntitlementService.php
   - app/Models/SubscriptionPlan.php
   - app/Models/TenantSubscription.php
+  - app/Models/PlatformPaymentMethod.php
   - app/Exceptions/SubscriptionLimitExceededException.php
   - app/Http/Requests/Subscriptions/SubscribeRequest.php
   - app/Http/Requests/Subscriptions/ChangeIntervalRequest.php
   - app/Http/Requests/Subscriptions/UpgradePlanRequest.php
   - app/Http/Requests/Subscriptions/DowngradePlanRequest.php
   - app/Http/Requests/Subscriptions/CancelSubscriptionRequest.php
+  - app/Console/Commands/GenerateRenewalInvoicesCommand.php
+  - app/Console/Commands/ProcessExpiredSubscriptionsCommand.php
+  - app/Console/Commands/ProcessPendingDowngradesCommand.php
   - routes/api/v1/owners.php
+  - routes/api/v1/admin.php
 ---
 
 # Subscriptions
@@ -96,3 +102,21 @@ Deactivated staff members do not count toward the limit. This allows owners to d
 ### Feature checks
 
 `hasFeature($tenant, $featureKey)` checks whether the plan's `features` JSON array contains the requested key. Used for feature-gating beyond simple resource counts.
+
+## Platform payment methods
+
+System admins manage platform-level payment methods via `PlatformPaymentMethodController` (`/api/v1/admin/payment-methods`). These define how owners can pay subscription invoices (e.g. GCash, Maya, bank transfer, cash). Owners see only active methods at `GET /api/v1/owners/subscription/payment-methods`.
+
+Accepted types are defined in `App\Enums\PlatformPaymentMethodType`: `cash`, `gcash`, `maya`, `qrph`, `bank_transfer`, `other`. Each method can include account details, instructions, and an optional QR code image.
+
+## Scheduled commands
+
+Three Artisan commands run on a schedule to manage the subscription lifecycle:
+
+| Command | Purpose |
+| --- | --- |
+| `subscriptions:generate-renewals` | Creates renewal invoices for subscriptions ending within 7 days. Uses sequential invoice numbers (`INV-YYYYMMDD-0001`) within a database transaction to prevent duplicates. |
+| `subscriptions:process-expiration` | Moves `past_due` subscriptions to `expired` after a 7-day grace period, and expires `cancelled` subscriptions past their period end. |
+| `subscriptions:process-downgrades` | Applies pending plan or billing interval changes at the end of the current period. Wraps subscription and tenant updates in a database transaction. |
+
+All three commands include error handling with per-record try/catch blocks and `Log::error()` reporting, so a single record failure does not halt processing of other records.

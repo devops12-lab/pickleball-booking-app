@@ -31,6 +31,19 @@ class PlatformSetting extends Model
         });
     }
 
+    /**
+     * Cast the raw value using the setting's type, without a cache or DB round-trip.
+     */
+    public function getTypedValueAttribute(): mixed
+    {
+        return match ($this->type) {
+            'boolean' => filter_var($this->value, FILTER_VALIDATE_BOOLEAN),
+            'integer' => (int) $this->value,
+            'json' => json_decode($this->value, true),
+            default => $this->value,
+        };
+    }
+
     public static function get(string $key, mixed $default = null): mixed
     {
         $setting = Cache::remember("platform_setting:{$key}", 3600, function () use ($key) {

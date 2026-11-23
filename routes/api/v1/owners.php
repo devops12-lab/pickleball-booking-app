@@ -135,6 +135,7 @@ Route::middleware(['auth:sanctum', 'account.active', 'tenant.context', 'tenant.a
         Route::post('/cancel', [SubscriptionController::class, 'cancel'])->name('cancel');
         Route::get('/invoices', [SubscriptionController::class, 'invoices'])->name('invoices');
         Route::get('/usage', [SubscriptionController::class, 'usage'])->name('usage');
+        Route::get('/payment-methods', [SubscriptionController::class, 'paymentMethods'])->name('payment_methods');
     });
 
     /*

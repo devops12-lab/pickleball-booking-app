@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api\V1\Compat;
 use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesPlatformAdmin;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
+use App\Models\PlatformPaymentMethod;
 use App\Models\SubscriptionInvoice;
 use App\Models\SubscriptionPlan;
 use App\Models\TenantSubscription;
@@ -26,14 +27,31 @@ class AdminBillingController extends Controller
 {
     use ApiResponse, AuthorizesPlatformAdmin;
 
-    private const METHODS = ['gcash', 'maya', 'bank_transfer', 'cash'];
+    /**
+     * @return list<string>
+     */
+    private static function allowedMethods(): array
+    {
+        return PlatformPaymentMethod::query()
+            ->where('is_active', true)
+            ->orderBy('sort_order')
+            ->pluck('type')
+            ->unique()
+            ->values()
+            ->all();
+    }
 
-    private const METHOD_LABELS = [
-        'gcash' => 'GCash',
-        'maya' => 'Maya',
-        'bank_transfer' => 'bank transfer',
-        'cash' => 'cash',
-    ];
+    /**
+     * @return array<string, string>
+     */
+    private static function methodLabels(): array
+    {
+        return PlatformPaymentMethod::query()
+            ->where('is_active', true)
+            ->get()
+            ->pluck('name', 'type')
+            ->all();
+    }
 
     public function plans(): JsonResponse
     {
@@ -203,37 +221,35 @@ class AdminBillingController extends Controller
         $q = mb_strtolower(trim((string) $request->query('q', '')));
         $status = trim((string) $request->query('status', ''));
 
-        $rows = TenantSubscription::query()
+        $query = TenantSubscription::query()
             ->with($this->subscriptionRelations())
-            ->get()
-            ->filter(fn (TenantSubscription $subscription): bool => $subscription->tenant !== null
-                && $subscription->tenant->slug !== 'platform-admin')
-            ->map(fn (TenantSubscription $subscription): array => BillingView::subscriptionRow($subscription))
-            ->filter(function (array $row) use ($q, $status): bool {
-                if ($status !== '' && $row['status'] !== $status) {
-                    return false;
-                }
-
-                if ($q === '') {
-                    return true;
-                }
-
-                return collect([
-                    $row['club_name'],
-                    $row['owner']['name'] ?? '',
-                    $row['owner']['email'] ?? '',
-                ])->contains(fn (string $value): bool => str_contains(mb_strtolower($value), $q));
+            ->whereHas('tenant', fn ($t) => $t->where('slug', '!=', 'platform-admin'))
+            ->when($q !== '', function ($builder) use ($q): void {
+                $builder->whereHas('tenant', function ($t) use ($q): void {
+                    $t->where(function ($inner) use ($q): void {
+                        $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
+                            ->orWhereHas('tenantUsers.user', function ($u) use ($q): void {
+                                $u->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
+                                    ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
+                            });
+                    });
+                });
             })
-            ->values()
-            ->all();
+            ->when($status !== '', function ($builder) use ($status): void {
+                $builder->where('status', $status);
+            })
+            ->orderBy('status')
+            ->orderBy('id');
 
-        usort($rows, function (array $a, array $b): int {
-            $rank = fn (array $row): int => $row['overdue'] ? 0 : ($row['status'] === 'trialing' ? 1 : 2);
+        $paginated = $query->paginate(
+            perPage: (int) $request->query('per_page', 25),
+        );
 
-            return $rank($a) <=> $rank($b) ?: strcasecmp($a['club_name'], $b['club_name']);
-        });
+        $paginated->getCollection()->transform(
+            fn (TenantSubscription $subscription): array => BillingView::subscriptionRow($subscription),
+        );
 
-        return $this->successResponse(data: $rows);
+        return $this->successResponse(data: $paginated);
     }
 
     public function subscription(string $subscription): JsonResponse
@@ -401,38 +417,30 @@ class AdminBillingController extends Controller
         $q = mb_strtolower(trim((string) $request->query('q', '')));
         $status = trim((string) $request->query('status', ''));
 
-        $rows = SubscriptionInvoice::query()
+        $query = SubscriptionInvoice::query()
             ->with(['tenant', 'subscription'])
-            ->get()
-            ->filter(fn (SubscriptionInvoice $invoice): bool => $invoice->tenant !== null
-                && $invoice->tenant->slug !== 'platform-admin')
-            ->map(fn (SubscriptionInvoice $invoice): array => BillingView::adminInvoice($invoice))
-            ->filter(function (array $row) use ($q, $status): bool {
-                if ($status !== '' && $row['status'] !== $status) {
-                    return false;
-                }
-
-                if ($q === '') {
-                    return true;
-                }
-
-                return str_contains(mb_strtolower($row['club_name']), $q)
-                    || str_contains(mb_strtolower($row['invoice_number']), $q);
+            ->whereHas('tenant', fn ($t) => $t->where('slug', '!=', 'platform-admin'))
+            ->when($q !== '', function ($builder) use ($q): void {
+                $builder->where(function ($inner) use ($q): void {
+                    $inner->whereRaw('LOWER(invoice_number) LIKE ?', ['%'.$q.'%'])
+                        ->orWhereHas('tenant', fn ($t) => $t->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%']));
+                });
             })
-            ->values()
-            ->all();
+            ->when($status !== '', function ($builder) use ($status): void {
+                $builder->where('status', $status);
+            })
+            ->orderByRaw("CASE status WHEN 'overdue' THEN 0 WHEN 'issued' THEN 1 ELSE 2 END")
+            ->orderByDesc('created_at');
 
-        usort($rows, function (array $a, array $b): int {
-            $rank = fn (array $row): int => match ($row['status']) {
-                'overdue' => 0,
-                'issued' => 1,
-                default => 2,
-            };
+        $paginated = $query->paginate(
+            perPage: (int) $request->query('per_page', 25),
+        );
 
-            return $rank($a) <=> $rank($b) ?: strcmp($b['issued_at'], $a['issued_at']);
-        });
+        $paginated->getCollection()->transform(
+            fn (SubscriptionInvoice $invoice): array => BillingView::adminInvoice($invoice),
+        );
 
-        return $this->successResponse(data: $rows);
+        return $this->successResponse(data: $paginated);
     }
 
     public function markPaid(Request $request, string $invoice): JsonResponse
@@ -451,9 +459,10 @@ class AdminBillingController extends Controller
 
         $method = trim((string) $request->input('method', ''));
         $reference = trim((string) $request->input('reference', ''));
+        $allowedMethods = self::allowedMethods();
         $errors = [];
 
-        if (! in_array($method, self::METHODS, true)) {
+        if (! in_array($method, $allowedMethods, true)) {
             $errors['method'] = ['Choose how it was paid.'];
         }
         if ($method !== 'cash' && mb_strlen($reference) < 4) {
@@ -501,7 +510,7 @@ class AdminBillingController extends Controller
 
             AdminView::writeAudit(
                 action: 'invoice.paid',
-                summary: 'Recorded '.Contract::money($row->amount).' '.self::METHOD_LABELS[$method].' payment for '
+                summary: 'Recorded '.Contract::money($row->amount).' '.(self::methodLabels()[$method] ?? $method).' payment for '
                     .$row->invoice_number.($renewed ? '; '.$club."'s plan is active again" : ''),
                 type: 'venue',
                 id: (int) $row->tenant_id,

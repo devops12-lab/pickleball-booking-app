@@ -15,7 +15,7 @@ class AppConfigController extends Controller
     {
         $settings = PlatformSetting::where('is_public', true)
             ->get()
-            ->mapWithKeys(fn (PlatformSetting $s): array => [$s->key => PlatformSetting::get($s->key)])
+            ->mapWithKeys(fn (PlatformSetting $s): array => [$s->key => $s->typed_value])
             ->toArray();
 
         return $this->successResponse(

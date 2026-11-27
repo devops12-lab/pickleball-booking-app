@@ -20,7 +20,7 @@ class PlatformAdminSeeder extends Seeder
             ['slug' => 'platform-admin'],
             [
                 'name' => 'CourtFlex Platform System',
-                'business_email' => 'admin@courtflex.test',
+                'business_email' => null,
                 'status' => 'active',
             ]
         );

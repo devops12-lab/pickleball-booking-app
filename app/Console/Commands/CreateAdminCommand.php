@@ -121,7 +121,7 @@ class CreateAdminCommand extends Command
             ['slug' => 'platform-admin'],
             [
                 'name' => 'CourtFlex Platform System',
-                'business_email' => 'admin@courtflex.test',
+                'business_email' => $user->email,
                 'status' => 'active',
             ]
         );

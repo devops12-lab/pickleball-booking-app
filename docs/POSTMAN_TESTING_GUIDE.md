@@ -80,7 +80,7 @@ if (pm.response.code === 200 || pm.response.code === 201) {
 Create a system admin with the artisan command, then use the API registration endpoints to create other roles:
 
 ```bash
-php artisan admin:create --name="Admin" --email="admin@courtflex.test" --password="Password123!"
+php artisan admin:create --name="Admin" --email="admin@example.com" --password="YourSecurePassword"
 ```
 
 | Role | How to Create | Tenant Scope | Purpose |
@@ -109,7 +109,7 @@ php artisan admin:create --name="Admin" --email="admin@courtflex.test" --passwor
 ### B. Player Login (`POST /api/v1/players/auth/login`)
 ```json
 {
-  "email": "player@courtflex.test",
+  "email": "jane.player@example.com",
   "password": "Password123!"
 }
 ```
@@ -130,7 +130,7 @@ php artisan admin:create --name="Admin" --email="admin@courtflex.test" --passwor
 ### D. Facility Owner Login (`POST /api/v1/owners/auth/login`)
 ```json
 {
-  "email": "owner@courtflex.test",
+  "email": "alice.owner@example.com",
   "password": "Password123!"
 }
 ```
@@ -138,7 +138,7 @@ php artisan admin:create --name="Admin" --email="admin@courtflex.test" --passwor
 ### E. Accept Staff Invitation (`POST /api/v1/staff/auth/accept-invitation`)
 ```json
 {
-  "token": "demo-staff-invitation-token-12345",
+  "token": "staff-invitation-token",
   "name": "Sam Staff Member",
   "password": "Password123!",
   "password_confirmation": "Password123!"
@@ -148,7 +148,7 @@ php artisan admin:create --name="Admin" --email="admin@courtflex.test" --passwor
 ### F. Facility Staff Login (`POST /api/v1/staff/auth/login`)
 ```json
 {
-  "email": "staff@courtflex.test",
+  "email": "sam.staff@example.com",
   "password": "Password123!"
 }
 ```
@@ -157,14 +157,14 @@ php artisan admin:create --name="Admin" --email="admin@courtflex.test" --passwor
 *Requires Bearer token in Authorization header.*
 ```json
 {
-  "token": "demo-organizer-invitation-token-12345"
+  "token": "organizer-invitation-token"
 }
 ```
 
 ### H. Club Organizer Login (`POST /api/v1/organizers/auth/login`)
 ```json
 {
-  "email": "organizer@courtflex.test",
+  "email": "organizer@example.com",
   "password": "Password123!"
 }
 ```
@@ -172,8 +172,8 @@ php artisan admin:create --name="Admin" --email="admin@courtflex.test" --passwor
 ### I. System Admin Login (`POST /api/v1/admin/auth/login`)
 ```json
 {
-  "email": "admin@courtflex.test",
-  "password": "Password123!"
+  "email": "admin@example.com",
+  "password": "YourSecurePassword"
 }
 ```
 *(If MFA is enabled on the admin account, add `"mfa_code": "123456"` to the body).*

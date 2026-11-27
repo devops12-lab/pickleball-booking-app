@@ -84,14 +84,7 @@
    php artisan admin:create --name="Admin" --email="admin@example.com" --password="YourPassword"
    ```
 
-5. **(Optional) Seed Demo Accounts**:
-   ```bash
-   php artisan db:seed --class=DemoAccountSeeder
-   ```
-
-   Creates one account per role (admin, owner, staff, player, organizer) with password `Password123!`. Idempotent — safe to run multiple times. See the output table for emails and credentials.
-
-6. **Serve the Application**:
+5. **Serve the Application**:
    ```bash
    php artisan serve
    ```

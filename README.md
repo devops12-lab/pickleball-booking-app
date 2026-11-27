@@ -97,23 +97,12 @@ php artisan key:generate
 # 3. Run migrations and structural seeders
 php artisan migrate:fresh --seed
 
-# 4. (Optional) Seed demo accounts for every role
-php artisan db:seed --class=DemoAccountSeeder
+# 4. Create the initial system administrator (and any other accounts via CLI)
+php artisan admin:create
 
 # 5. Start the development server
 php artisan serve
 ```
-
-> [!IMPORTANT]
-> **Demo Accounts** (seeded by `DemoAccountSeeder` — all share password `Password123!`)
->
-> | Role | Email |
-> | :--- | :--- |
-> | System Admin | `admin@courtflex.test` |
-> | Facility Owner | `owner@courtflex.test` |
-> | Facility Staff | `staff@courtflex.test` |
-> | Player | `player@courtflex.test` |
-> | Club Organizer | `organizer@courtflex.test` |
 
 ### Account Creation Commands
 

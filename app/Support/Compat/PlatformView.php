@@ -15,28 +15,39 @@ class PlatformView
     private const DEFAULTS = [
         'trial_days' => 14,
         'venue_signups_open' => true,
-        'support_email' => 'support@courtflex.test',
-        'support_phone' => '0917 555 0100',
+        'support_email' => null,
+        'support_phone' => null,
     ];
 
     /**
-     * @return array{trial_days: int, venue_signups_open: bool, support_email: string, support_phone: string}
+     * @return array{trial_days: int, venue_signups_open: bool, support_email: ?string, support_phone: ?string}
      */
     public static function settings(): array
     {
+        $supportEmail = PlatformSetting::get('support_email');
+        $supportPhone = PlatformSetting::get('support_phone');
+
         return [
             'trial_days' => (int) PlatformSetting::get('trial_days', self::DEFAULTS['trial_days']),
             'venue_signups_open' => (bool) PlatformSetting::get('venue_signups_open', self::DEFAULTS['venue_signups_open']),
-            'support_email' => (string) PlatformSetting::get('support_email', self::DEFAULTS['support_email']),
-            'support_phone' => (string) PlatformSetting::get('support_phone', self::DEFAULTS['support_phone']),
+            'support_email' => is_string($supportEmail) && $supportEmail !== '' ? $supportEmail : null,
+            'support_phone' => is_string($supportPhone) && $supportPhone !== '' ? $supportPhone : null,
         ];
     }
 
     public static function supportLine(): string
     {
         $settings = self::settings();
+        $contacts = array_values(array_filter([
+            $settings['support_email'],
+            $settings['support_phone'],
+        ]));
 
-        return 'Contact CourtFlex support at '.$settings['support_email'].' or '.$settings['support_phone'].'.';
+        if ($contacts === []) {
+            return 'Contact CourtFlex support for assistance.';
+        }
+
+        return 'Contact CourtFlex support at '.implode(' or ', $contacts).'.';
     }
 
     /**

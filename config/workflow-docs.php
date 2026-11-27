@@ -93,7 +93,7 @@ return [
             'status' => 'Needs Verification',
             'order' => 20,
             'notes' => [
-                'States the API listens on port 8000 and documents seeded demo accounts. Passwords are redacted on this page.',
+                'States the API listens on port 8000. Passwords are redacted on this page.',
             ],
         ],
         'POSTMAN_TESTING_GUIDE.md' => [

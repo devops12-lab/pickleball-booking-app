@@ -261,11 +261,6 @@ php artisan admin:create
 # php artisan staff:create --tenant=<slug>
 # php artisan organizer:create --email=<email> --club=<slug>
 
-# 7b. (Staging only) Seed demo accounts for all roles
-# php artisan db:seed --class=DemoAccountSeeder
-# ⚠ NEVER run DemoAccountSeeder in production — it creates accounts
-#   with known passwords.
-
 # 8. Cache configuration, routes, and views
 php artisan optimize
 

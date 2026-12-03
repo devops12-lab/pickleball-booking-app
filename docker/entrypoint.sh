@@ -54,6 +54,14 @@ if [ "${APP_OPTIMIZE_ON_BOOT:-true}" = "true" ]; then
     run_as_app_user php artisan optimize --no-interaction
 fi
 
+# A worker killed mid-backup leaves its row in "processing" forever, because
+# nothing else ever rewrites it. Fail those rows so the admin list never shows
+# a backup that is silently not running any more.
+if [ "$ROLE" = "backup-worker" ] || [ "$ROLE" = "queue" ]; then
+    echo "==> [${ROLE}] Failing orphaned backups left by a stopped worker..."
+    run_as_app_user php artisan backups:sweep --no-interaction || true
+fi
+
 echo "==> [${ROLE}] Starting process: $*"
 
 # PHP-FPM master handles dropping worker privileges to www-data natively

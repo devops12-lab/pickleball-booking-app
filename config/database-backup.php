@@ -48,6 +48,14 @@ return [
     ],
 
     /*
+    | A backup still marked "processing" after this many minutes was left
+    | behind by a worker that stopped mid-run, so `backups:sweep` fails it
+    | instead of leaving it hanging in the admin list. Keep this above the
+    | queue worker's --timeout (3720s = 62 minutes).
+    */
+    'sweep_after_minutes' => (int) env('DB_BACKUP_SWEEP_AFTER_MINUTES', 90),
+
+    /*
     | Locks are used to prevent two backups (or two restores) from running at
     | the same time. The TTL is in seconds and must exceed the operation
     | timeout so a crashed worker cannot deadlock the feature forever.

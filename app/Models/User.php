@@ -224,6 +224,23 @@ class User extends Authenticatable
     }
 
     /**
+     * A plain player account: active, and holding no venue, organizer or admin
+     * role anywhere. Only these accounts get the player onboarding flow, which
+     * is why owners, staff, organizers and admins never see it.
+     */
+    public function isPlayerOnly(): bool
+    {
+        if (! $this->isActive() || $this->isOrganizer() || $this->isSystemAdmin()) {
+            return false;
+        }
+
+        return ! $this->tenantUsers()
+            ->where('status', 'active')
+            ->whereHas('role', fn ($query) => $query->whereIn('name', ['owner', 'staff', 'club_manager', 'system_admin']))
+            ->exists();
+    }
+
+    /**
      * Only organizers and platform admins start clubs:
      * players, venue staff and venue owners can't.
      */

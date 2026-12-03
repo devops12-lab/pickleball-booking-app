@@ -109,7 +109,8 @@ class MePayload
             ->values()
             ->all();
 
-        $hasProfile = PlayerProfile::query()->where('user_id', $user->id)->exists();
+        $profile = PlayerProfile::query()->where('user_id', $user->id)->first();
+        $hasProfile = $profile !== null;
         // Organizer accounts (the club_manager role) are their own kind of account: they work in
         // the organizer app at /organizer, not the player app or a venue portal.
         $isOrganizer = $user->isOrganizer();
@@ -128,8 +129,12 @@ class MePayload
             'can_organize' => $isOrganizer || $user->canStartClub() || self::runsAClub($user),
             'has_player_profile' => $hasProfile,
             'email_verified' => $user->email_verified_at !== null,
-            // Organizers and venue staff don't go through the player onboarding flow.
-            'needs_onboarding' => ! $isOrganizer && ! $hasProfile && $memberships === [] && ! $isPlatformAdmin,
+            // Onboarding is for player accounts only: owners, staff, organizers and
+            // admins never get it. Registration creates the profile row up front, so
+            // a row alone isn't enough: onboarding ends once a home barangay is saved.
+            'needs_onboarding' => $user->isPlayerOnly()
+                && ($profile === null || $profile->onboarded_at === null)
+                && $memberships === [],
             'memberships' => $memberships,
         ];
     }

@@ -141,6 +141,13 @@ class PlayerProfileController extends Controller
         }
 
         $profile->barangay_id = $barangayId;
+
+        // Picking a home barangay is the last onboarding step, so this is the
+        // point where the player stops being sent back to it.
+        if ($profile->onboarded_at === null) {
+            $profile->onboarded_at = now();
+        }
+
         $profile->save();
 
         return $this->successResponse(data: $this->payload($profile->refresh()));

@@ -27,6 +27,7 @@ class PlayerProfile extends Model
         'avatar_style',
         'location_verified',
         'barangay_id',
+        'onboarded_at',
     ];
 
     protected function casts(): array
@@ -35,6 +36,7 @@ class PlayerProfile extends Model
             'play_formats' => 'array',
             'preferred_times' => 'array',
             'location_verified' => 'boolean',
+            'onboarded_at' => 'datetime',
         ];
     }
 

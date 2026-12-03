@@ -35,8 +35,8 @@ return new class extends Migration
         });
 
         Schema::table('player_statistics', function (Blueprint $table): void {
-            $table->decimal('singles_rating', 5, 2)->nullable();
-            $table->decimal('doubles_rating', 5, 2)->nullable();
+            $table->decimal('singles_rating', 7, 2)->nullable();
+            $table->decimal('doubles_rating', 7, 2)->nullable();
         });
 
         // Existing rows predate the contract fields. Their venue is the tenant

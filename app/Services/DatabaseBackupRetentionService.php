@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Enums\BackupFrequency;
 use App\Enums\BackupStatus;
 use App\Enums\BackupType;
 use App\Enums\DatabaseBackupAction;
@@ -41,7 +42,8 @@ class DatabaseBackupRetentionService
 
         $schedules = $this->schedules->ensureDefaults();
 
-        foreach ([BackupType::Daily, BackupType::Weekly, BackupType::Monthly] as $type) {
+        foreach (BackupFrequency::cases() as $frequency) {
+            $type = $frequency->backupType();
             $retention = $this->retentionFor($type, $schedules);
 
             if ($retention <= 0) {

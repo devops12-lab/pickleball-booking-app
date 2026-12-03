@@ -7,6 +7,7 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
+use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -28,7 +29,32 @@ class AppServiceProvider extends ServiceProvider
     {
         Model::shouldBeStrict(! $this->app->isProduction());
 
+        $this->configureProductionUrl();
         $this->configureRateLimiting();
+    }
+
+    /**
+     * Enforce APP_URL as the canonical base URL (and HTTPS scheme when configured)
+     * in production so HTTP requests, reverse proxies, docs portals, and CLI jobs
+     * generate consistent URLs.
+     */
+    protected function configureProductionUrl(): void
+    {
+        if (! $this->app->isProduction()) {
+            return;
+        }
+
+        $appUrl = rtrim((string) config('app.url', ''), '/');
+
+        if ($appUrl === '') {
+            return;
+        }
+
+        URL::forceRootUrl($appUrl);
+
+        if (str_starts_with($appUrl, 'https://')) {
+            URL::forceScheme('https');
+        }
     }
 
     /**

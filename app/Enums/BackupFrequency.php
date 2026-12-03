@@ -7,6 +7,7 @@ enum BackupFrequency: string
     case Daily = 'daily';
     case Weekly = 'weekly';
     case Monthly = 'monthly';
+    case Yearly = 'yearly';
 
     public function label(): string
     {
@@ -14,6 +15,7 @@ enum BackupFrequency: string
             self::Daily => 'Daily',
             self::Weekly => 'Weekly',
             self::Monthly => 'Monthly',
+            self::Yearly => 'Yearly',
         };
     }
 
@@ -23,6 +25,7 @@ enum BackupFrequency: string
             self::Daily => BackupType::Daily,
             self::Weekly => BackupType::Weekly,
             self::Monthly => BackupType::Monthly,
+            self::Yearly => BackupType::Yearly,
         };
     }
 

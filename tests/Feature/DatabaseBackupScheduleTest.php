@@ -21,22 +21,32 @@ beforeEach(function (): void {
     $this->schedules = app(DatabaseBackupScheduleService::class);
 });
 
-test('the default schedules are created once with their retention defaults', function (): void {
+test('the default schedules are created once with 02:00 Asia/Manila and retention defaults', function (): void {
     $schedules = $this->schedules->ensureDefaults();
 
-    expect($schedules)->toHaveCount(3);
+    expect($schedules)->toHaveCount(4);
 
     $daily = $schedules->first(fn (DatabaseBackupSchedule $schedule): bool => $schedule->frequency === BackupFrequency::Daily);
     $weekly = $schedules->first(fn (DatabaseBackupSchedule $schedule): bool => $schedule->frequency === BackupFrequency::Weekly);
     $monthly = $schedules->first(fn (DatabaseBackupSchedule $schedule): bool => $schedule->frequency === BackupFrequency::Monthly);
+    $yearly = $schedules->first(fn (DatabaseBackupSchedule $schedule): bool => $schedule->frequency === BackupFrequency::Yearly);
 
     expect($daily->retention_count)->toBe(7)
         ->and($weekly->retention_count)->toBe(4)
-        ->and($monthly->retention_count)->toBe(12);
+        ->and($monthly->retention_count)->toBe(12)
+        ->and($yearly->retention_count)->toBe(5)
+        ->and($yearly->month_of_year)->toBe(1)
+        ->and($yearly->day_of_month)->toBe(1);
+
+    foreach ([$daily, $weekly, $monthly, $yearly] as $schedule) {
+        expect($schedule->execution_time)->toBe('02:00')
+            ->and($schedule->timezone)->toBe('Asia/Manila')
+            ->and($schedule->next_run_at->setTimezone('Asia/Manila')->format('H:i'))->toBe('02:00');
+    }
 
     $this->schedules->ensureDefaults();
 
-    $this->assertDatabaseCount('database_backup_schedules', 3);
+    $this->assertDatabaseCount('database_backup_schedules', 4);
 });
 
 test('the default enabled flag comes from configuration', function (): void {
@@ -49,57 +59,105 @@ test('the default enabled flag comes from configuration', function (): void {
     expect($daily->is_enabled)->toBeFalse();
 });
 
-test('a daily schedule advances to the next day once the time has passed', function (): void {
+test('a daily schedule advances to the next day once 02:00 Asia/Manila has passed', function (): void {
     $schedule = new DatabaseBackupSchedule([
         'frequency' => BackupFrequency::Daily,
-        'execution_time' => '03:30',
+        'execution_time' => '02:00',
+        'timezone' => 'Asia/Manila',
     ]);
 
-    $before = CarbonImmutable::parse('2026-03-10 01:00:00', 'UTC');
-    $after = CarbonImmutable::parse('2026-03-10 04:00:00', 'UTC');
+    $before = CarbonImmutable::parse('2026-03-10 01:00:00', 'Asia/Manila');
+    $after = CarbonImmutable::parse('2026-03-10 02:30:00', 'Asia/Manila');
 
-    expect($this->schedules->nextRunAt($schedule, $before)->toIso8601String())->toBe('2026-03-10T03:30:00+00:00')
-        ->and($this->schedules->nextRunAt($schedule, $after)->toIso8601String())->toBe('2026-03-11T03:30:00+00:00');
+    expect($this->schedules->nextRunAt($schedule, $before)->toIso8601String())->toBe('2026-03-09T18:00:00+00:00')
+        ->and($this->schedules->nextRunAt($schedule, $after)->toIso8601String())->toBe('2026-03-10T18:00:00+00:00');
 });
 
-test('a weekly schedule targets the configured weekday', function (): void {
+test('a weekly schedule targets the configured weekday at 02:00 Asia/Manila', function (): void {
     $schedule = new DatabaseBackupSchedule([
         'frequency' => BackupFrequency::Weekly,
         'execution_time' => '02:00',
         'day_of_week' => 1,
+        'timezone' => 'Asia/Manila',
     ]);
 
-    $from = CarbonImmutable::parse('2026-03-11 12:00:00', 'UTC');
+    $from = CarbonImmutable::parse('2026-03-11 12:00:00', 'Asia/Manila');
     $next = $this->schedules->nextRunAt($schedule, $from);
+    $nextLocal = $next->setTimezone('Asia/Manila');
 
-    expect($next->dayOfWeek)->toBe(1)
-        ->and($next->format('H:i'))->toBe('02:00')
+    expect($nextLocal->dayOfWeek)->toBe(1)
+        ->and($nextLocal->format('H:i'))->toBe('02:00')
+        ->and($next->toIso8601String())->toBe('2026-03-15T18:00:00+00:00')
         ->and($next->greaterThan($from))->toBeTrue();
 });
 
-test('a monthly schedule clamps to the last day of a shorter month', function (): void {
+test('a monthly schedule clamps to the last day of a shorter month in Asia/Manila', function (): void {
     $schedule = new DatabaseBackupSchedule([
         'frequency' => BackupFrequency::Monthly,
-        'execution_time' => '00:00',
+        'execution_time' => '02:00',
         'day_of_month' => 31,
+        'timezone' => 'Asia/Manila',
     ]);
 
-    $from = CarbonImmutable::parse('2026-02-01 00:00:00', 'UTC');
+    $from = CarbonImmutable::parse('2026-02-01 00:00:00', 'Asia/Manila');
+    $next = $this->schedules->nextRunAt($schedule, $from);
 
-    expect($this->schedules->nextRunAt($schedule, $from)->toDateString())->toBe('2026-02-28');
+    expect($next->setTimezone('Asia/Manila')->toDateTimeString())->toBe('2026-02-28 02:00:00')
+        ->and($next->toIso8601String())->toBe('2026-02-27T18:00:00+00:00');
 });
 
-test('the schedule times are evaluated in the configured timezone', function (): void {
+test('a yearly schedule runs on January 1 at 02:00 Asia/Manila and advances after execution', function (): void {
+    $schedule = new DatabaseBackupSchedule([
+        'frequency' => BackupFrequency::Yearly,
+        'execution_time' => '02:00',
+        'month_of_year' => 1,
+        'day_of_month' => 1,
+        'timezone' => 'Asia/Manila',
+    ]);
+
+    $before = CarbonImmutable::parse('2026-01-01 01:00:00', 'Asia/Manila');
+    $after = CarbonImmutable::parse('2026-01-01 02:00:00', 'Asia/Manila');
+
+    expect($this->schedules->nextRunAt($schedule, $before)->toIso8601String())->toBe('2025-12-31T18:00:00+00:00')
+        ->and($this->schedules->nextRunAt($schedule, $after)->toIso8601String())->toBe('2026-12-31T18:00:00+00:00');
+});
+
+test('a yearly schedule clamps Feb 29 to Feb 28 on non-leap years and preserves Feb 29 on leap years', function (): void {
+    $schedule = new DatabaseBackupSchedule([
+        'frequency' => BackupFrequency::Yearly,
+        'execution_time' => '02:00',
+        'month_of_year' => 2,
+        'day_of_month' => 29,
+        'timezone' => 'Asia/Manila',
+    ]);
+
+    $nonLeapFrom = CarbonImmutable::parse('2026-01-15 00:00:00', 'Asia/Manila');
+    $leapFrom = CarbonImmutable::parse('2028-01-15 00:00:00', 'Asia/Manila');
+
+    expect($this->schedules->nextRunAt($schedule, $nonLeapFrom)->setTimezone('Asia/Manila')->toDateTimeString())
+        ->toBe('2026-02-28 02:00:00')
+        ->and($this->schedules->nextRunAt($schedule, $leapFrom)->setTimezone('Asia/Manila')->toDateTimeString())
+        ->toBe('2028-02-29 02:00:00');
+});
+
+test('the schedule times are evaluated in the configured timezone and respect per-schedule overrides', function (): void {
     config(['database-backup.timezone' => 'Africa/Lagos']);
 
-    $schedule = new DatabaseBackupSchedule([
+    $fromConfig = new DatabaseBackupSchedule([
         'frequency' => BackupFrequency::Daily,
         'execution_time' => '03:30',
     ]);
 
+    $withExplicitTimezone = new DatabaseBackupSchedule([
+        'frequency' => BackupFrequency::Daily,
+        'execution_time' => '02:00',
+        'timezone' => 'Asia/Manila',
+    ]);
+
     $from = CarbonImmutable::parse('2026-03-10 00:00:00', 'UTC');
 
-    expect($this->schedules->nextRunAt($schedule, $from)->toIso8601String())->toBe('2026-03-10T02:30:00+00:00');
+    expect($this->schedules->nextRunAt($fromConfig, $from)->toIso8601String())->toBe('2026-03-10T02:30:00+00:00')
+        ->and($this->schedules->nextRunAt($withExplicitTimezone, $from)->toIso8601String())->toBe('2026-03-10T18:00:00+00:00');
 });
 
 test('a schedule uses its own timezone over the configured default', function (): void {
@@ -132,16 +190,22 @@ test('changing a schedule timezone moves its next run', function (): void {
     expect($daily->fresh()->next_run_at->utc()->format('H:i:s'))->toBe('01:00:00');
 });
 
-test('weekday names are normalised to their numeric value', function (): void {
+test('weekday and month names are normalised to their numeric values', function (): void {
     expect($this->schedules->normalizeDayOfWeek('Monday'))->toBe(1)
         ->and($this->schedules->normalizeDayOfWeek('sunday'))->toBe(0)
-        ->and($this->schedules->normalizeDayOfWeek('6'))->toBe(6);
+        ->and($this->schedules->normalizeDayOfWeek('6'))->toBe(6)
+        ->and($this->schedules->normalizeMonthOfYear('January'))->toBe(1)
+        ->and($this->schedules->normalizeMonthOfYear('december'))->toBe(12)
+        ->and($this->schedules->normalizeMonthOfYear('7'))->toBe(7);
 });
 
-test('invalid weekday and monthly day values are rejected', function (): void {
+test('invalid weekday, monthly day, yearly month, and time values are rejected', function (): void {
     expect(fn () => $this->schedules->normalizeDayOfWeek(9))->toThrow(InvalidArgumentException::class);
     expect(fn () => $this->schedules->normalizeDayOfWeek('funday'))->toThrow(InvalidArgumentException::class);
     expect(fn () => $this->schedules->normalizeDayOfMonth(0))->toThrow(InvalidArgumentException::class);
+    expect(fn () => $this->schedules->normalizeMonthOfYear(0))->toThrow(InvalidArgumentException::class);
+    expect(fn () => $this->schedules->normalizeMonthOfYear(13))->toThrow(InvalidArgumentException::class);
+    expect(fn () => $this->schedules->normalizeMonthOfYear('smarch'))->toThrow(InvalidArgumentException::class);
     expect(fn () => $this->schedules->normalizeTime('25:00'))->toThrow(InvalidArgumentException::class);
 });
 
@@ -202,6 +266,75 @@ test('an invalid schedule update is rejected', function (): void {
         ->patchJson('/api/v1/admin/backup-schedules/'.$schedule->id, ['retention_count' => 0])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('retention_count');
+
+    $yearly = DatabaseBackupSchedule::query()->where('frequency', 'yearly')->firstOrFail();
+
+    $this->actingAs($this->admin)
+        ->patchJson('/api/v1/admin/backup-schedules/'.$yearly->id, ['month_of_year' => 13])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('month_of_year');
+});
+
+test('an administrator can update the yearly schedule month and day', function (): void {
+    $this->schedules->ensureDefaults();
+
+    $yearly = DatabaseBackupSchedule::query()->where('frequency', 'yearly')->firstOrFail();
+
+    $this->actingAs($this->admin)
+        ->patchJson('/api/v1/admin/backup-schedules/'.$yearly->id, [
+            'month_of_year' => 'June',
+            'day_of_month' => 15,
+            'execution_time' => '02:00',
+            'timezone' => 'Asia/Manila',
+            'retention_count' => 10,
+        ])
+        ->assertOk()
+        ->assertJsonPath('data.month_of_year', 6)
+        ->assertJsonPath('data.day_of_month', 15)
+        ->assertJsonPath('data.execution_time', '02:00')
+        ->assertJsonPath('data.timezone', 'Asia/Manila')
+        ->assertJsonPath('data.retention_count', 10);
+});
+
+test('the schedule command dispatches daily, weekly, monthly, and yearly backups when simultaneously due at 02:00 Asia/Manila', function (): void {
+    Queue::fake();
+
+    $this->schedules->ensureDefaults();
+
+    DatabaseBackupSchedule::query()->update([
+        'next_run_at' => now()->subMinute(),
+        'is_enabled' => true,
+    ]);
+
+    $this->mock(DatabaseBackupService::class, function ($mock): void {
+        $mock->shouldReceive('createRecord')
+            ->times(4)
+            ->andReturnUsing(fn ($type) => makeDatabaseBackup(['backup_type' => $type->value]));
+    });
+
+    $this->artisan('database:backup-schedule-run')->assertSuccessful();
+
+    Queue::assertPushed(CreateDatabaseBackupJob::class, 4);
+
+    foreach (DatabaseBackupSchedule::query()->get() as $schedule) {
+        expect($schedule->last_run_at)->not->toBeNull()
+            ->and($schedule->next_run_at->isFuture())->toBeTrue()
+            ->and($schedule->next_run_at->setTimezone('Asia/Manila')->format('H:i'))->toBe('02:00');
+    }
+});
+
+test('the manual backup command accepts the yearly type', function (): void {
+    Queue::fake();
+
+    $this->mock(DatabaseBackupService::class, function ($mock): void {
+        $mock->shouldReceive('createRecord')
+            ->once()
+            ->andReturnUsing(fn () => makeDatabaseBackup(['backup_type' => 'yearly']));
+    });
+
+    $this->artisan('database:backup', ['--type' => 'yearly'])->assertSuccessful();
+
+    Queue::assertPushed(CreateDatabaseBackupJob::class, 1);
 });
 
 test('the schedule command dispatches every due backup', function (): void {

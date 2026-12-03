@@ -8,6 +8,7 @@ enum BackupType: string
     case Daily = 'daily';
     case Weekly = 'weekly';
     case Monthly = 'monthly';
+    case Yearly = 'yearly';
     case Uploaded = 'uploaded';
 
     public function label(): string
@@ -17,6 +18,7 @@ enum BackupType: string
             self::Daily => 'Daily',
             self::Weekly => 'Weekly',
             self::Monthly => 'Monthly',
+            self::Yearly => 'Yearly',
             self::Uploaded => 'Uploaded',
         };
     }
@@ -26,7 +28,7 @@ enum BackupType: string
      */
     public function isRetentionEligible(): bool
     {
-        return in_array($this, [self::Daily, self::Weekly, self::Monthly], true);
+        return in_array($this, [self::Daily, self::Weekly, self::Monthly, self::Yearly], true);
     }
 
     /**

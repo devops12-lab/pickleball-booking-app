@@ -28,7 +28,7 @@ class DatabaseBackupScheduleController extends Controller
     ) {}
 
     /**
-     * List the persisted daily, weekly and monthly schedules.
+     * List the persisted daily, weekly, monthly and yearly schedules.
      */
     public function index(): JsonResponse
     {

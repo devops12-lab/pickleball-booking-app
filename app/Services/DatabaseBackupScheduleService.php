@@ -11,7 +11,7 @@ use Illuminate\Support\Collection;
 use InvalidArgumentException;
 
 /**
- * Persists and calculates the daily / weekly / monthly backup schedules.
+ * Persists and calculates the daily / weekly / monthly / yearly backup schedules.
  *
  * Every value is stored in the database so administrators can change the
  * cadence at runtime without editing .env or the scheduler definition.
@@ -28,12 +28,27 @@ class DatabaseBackupScheduleService
         'saturday' => 6,
     ];
 
+    private const MONTHS = [
+        'january' => 1,
+        'february' => 2,
+        'march' => 3,
+        'april' => 4,
+        'may' => 5,
+        'june' => 6,
+        'july' => 7,
+        'august' => 8,
+        'september' => 9,
+        'october' => 10,
+        'november' => 11,
+        'december' => 12,
+    ];
+
     public function __construct(
         protected DatabaseBackupAuditService $audit
     ) {}
 
     /**
-     * Create the three scheduled backup rows the first time the system runs.
+     * Create the four scheduled backup rows the first time the system runs.
      *
      * Existing rows are never overwritten so administrator changes survive
      * deployments.
@@ -54,7 +69,7 @@ class DatabaseBackupScheduleService
                 'name' => $frequency->label().' database backup',
                 'frequency' => $frequency,
                 'is_enabled' => (bool) ($defaults['enabled'] ?? true),
-                'execution_time' => $this->normalizeTime((string) ($defaults['time'] ?? '01:00')),
+                'execution_time' => $this->normalizeTime((string) ($defaults['time'] ?? '02:00')),
                 'timezone' => $timezone,
                 'created_by' => $userId,
             ]);
@@ -65,6 +80,10 @@ class DatabaseBackupScheduleService
             } elseif ($frequency === BackupFrequency::Monthly) {
                 $schedule->day_of_month = $this->normalizeDayOfMonth($defaults['day_of_month'] ?? 1);
                 $schedule->retention_count = (int) ($defaults['retention'] ?? 12);
+            } elseif ($frequency === BackupFrequency::Yearly) {
+                $schedule->month_of_year = $this->normalizeMonthOfYear($defaults['month_of_year'] ?? 1);
+                $schedule->day_of_month = $this->normalizeDayOfMonth($defaults['day_of_month'] ?? 1);
+                $schedule->retention_count = (int) ($defaults['retention'] ?? 5);
             } else {
                 $schedule->retention_count = (int) ($defaults['retention'] ?? 7);
             }
@@ -103,6 +122,13 @@ class DatabaseBackupScheduleService
                 $local,
                 $hour,
                 $minute,
+                (int) ($schedule->day_of_month ?? 1)
+            ),
+            BackupFrequency::Yearly => $this->nextYearly(
+                $local,
+                $hour,
+                $minute,
+                (int) ($schedule->month_of_year ?? 1),
                 (int) ($schedule->day_of_month ?? 1)
             ),
         };
@@ -155,6 +181,7 @@ class DatabaseBackupScheduleService
             'execution_time',
             'day_of_week',
             'day_of_month',
+            'month_of_year',
             'timezone',
             'retention_count',
         ]));
@@ -169,6 +196,10 @@ class DatabaseBackupScheduleService
 
         if (array_key_exists('day_of_month', $attributes)) {
             $attributes['day_of_month'] = $this->normalizeDayOfMonth($attributes['day_of_month']);
+        }
+
+        if (array_key_exists('month_of_year', $attributes)) {
+            $attributes['month_of_year'] = $this->normalizeMonthOfYear($attributes['month_of_year']);
         }
 
         if (array_key_exists('timezone', $attributes)) {
@@ -252,6 +283,34 @@ class DatabaseBackupScheduleService
     }
 
     /**
+     * Normalise a 1-12 or month-name value for yearly schedules.
+     */
+    public function normalizeMonthOfYear(mixed $value): int
+    {
+        if (is_string($value) && ! is_numeric($value)) {
+            $key = strtolower(trim($value));
+
+            if (array_key_exists($key, self::MONTHS)) {
+                return self::MONTHS[$key];
+            }
+
+            throw new InvalidArgumentException('The yearly backup month must be a month name or a number between 1 (January) and 12 (December).');
+        }
+
+        if (! is_numeric($value)) {
+            throw new InvalidArgumentException('The yearly backup month must be a month name or a number between 1 (January) and 12 (December).');
+        }
+
+        $month = (int) $value;
+
+        if ($month < 1 || $month > 12) {
+            throw new InvalidArgumentException('The yearly backup month must be between 1 (January) and 12 (December).');
+        }
+
+        return $month;
+    }
+
+    /**
      * HH:MM, 24 hour clock.
      */
     public function normalizeTime(string $time): string
@@ -306,6 +365,39 @@ class DatabaseBackupScheduleService
             ->setTime($hour, $minute);
     }
 
+    private function nextYearly(
+        CarbonImmutable $local,
+        int $hour,
+        int $minute,
+        int $monthOfYear,
+        int $dayOfMonth
+    ): CarbonImmutable {
+        $timezone = $local->timezone->getName();
+        $candidate = $this->yearlyCandidate($local->year, $timezone, $hour, $minute, $monthOfYear, $dayOfMonth);
+
+        if ($candidate->greaterThan($local)) {
+            return $candidate;
+        }
+
+        return $this->yearlyCandidate($local->year + 1, $timezone, $hour, $minute, $monthOfYear, $dayOfMonth);
+    }
+
+    private function yearlyCandidate(
+        int $year,
+        string $timezone,
+        int $hour,
+        int $minute,
+        int $monthOfYear,
+        int $dayOfMonth
+    ): CarbonImmutable {
+        $monthStart = CarbonImmutable::create($year, $monthOfYear, 1, 0, 0, 0, $timezone);
+        $day = min($dayOfMonth, $monthStart->daysInMonth);
+
+        return $monthStart
+            ->addDays($day - 1)
+            ->setTime($hour, $minute);
+    }
+
     /**
      * @return array{0: int, 1: int}
      */
@@ -313,7 +405,7 @@ class DatabaseBackupScheduleService
     {
         $time = $time !== null && preg_match('/^([01]\d|2[0-3]):([0-5]\d)$/', $time) === 1
             ? $time
-            : '01:00';
+            : '02:00';
 
         [$hour, $minute] = explode(':', $time);
 
@@ -322,7 +414,7 @@ class DatabaseBackupScheduleService
 
     private function timezone(): string
     {
-        return $this->assertTimezone((string) config('database-backup.timezone', 'UTC'));
+        return $this->assertTimezone((string) config('database-backup.timezone', 'Asia/Manila'));
     }
 
     /**

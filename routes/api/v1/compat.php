@@ -244,14 +244,14 @@ Route::middleware(['auth:sanctum', 'compat.active'])->group(function (): void {
 
         Route::get('/receipts', [BookingController::class, 'receipts'])->name('compat.bookings.receipts');
         Route::post('/bookings/walk-in', [BookingController::class, 'walkIn'])->name('compat.bookings.walk_in');
-        Route::get('/bookings/{booking}', [BookingController::class, 'show'])->name('compat.bookings.show');
+        Route::get('/bookings/{booking}', [BookingController::class, 'show'])->name('compat.clubs.bookings.show');
         Route::post('/bookings/{booking}/payments', [BookingController::class, 'recordPayment'])->name('compat.bookings.payments');
         Route::post('/bookings/{booking}/payments/{payment}/adjustments', [BookingController::class, 'adjustPayment'])->name('compat.bookings.payment_adjustments');
         Route::post('/bookings/{booking}/receipt/{action}', [BookingController::class, 'reviewReceipt'])
             ->whereIn('action', ['approve', 'reject'])
-            ->name('compat.bookings.receipt');
+            ->name('compat.clubs.bookings.receipt');
         Route::post('/bookings/{booking}/pay-at-court', [BookingController::class, 'payAtCourt'])->name('compat.bookings.pay_at_court');
-        Route::post('/bookings/{booking}/cancel', [BookingController::class, 'cancel'])->name('compat.bookings.cancel');
+        Route::post('/bookings/{booking}/cancel', [BookingController::class, 'cancel'])->name('compat.clubs.bookings.cancel');
     });
 });
 

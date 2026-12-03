@@ -10,7 +10,7 @@ use Illuminate\Console\Attributes\Description;
 use Illuminate\Console\Attributes\Signature;
 use Illuminate\Console\Command;
 
-#[Signature('database:backup {--type=manual : Backup type to create (manual, daily, weekly, monthly)} {--sync : Run the backup in the current process instead of queueing it}')]
+#[Signature('database:backup {--type=manual : Backup type to create (manual, daily, weekly, monthly, yearly)} {--sync : Run the backup in the current process instead of queueing it}')]
 #[Description('Create a MySQL, PostgreSQL or SQLite database backup.')]
 class DatabaseBackupCommand extends Command
 {
@@ -22,7 +22,7 @@ class DatabaseBackupCommand extends Command
         $type = BackupType::tryFrom((string) $this->option('type'));
 
         if ($type === null || $type === BackupType::Uploaded) {
-            $this->error('The --type option must be one of: manual, daily, weekly, monthly.');
+            $this->error('The --type option must be one of: manual, daily, weekly, monthly, yearly.');
 
             return self::FAILURE;
         }

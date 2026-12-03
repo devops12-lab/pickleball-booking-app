@@ -18,8 +18,8 @@ return new class extends Migration
             $table->id();
             $table->foreignId('tenant_id')->unique()->constrained()->cascadeOnDelete();
             $table->string('tagline')->default('');
-            $table->text('description')->default('');
-            $table->text('rules')->default('');
+            $table->text('description')->nullable();
+            $table->text('rules')->nullable();
             $table->string('cover_url')->nullable();
             $table->string('contact_phone')->default('');
             $table->string('contact_email')->default('');

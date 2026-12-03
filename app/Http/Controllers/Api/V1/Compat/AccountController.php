@@ -1,0 +1,99 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1\Compat;
+
+use App\Http\Controllers\Controller;
+use App\Http\Traits\ApiResponse;
+use App\Models\User;
+use App\Support\Compat\MePayload;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+use Symfony\Component\HttpFoundation\Response;
+
+/**
+ * The signed-in person's own account, whichever app they work in.
+ *
+ * Venue staff can fix their name and phone without an owner editing their
+ * membership, and change their own password without asking anyone at CourtFlex.
+ * The email stays as it is: it is the sign-in identity and the address other
+ * people's access is tied to.
+ */
+class AccountController extends Controller
+{
+    use ApiResponse;
+
+    public function update(Request $request): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        $name = trim((string) $request->input('name', ''));
+        $phoneInput = $request->input('phone');
+        $phone = is_string($phoneInput) ? trim($phoneInput) : '';
+
+        $errors = [];
+
+        if (mb_strlen($name) < 2) {
+            $errors['name'][] = 'Enter your full name.';
+        } elseif (mb_strlen($name) > 80) {
+            $errors['name'][] = 'Keep your name under 80 characters.';
+        }
+
+        if ($phone !== '' && ! preg_match('/^[0-9+()\-\s]{7,20}$/', $phone)) {
+            $errors['phone'][] = 'Use digits only, like 0917 123 4567.';
+        }
+
+        if ($errors !== []) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $errors,
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $user->name = $name;
+        $user->phone = $phone === '' ? null : $phone;
+        $user->save();
+
+        return $this->successResponse(
+            data: MePayload::for($user->refresh()),
+            message: 'Profile updated.',
+        );
+    }
+
+    public function changePassword(Request $request): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        $current = (string) $request->input('current_password', '');
+        $password = (string) $request->input('password', '');
+        $confirmation = (string) $request->input('password_confirmation', '');
+
+        $errors = [];
+
+        if (! Hash::check($current, $user->password)) {
+            $errors['current_password'][] = "That isn't your current password.";
+        } elseif (mb_strlen($password) < 8) {
+            $errors['password'][] = 'Use at least 8 characters.';
+        } elseif ($password !== $confirmation) {
+            $errors['password'][] = "The two passwords don't match.";
+        } elseif ($password === $current) {
+            $errors['password'][] = 'Choose a password different from your current one.';
+        }
+
+        if ($errors !== []) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $errors,
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $user->password = $password;
+        $user->save();
+
+        return $this->successResponse(message: 'Password changed.');
+    }
+}

@@ -66,16 +66,20 @@ class RankingController extends Controller
 
     public function areas(Request $request): JsonResponse
     {
+        // `all` is the location search box: every barangay, city and province in one list.
+        // `q` searches the whole PSGC tree, not just the places that already have a board.
         $scope = (string) $request->query('scope', '');
 
-        if (! in_array($scope, CompetitionView::SCOPES, true) || $scope === 'global') {
+        if ($scope !== 'all' && (! in_array($scope, CompetitionView::SCOPES, true) || $scope === 'global')) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',
-                errors: ['scope' => ['Choose barangay, city, province or country.']],
+                errors: ['scope' => ['Choose barangay, city, province, country or all.']],
                 code: Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
 
-        return $this->successResponse(data: CompetitionView::areas($scope));
+        $query = mb_substr(trim((string) $request->query('q', '')), 0, 60);
+
+        return $this->successResponse(data: CompetitionView::areas($scope, $query));
     }
 }

@@ -18,7 +18,6 @@ use App\Models\User;
 use App\Models\UserSuspension;
 use App\Models\VenueProfile;
 use Carbon\CarbonImmutable;
-use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Str;
 
 /**
@@ -174,7 +173,15 @@ class AdminView
                 && $row->tenant->slug !== 'platform-admin'
                 && $row->role !== null);
 
-        if ($venueMemberships->isNotEmpty()) {
+        $isOrganizer = $venueMemberships->contains(
+            fn ($row): bool => $row->role->name === 'club_manager'
+        );
+
+        if ($isOrganizer) {
+            $roles[] = 'organizer';
+        }
+
+        if ($venueMemberships->contains(fn ($row): bool => $row->role->name !== 'club_manager')) {
             $roles[] = 'venue_staff';
         }
 
@@ -348,8 +355,10 @@ class AdminView
         $log->loadMissing('user');
 
         $values = is_array($log->new_values) ? $log->new_values : [];
+        $action = (string) $log->action;
+        $isAccess = str_starts_with($action, 'auth.');
 
-        $type = match ((string) $log->entity_type) {
+        $type = $isAccess ? 'access' : match ((string) $log->entity_type) {
             'tenant', 'venue' => 'venue',
             'club' => 'club',
             'user' => 'user',
@@ -360,20 +369,112 @@ class AdminView
             default => 'settings',
         };
 
+        $actor = self::person($log->user) ?? [
+            'id' => '0',
+            'name' => $isAccess ? 'Unknown account' : 'System',
+        ];
+        $actor['role'] = self::actorRole($log);
+
         return [
             'id' => (string) $log->id,
             'at' => $log->created_at->toIso8601String(),
-            'actor' => self::person($log->user) ?? ['id' => '0', 'name' => 'System'],
-            'action' => (string) $log->action,
-            'summary' => (string) ($values['summary']
-                ?? Str::headline(str_replace('.', ' ', (string) $log->action))),
+            'actor' => $actor,
+            'action' => $action,
+            'summary' => (string) ($values['summary'] ?? self::auditSummary($log, $values)),
             'target' => [
                 'type' => $type,
                 'id' => (string) ($log->entity_id ?? ''),
-                'name' => (string) ($values['name'] ?? ''),
+                'name' => (string) ($values['name'] ?? ($isAccess ? 'Sign-ins & access' : '')),
             ],
             'reason' => self::reason($values),
         ];
+    }
+
+    /**
+     * A readable fallback for entries written by the shared audit logger, which stores
+     * the facts (such as an attempted role) rather than a finished sentence.
+     *
+     * @param  array<string, mixed>  $values
+     */
+    private static function auditSummary(AuditLog $log, array $values): string
+    {
+        $action = (string) $log->action;
+        $old = is_array($log->old_values) ? $log->old_values : [];
+        $role = $values['role'] ?? $old['role'] ?? $old['attempted_role'] ?? null;
+        $roleLabel = is_string($role) && $role !== '' ? self::roleLabel($role) : null;
+
+        if ($action === 'auth.success') {
+            return $roleLabel === null ? 'Signed in' : "Signed in as {$roleLabel}";
+        }
+
+        if ($action === 'auth.failed') {
+            $email = $old['email'] ?? $values['email'] ?? null;
+
+            return 'Failed sign-in'.(is_string($email) && $email !== '' ? " for {$email}" : '');
+        }
+
+        if ($action === 'auth.role_denied') {
+            return 'Sign-in denied'.($roleLabel === null ? '' : " for {$roleLabel}");
+        }
+
+        if ($action === 'auth.suspended') {
+            return 'Suspended account tried to sign in';
+        }
+
+        return Str::headline(str_replace('.', ' ', $action));
+    }
+
+    /**
+     * The role the actor was using for this entry. The attempted role in a sign-in
+     * wins; otherwise the role comes from the entry's venue, then any active venue.
+     */
+    private static function actorRole(AuditLog $log): string
+    {
+        $values = is_array($log->new_values) ? $log->new_values : [];
+        $old = is_array($log->old_values) ? $log->old_values : [];
+        $role = $values['role'] ?? $old['role'] ?? $old['attempted_role'] ?? null;
+
+        if (is_string($role) && $role !== '') {
+            return self::roleLabel($role);
+        }
+
+        $user = $log->user;
+
+        if ($user === null) {
+            return 'System';
+        }
+
+        $user->loadMissing('tenantUsers.role');
+
+        $active = $user->tenantUsers
+            ->filter(fn ($membership): bool => $membership->status === 'active' && $membership->role !== null);
+
+        $membership = $log->tenant_id !== null
+            ? $active->first(fn ($row): bool => (int) $row->tenant_id === (int) $log->tenant_id)
+            : null;
+        $membership ??= $active->first();
+
+        if ($membership?->role?->name !== null) {
+            return self::roleLabel((string) $membership->role->name);
+        }
+
+        return 'Player';
+    }
+
+    private static function roleLabel(string $role): string
+    {
+        return match (str_replace('-', '_', strtolower($role))) {
+            'system_admin' => 'Super Admin',
+            'owner' => 'Owner',
+            'club_manager', 'organizer' => 'Organizer',
+            'manager' => 'Manager',
+            'staff' => 'Staff',
+            'front_desk' => 'Front desk',
+            'court_attendant' => 'Court attendant',
+            'scorer' => 'Scorer',
+            'player' => 'Player',
+            default => Str::headline(str_replace(['_', '-'], ' ', $role)),
+        };
     }
 
     public static function writeAudit(
@@ -465,6 +566,20 @@ class AdminView
             ->values()
             ->all();
 
+        // Where each venue's subscription stands today, so the dashboard can show the whole
+        // base at once: paying, on trial, late, or already ended.
+        $subscriptionByTenant = $subscriptions->keyBy(
+            fn (TenantSubscription $subscription): string => (string) $subscription->tenant_id
+        );
+        $subscriptionStatuses = $tenants->map(function (Tenant $tenant) use ($subscriptionByTenant): ?string {
+            $subscription = $subscriptionByTenant->get((string) $tenant->id);
+
+            return $subscription === null ? null : BillingView::subscriptionStatus($subscription->status);
+        });
+        $venuesWithSubscription = fn (array $statuses): int => $subscriptionStatuses
+            ->filter(fn (?string $status): bool => in_array($status, $statuses, true))
+            ->count();
+
         $review = array_slice(self::reviewQueue(), 0, 5);
 
         return [
@@ -472,6 +587,11 @@ class AdminView
                 'venues_active' => $venueStatuses->filter(fn (string $status): bool => $status === 'active')->count(),
                 'venues_pending' => $venueStatuses->filter(fn (string $status): bool => $status === 'pending_review')->count(),
                 'venues_suspended' => $venueStatuses->filter(fn (string $status): bool => $status === 'suspended')->count(),
+                'venues_rejected' => $venueStatuses->filter(fn (string $status): bool => $status === 'rejected')->count(),
+                'venues_paying' => $venuesWithSubscription(['active']),
+                'venues_trialing' => $venuesWithSubscription(['trialing']),
+                'venues_past_due' => $venuesWithSubscription(['past_due', 'grace_period']),
+                'venues_expired' => $venuesWithSubscription(['expired']),
                 'clubs_active' => $clubStatuses->filter(fn (string $status): bool => $status === 'active')->count(),
                 'clubs_pending' => $clubStatuses->filter(fn (string $status): bool => $status === 'pending_review')->count(),
                 'players' => PlayerProfile::query()->count(),

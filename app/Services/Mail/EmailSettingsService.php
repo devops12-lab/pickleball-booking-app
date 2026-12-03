@@ -20,6 +20,12 @@ use Throwable;
  */
 class EmailSettingsService
 {
+    /**
+     * Environments with no real inbox to read. Transactional mail is echoed to
+     * the log there so verification codes and reset links stay testable.
+     */
+    private const LOGGED_ENVIRONMENTS = ['local', 'development', 'testing'];
+
     private const DEFAULTS = [
         'enabled' => false,
         'host' => '',
@@ -159,7 +165,8 @@ class EmailSettingsService
 
     /**
      * Send where a delivery failure must not break the surrounding action.
-     * When SMTP is off, the message is written to the log for local work.
+     * Outside production the message body is written to the log, so codes and
+     * reset links are readable when SMTP is off or points at a real inbox.
      *
      * @param  list<string>  $lines
      */
@@ -170,6 +177,15 @@ class EmailSettingsService
         ?string $actionUrl = null,
         ?string $actionLabel = null,
     ): bool {
+        if (app()->environment(self::LOGGED_ENVIRONMENTS)) {
+            Log::info('Email contents (logged outside production)', [
+                'to' => $to,
+                'subject' => $subject,
+                'lines' => $lines,
+                'action_url' => $actionUrl,
+            ]);
+        }
+
         if (! $this->isConfigured()) {
             Log::info('Email not sent (SMTP not configured)', [
                 'to' => $to,

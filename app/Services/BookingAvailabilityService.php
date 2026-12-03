@@ -6,6 +6,8 @@ use App\Models\Booking;
 use App\Models\Court;
 use App\Models\CourtBlockedSchedule;
 use App\Models\CourtOperatingHour;
+use App\Support\Compat\Contract;
+use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Carbon;
 
@@ -69,27 +71,61 @@ class BookingAvailabilityService
      */
     public function isWithinOperatingHours(Court $court, CarbonInterface $start, CarbonInterface $end): bool
     {
-        $dayOfWeek = $start->dayOfWeek; // 0=Sunday..6=Saturday
-        $operatingHour = CourtOperatingHour::where('court_id', $court->id)
-            ->where('day_of_week', $dayOfWeek)
-            ->first();
-
-        // If no operating hours configured, allow by default
-        if (! $operatingHour) {
-            return true;
-        }
-
-        if ($operatingHour->is_closed) {
+        if ($end->lessThanOrEqualTo($start)) {
             return false;
         }
 
         // The stored hours are the club's wall clock, so build them in the zone the
         // caller handed us rather than the app's default (UTC).
         $zone = $start->getTimezone();
-        $courtOpen = Carbon::parse($start->toDateString().' '.$operatingHour->open_time, $zone);
-        $courtClose = Carbon::parse($start->toDateString().' '.$operatingHour->close_time, $zone);
+        $from = $start->copy()->setTimezone($zone);
+        $to = $end->copy()->setTimezone($zone);
 
-        return $start->greaterThanOrEqualTo($courtOpen) && $end->lessThanOrEqualTo($courtClose);
+        // A day that closes after midnight runs into the next date, so the start
+        // can belong to yesterday's hours (2 AM inside a 6 AM-3 AM day) or today's.
+        foreach ([$from->copy()->subDay(), $from] as $day) {
+            $window = $this->dayWindow($court, $day->toDateString(), (int) $day->dayOfWeek, $zone);
+
+            if ($window === null || $from->lessThan($window[0]) || $from->greaterThanOrEqualTo($window[1])) {
+                continue;
+            }
+
+            if ($to->lessThanOrEqualTo($window[1])) {
+                return true;
+            }
+
+            // The booking runs past this day's close. That is allowed only when the
+            // next day opens exactly then, so the court is never closed in between.
+            $nextDay = $day->copy()->addDay();
+            $next = $this->dayWindow($court, $nextDay->toDateString(), (int) $nextDay->dayOfWeek, $zone);
+
+            return $next !== null && $next[0]->equalTo($window[1]) && $to->lessThanOrEqualTo($next[1]);
+        }
+
+        return false;
+    }
+
+    /**
+     * The open and close instants for one date, or null when the court is closed
+     * that day. A court with no stored row is open all day, as before.
+     *
+     * @return array{0: CarbonImmutable, 1: CarbonImmutable}|null
+     */
+    private function dayWindow(Court $court, string $date, int $dayOfWeek, string $zone): ?array
+    {
+        $operatingHour = CourtOperatingHour::where('court_id', $court->id)
+            ->where('day_of_week', $dayOfWeek)
+            ->first();
+
+        if (! $operatingHour) {
+            return Contract::hoursWindow($date, '00:00', '24:00', $zone);
+        }
+
+        if ($operatingHour->is_closed) {
+            return null;
+        }
+
+        return Contract::hoursWindow($date, (string) $operatingHour->open_time, (string) $operatingHour->close_time, $zone);
     }
 
     /**

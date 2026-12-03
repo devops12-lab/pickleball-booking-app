@@ -6,7 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Club;
 use App\Models\ClubMember;
-use App\Models\PlatformSetting;
+use App\Support\Compat\MembershipView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -43,14 +43,14 @@ class ClubController extends Controller
     {
         $user = $request->user();
 
-        $maxClubs = PlatformSetting::get('max_clubs_per_player', 3);
-        $activeClubsCount = ClubMember::where('user_id', $user->id)
-            ->where('status', 'active')
-            ->count();
+        // Pending requests count toward the limit, so nobody queues up duplicates.
+        $alreadyIn = ClubMember::where('club_id', $club->id)
+            ->where('user_id', $user->id)
+            ->exists();
 
-        if ($activeClubsCount >= $maxClubs) {
+        if (! $alreadyIn && MembershipView::clubCount((int) $user->id) >= MembershipView::maxClubs()) {
             return $this->errorResponse(
-                message: "Player club limit reached. You can join a maximum of {$maxClubs} clubs.",
+                message: MembershipView::clubLimitMessage(),
                 code: Response::HTTP_UNPROCESSABLE_ENTITY
             );
         }

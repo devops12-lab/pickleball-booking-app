@@ -1,7 +1,6 @@
 <?php
 
 use App\Http\Controllers\Api\V1\Admin\AdminSettingsController;
-use App\Http\Controllers\Api\V1\Admin\AdvertisementController;
 use App\Http\Controllers\Api\V1\Admin\AnalyticsController;
 use App\Http\Controllers\Api\V1\Admin\CeoAnalyticsController;
 use App\Http\Controllers\Api\V1\Admin\ClubController as AdminClubController;
@@ -15,10 +14,13 @@ use App\Http\Controllers\Api\V1\Auth\AdminAuthController;
 use App\Http\Controllers\Api\V1\Compat\AdminBillingController as CompatAdminBillingController;
 use App\Http\Controllers\Api\V1\Compat\AdminDashboardController as CompatAdminDashboardController;
 use App\Http\Controllers\Api\V1\Compat\AdminEmailSettingsController;
+use App\Http\Controllers\Api\V1\Compat\AdminOrganizerController;
 use App\Http\Controllers\Api\V1\Compat\AdminOrgController as CompatAdminOrgController;
 use App\Http\Controllers\Api\V1\Compat\AdminRatingController;
 use App\Http\Controllers\Api\V1\Compat\AdminUserController as CompatAdminUserController;
+use App\Http\Controllers\Api\V1\Compat\AdvertisementController;
 use App\Http\Controllers\Api\V1\Compat\CompetitionAdminController;
+use App\Http\Controllers\Api\V1\Compat\NotificationController;
 use App\Http\Controllers\Api\V1\Compat\PlatformController;
 use Illuminate\Support\Facades\Route;
 
@@ -49,6 +51,11 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
 Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throttle:api'])->group(function (): void {
     Route::get('/dashboard', [CompatAdminDashboardController::class, 'index'])->name('dashboard');
 
+    // The Super Admin's own notification inbox, behind their bell.
+    Route::get('/notifications', [NotificationController::class, 'index'])->name('notifications.index');
+    Route::post('/notifications/read-all', [NotificationController::class, 'readAll'])->name('notifications.read_all');
+    Route::post('/notifications/{notification}/read', [NotificationController::class, 'read'])->name('notifications.read');
+
     // Group 21: disputed match results and result reversal.
     Route::get('/disputes', [CompetitionAdminController::class, 'disputes'])->name('disputes.index');
     Route::post('/matches/{match}/resolve', [CompetitionAdminController::class, 'resolve'])->name('matches.resolve');
@@ -68,14 +75,25 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throt
     Route::get('/clubs', [CompatAdminOrgController::class, 'clubs'])->name('clubs.index');
     Route::get('/clubs/{club}', [CompatAdminOrgController::class, 'club'])->name('clubs.show');
     Route::post('/clubs/{club}/decision', [CompatAdminOrgController::class, 'decideClub'])->name('clubs.decision');
+    Route::delete('/clubs/{club}', [CompatAdminOrgController::class, 'deleteClub'])->name('clubs.destroy');
+
+    // Organizer sign-ups: an account cannot sign in until it is approved here.
+    Route::get('/organizer-applications', [AdminOrganizerController::class, 'index'])->name('organizer_applications.index');
+    Route::post('/organizer-applications/{application}/decision', [AdminOrganizerController::class, 'decide'])
+        ->middleware('throttle:sensitive')
+        ->name('organizer_applications.decision');
     // Group 18: plans, venue subscriptions, invoices and revenue.
     Route::get('/plans', [CompatAdminBillingController::class, 'plans'])->name('plans.index');
     Route::post('/plans', [CompatAdminBillingController::class, 'storePlan'])->name('plans.store');
     Route::patch('/plans/{code}', [CompatAdminBillingController::class, 'updatePlan'])->name('plans.update');
+    Route::delete('/plans/{code}', [CompatAdminBillingController::class, 'destroyPlan'])
+        ->middleware('throttle:sensitive')
+        ->name('plans.destroy');
     Route::get('/subscriptions', [CompatAdminBillingController::class, 'subscriptions'])->name('billing.subscriptions.index');
     Route::get('/subscriptions/{subscription}', [CompatAdminBillingController::class, 'subscription'])->name('billing.subscriptions.show');
     Route::post('/subscriptions/{subscription}/extend-trial', [CompatAdminBillingController::class, 'extendTrial'])->name('billing.subscriptions.extend_trial');
     Route::post('/subscriptions/{subscription}/change-plan', [CompatAdminBillingController::class, 'changePlan'])->name('billing.subscriptions.change_plan');
+    Route::post('/subscriptions/{subscription}/end-trial', [CompatAdminBillingController::class, 'endTrial'])->name('billing.subscriptions.end_trial');
     Route::get('/invoices', [CompatAdminBillingController::class, 'invoices'])->name('billing.invoices.index');
     Route::post('/invoices/{invoice}/mark-paid', [CompatAdminBillingController::class, 'markPaid'])->name('billing.invoices.mark_paid');
     Route::post('/invoices/{invoice}/void', [CompatAdminBillingController::class, 'voidInvoice'])->name('billing.invoices.void');
@@ -84,10 +102,14 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throt
     // Admin Club CRUD (list and show handled by CompatAdminOrgController above)
     Route::post('/clubs', [AdminClubController::class, 'store'])->middleware('throttle:resource-creation')->name('clubs.store');
     Route::patch('/clubs/{club}/admin', [AdminClubController::class, 'update'])->name('clubs.update');
-    Route::delete('/clubs/{club}', [AdminClubController::class, 'destroy'])->name('clubs.destroy');
 
     Route::get('/users', [CompatAdminUserController::class, 'index'])->name('users.index');
+    Route::post('/users', [CompatAdminUserController::class, 'store'])
+        ->middleware('throttle:resource-creation')
+        ->name('users.store');
     Route::get('/users/{user}', [CompatAdminUserController::class, 'show'])->name('users.show');
+    Route::patch('/users/{user}', [CompatAdminUserController::class, 'update'])->name('users.update');
+    Route::delete('/users/{user}', [CompatAdminUserController::class, 'destroy'])->name('users.destroy');
     Route::patch('/users/{user}/status', [CompatAdminUserController::class, 'updateStatus'])->name('users.status');
     Route::post('/users/{user}/password-reset', [CompatAdminUserController::class, 'sendPasswordReset'])->name('users.password_reset');
 
@@ -132,26 +154,6 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throt
         Route::get('/subscriptions', [CeoAnalyticsController::class, 'subscriptions'])->name('subscriptions');
         Route::get('/clubs', [CeoAnalyticsController::class, 'clubs'])->name('clubs');
         Route::get('/tournaments', [CeoAnalyticsController::class, 'tournaments'])->name('tournaments');
-        Route::get('/advertisements', [CeoAnalyticsController::class, 'advertisements'])->name('advertisements');
-    });
-
-    /*
-    |--------------------------------------------------------------------------
-    | Advertisements (/api/v1/admin/advertisements)
-    |--------------------------------------------------------------------------
-    */
-    Route::prefix('advertisements')->name('advertisements.')->group(function (): void {
-        Route::get('/', [AdvertisementController::class, 'index'])->name('index');
-        Route::post('/', [AdvertisementController::class, 'store'])->middleware('throttle:resource-creation')->name('store');
-        Route::get('/requests', [AdvertisementController::class, 'requests'])->name('requests.index');
-        Route::get('/requests/{advertisementRequest}', [AdvertisementController::class, 'showRequest'])->whereNumber('advertisementRequest')->name('requests.show');
-        Route::patch('/requests/{advertisementRequest}/review', [AdvertisementController::class, 'reviewRequest'])->whereNumber('advertisementRequest')->name('requests.review');
-        Route::get('/{advertisement}', [AdvertisementController::class, 'show'])->whereNumber('advertisement')->name('show');
-        Route::patch('/{advertisement}', [AdvertisementController::class, 'update'])->whereNumber('advertisement')->name('update');
-        Route::delete('/{advertisement}', [AdvertisementController::class, 'destroy'])->whereNumber('advertisement')->name('destroy');
-        Route::post('/{advertisement}/publish', [AdvertisementController::class, 'publish'])->whereNumber('advertisement')->name('publish');
-        Route::post('/{advertisement}/pause', [AdvertisementController::class, 'pause'])->whereNumber('advertisement')->name('pause');
-        Route::patch('/{advertisement}/status', [AdvertisementController::class, 'updateStatus'])->whereNumber('advertisement')->name('status');
     });
 
     // Group 19: the audit log, announcements and platform settings.
@@ -160,6 +162,11 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throt
     Route::post('/announcements', [PlatformController::class, 'storeAnnouncement'])->name('announcements.store');
     Route::patch('/announcements/{announcement}', [PlatformController::class, 'updateAnnouncement'])->name('announcements.update');
     Route::post('/announcements/{announcement}/end', [PlatformController::class, 'endAnnouncement'])->name('announcements.end');
+    // Paid banners for the player home carousel.
+    Route::get('/advertisements', [AdvertisementController::class, 'adminIndex'])->name('advertisements.index');
+    Route::post('/advertisements', [AdvertisementController::class, 'store'])->name('advertisements.store');
+    Route::patch('/advertisements/{advertisement}', [AdvertisementController::class, 'update'])->name('advertisements.update');
+    Route::delete('/advertisements/{advertisement}', [AdvertisementController::class, 'destroy'])->name('advertisements.destroy');
     Route::get('/settings', [PlatformController::class, 'adminSettings'])->name('settings');
     Route::put('/settings', [PlatformController::class, 'updateSettings'])->name('settings.update');
     Route::get('/email-settings', [AdminEmailSettingsController::class, 'show'])->name('email_settings.show');

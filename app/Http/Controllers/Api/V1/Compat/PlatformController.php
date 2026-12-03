@@ -11,6 +11,7 @@ use App\Models\PlatformSetting;
 use App\Support\Compat\AdminView;
 use App\Support\Compat\PlatformView;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -73,6 +74,37 @@ class PlatformController extends Controller
             $errors['trial_days'] = ['Choose 7 to 60 days.'];
         }
 
+        $maxClubsInput = $request->input('max_player_clubs');
+        $maxClubs = null;
+
+        if (is_int($maxClubsInput)) {
+            $maxClubs = $maxClubsInput;
+        } elseif (is_float($maxClubsInput) && floor($maxClubsInput) === $maxClubsInput) {
+            $maxClubs = (int) $maxClubsInput;
+        } elseif (is_string($maxClubsInput) && ctype_digit($maxClubsInput)) {
+            $maxClubs = (int) $maxClubsInput;
+        }
+
+        if ($maxClubs === null || $maxClubs < 1 || $maxClubs > 20) {
+            $errors['max_player_clubs'] = ['Choose 1 to 20 clubs.'];
+        }
+
+        // How long a GCash/Maya booking holds its court while the receipt is sent.
+        $holdInput = $request->input('booking_hold_minutes');
+        $holdMinutes = null;
+
+        if (is_int($holdInput)) {
+            $holdMinutes = $holdInput;
+        } elseif (is_float($holdInput) && floor($holdInput) === $holdInput) {
+            $holdMinutes = (int) $holdInput;
+        } elseif (is_string($holdInput) && ctype_digit($holdInput)) {
+            $holdMinutes = (int) $holdInput;
+        }
+
+        if ($holdMinutes === null || $holdMinutes < 1 || $holdMinutes > 60) {
+            $errors['booking_hold_minutes'] = ['Choose 1 to 60 minutes.'];
+        }
+
         $email = mb_strtolower(trim((string) $request->input('support_email', '')));
         if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
             $errors['support_email'] = ['Enter a valid email.'];
@@ -81,6 +113,21 @@ class PlatformController extends Controller
         $phone = trim((string) $request->input('support_phone', ''));
         if (preg_match('/^[0-9+][0-9 -]{6,16}$/', $phone) !== 1) {
             $errors['support_phone'] = ['Enter a phone number, like 0917 555 0100.'];
+        }
+
+        // Optional: a Facebook Page link beside the support email and phone.
+        $facebookInput = trim((string) $request->input('support_facebook_url', ''));
+        $facebookUrl = '';
+        if ($facebookInput !== '') {
+            $facebookUrl = preg_match('#^https?://#i', $facebookInput) === 1
+                ? $facebookInput
+                : 'https://'.$facebookInput;
+            $facebookHost = strtolower((string) parse_url($facebookUrl, PHP_URL_HOST));
+            $facebookHost = (string) preg_replace('/^www\./', '', $facebookHost);
+
+            if (filter_var($facebookUrl, FILTER_VALIDATE_URL) === false || ! in_array($facebookHost, ['facebook.com', 'm.facebook.com', 'web.facebook.com', 'fb.com', 'fb.me'], true)) {
+                $errors['support_facebook_url'] = ['Enter a Facebook Page link, like https://facebook.com/yourpage.'];
+            }
         }
 
         $signupsOpen = $request->input('venue_signups_open');
@@ -93,11 +140,17 @@ class PlatformController extends Controller
         }
 
         $before = PlatformView::settings();
+        // The QR images have their own upload endpoints: keep whatever is stored
+        // so saving the account details never clears them.
         $after = [
+            ...$before,
             'trial_days' => (int) $trialDays,
+            'booking_hold_minutes' => (int) $holdMinutes,
+            'max_player_clubs' => (int) $maxClubs,
             'venue_signups_open' => $signupsOpen,
             'support_email' => $email,
             'support_phone' => $phone,
+            'support_facebook_url' => $facebookUrl,
         ];
 
         if ($before !== $after) {
@@ -105,6 +158,12 @@ class PlatformController extends Controller
 
             if ($before['trial_days'] !== $after['trial_days']) {
                 $changes[] = 'free trial '.$before['trial_days'].' → '.$after['trial_days'].' days';
+            }
+            if ($before['booking_hold_minutes'] !== $after['booking_hold_minutes']) {
+                $changes[] = 'court hold for online payment '.$before['booking_hold_minutes'].' → '.$after['booking_hold_minutes'].' minutes';
+            }
+            if ($before['max_player_clubs'] !== $after['max_player_clubs']) {
+                $changes[] = 'players can join '.$after['max_player_clubs'].' clubs (was '.$before['max_player_clubs'].')';
             }
             if ($before['venue_signups_open'] !== $after['venue_signups_open']) {
                 $changes[] = 'new venue sign-ups '.($after['venue_signups_open'] ? 'opened' : 'closed');
@@ -115,13 +174,19 @@ class PlatformController extends Controller
             if ($before['support_phone'] !== $after['support_phone']) {
                 $changes[] = 'support phone '.$after['support_phone'];
             }
+            if ($before['support_facebook_url'] !== $after['support_facebook_url']) {
+                $changes[] = 'support Facebook page '.($after['support_facebook_url'] !== '' ? $after['support_facebook_url'] : 'hidden');
+            }
 
             DB::transaction(function () use ($after, $changes): void {
                 $rows = [
                     ['trial_days', (string) $after['trial_days'], 'integer'],
+                    ['booking_hold_minutes', (string) $after['booking_hold_minutes'], 'integer'],
+                    ['max_player_clubs', (string) $after['max_player_clubs'], 'integer'],
                     ['venue_signups_open', $after['venue_signups_open'] ? '1' : '0', 'boolean'],
                     ['support_email', $after['support_email'], 'string'],
                     ['support_phone', $after['support_phone'], 'string'],
+                    ['support_facebook_url', $after['support_facebook_url'], 'string'],
                 ];
 
                 foreach ($rows as [$key, $value, $type]) {
@@ -339,9 +404,11 @@ class PlatformController extends Controller
         $type = trim((string) $request->query('type', ''));
         $page = max(1, (int) $request->query('page', 1));
 
-        $query = AuditLog::query()->with('user');
+        $query = AuditLog::query()->with(['user.tenantUsers.role']);
 
-        if ($type === 'billing') {
+        if ($type === 'access') {
+            $query->where('action', 'like', 'auth.%');
+        } elseif ($type === 'billing') {
             $this->whereBilling($query);
         } elseif ($type === 'competition') {
             $query->where(function ($where): void {
@@ -362,6 +429,7 @@ class PlatformController extends Controller
                 'user' => ['user'],
                 'plan' => ['plan'],
                 'announcement' => ['announcement'],
+                'advertisement' => ['advertisement'],
                 'settings' => ['settings'],
                 default => null,
             };
@@ -377,6 +445,8 @@ class PlatformController extends Controller
             $like = '%'.$q.'%';
             $query->where(function ($where) use ($like): void {
                 $where->where('new_values', 'like', $like)
+                    ->orWhere('action', 'like', $like)
+                    ->orWhere('entity_type', 'like', $like)
                     ->orWhereHas('user', function ($user) use ($like): void {
                         $user->where('name', 'like', $like)->orWhere('email', 'like', $like);
                     });
@@ -404,7 +474,7 @@ class PlatformController extends Controller
     }
 
     /**
-     * @param  \Illuminate\Database\Eloquent\Builder<AuditLog>  $query
+     * @param  Builder<AuditLog>  $query
      */
     private function whereBilling($query): void
     {

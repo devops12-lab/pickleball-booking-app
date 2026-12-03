@@ -11,6 +11,7 @@ use App\Models\OpenPlaySession;
 use App\Models\PlayerProfile;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Support\Compat\CompetitionView;
 use App\Support\Compat\Contract;
 use App\Support\Compat\MatchEngine;
 use App\Support\Compat\MatchView;
@@ -196,7 +197,7 @@ class MatchController extends Controller
 
         if ($court !== null && $session === null
             && ! $user->isSystemAdmin()
-            && ! \App\Support\Compat\CompetitionView::canManageVenue((int) $court->tenant_id, $uid)) {
+            && ! CompetitionView::canManageVenue((int) $court->tenant_id, $uid)) {
             $errors['court_id'] = ["Only the venue's staff can put a match on its court."];
         }
 
@@ -414,6 +415,16 @@ class MatchController extends Controller
                 "/matches/{$match->id}",
             );
         }
+
+        // The Super Admins settle disputes, so they hear about it too.
+        NotificationService::notifyAdmins(
+            (int) $user->id,
+            'matches',
+            'result_disputed_admin',
+            'A result needs a decision',
+            "{$user->name} disputed a result: \"{$reason}\"",
+            '/competition',
+        );
 
         return $this->detailResponse($match, $request);
     }

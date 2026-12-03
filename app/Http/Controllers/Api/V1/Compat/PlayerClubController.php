@@ -35,12 +35,17 @@ class PlayerClubController extends Controller
             ->map(function (ClubMember $membership) use ($userId): array {
                 $club = $membership->club;
 
+                // A club still waiting for review is runnable by its owner and admins, so
+                // it stays in their organizer lists; only hosting waits for approval.
+                $canManage = CommunityView::canManageCommunity($club, $userId);
+
                 return [
                     'club' => CommunityView::communityListing($club),
                     'membership' => CommunityView::memberSummary($membership),
+                    'can_manage' => $canManage,
                     'can_host' => $membership->status === 'active'
                         && ($club->status ?: 'active') === 'active'
-                        && CommunityView::canManageCommunity($club, $userId),
+                        && $canManage,
                 ];
             })
             ->values()

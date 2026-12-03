@@ -100,8 +100,7 @@ class CalendarController extends Controller
      */
     private function openingWindow($courts, CarbonImmutable $day): array
     {
-        $opens = [];
-        $closes = [];
+        $spans = [];
 
         foreach ($courts as $court) {
             $hours = collect(Contract::hours($court))->firstWhere('weekday', $day->dayOfWeek);
@@ -110,16 +109,15 @@ class CalendarController extends Controller
                 continue;
             }
 
-            $opens[] = $hours['opens_at'];
-            $closes[] = $hours['closes_at'];
+            $spans[] = ['opens_at' => $hours['opens_at'], 'closes_at' => $hours['closes_at']];
         }
 
-        $open = $opens === [] ? '06:00' : min($opens);
-        $close = $closes === [] ? '22:00' : max($closes);
+        if ($spans === []) {
+            return Contract::hoursWindow($day->format('Y-m-d'), '06:00', '22:00', $day->timezone);
+        }
 
-        return [
-            CarbonImmutable::parse($day->format('Y-m-d').' '.$open, $day->timezone),
-            CarbonImmutable::parse($day->format('Y-m-d').' '.$close, $day->timezone),
-        ];
+        // An overnight court closes on the next date, so the latest close is the
+        // one furthest from the start of the day, not the largest clock string.
+        return Contract::widestWindow($day->format('Y-m-d'), $spans, $day->timezone);
     }
 }

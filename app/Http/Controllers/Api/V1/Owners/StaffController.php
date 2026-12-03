@@ -37,9 +37,10 @@ class StaffController extends Controller
     {
         $tenantId = $this->tenantContext->getTenantId();
 
+        // The owner runs the venue rather than working as one of its staff.
         $staffMembers = TenantUser::with(['user', 'role'])
             ->where('tenant_id', $tenantId)
-            ->whereHas('role', fn ($q) => $q->whereIn('name', ['staff', 'owner']))
+            ->whereHas('role', fn ($q) => $q->where('name', '!=', 'owner'))
             ->get();
 
         return $this->successResponse(

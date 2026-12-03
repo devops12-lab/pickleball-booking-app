@@ -1,6 +1,5 @@
 <?php
 
-use App\Http\Controllers\Api\V1\AdvertisementTrackingController;
 use App\Http\Controllers\Api\V1\FormDraftController;
 use Illuminate\Support\Facades\Route;
 
@@ -74,9 +73,5 @@ Route::prefix('v1')->group(function (): void {
             Route::patch('/{formDraft}', [FormDraftController::class, 'update'])->name('update');
             Route::delete('/{formDraft}', [FormDraftController::class, 'destroy'])->name('destroy');
         });
-
-        // Advertisement tracking (any authenticated user)
-        Route::post('/advertisements/{advertisement}/impression', [AdvertisementTrackingController::class, 'impression'])->name('advertisements.impression');
-        Route::post('/advertisements/{advertisement}/click', [AdvertisementTrackingController::class, 'click'])->name('advertisements.click');
     });
 });

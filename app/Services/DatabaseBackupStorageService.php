@@ -134,6 +134,37 @@ class DatabaseBackupStorageService
     }
 
     /**
+     * Move a validated dump from the staging path into permanent storage.
+     *
+     * Local disks are moved so storage never briefly holds a partial file;
+     * remote disks are streamed because they cannot be renamed.
+     */
+    public function storeGenerated(string $storedPath, string $localPath): void
+    {
+        $storedPath = $this->validateStoredPath($storedPath);
+
+        if (! is_file($localPath)) {
+            throw new BackupException('The generated backup file could not be found.');
+        }
+
+        if (! $this->isLocal()) {
+            $this->putFromPath($storedPath, $localPath);
+
+            return;
+        }
+
+        $destination = $this->disk()->path($storedPath);
+
+        if (is_file($destination) && ! @unlink($destination)) {
+            throw new BackupException('The previous backup file could not be replaced.');
+        }
+
+        if (! @rename($localPath, $destination)) {
+            throw new BackupException('The generated backup file could not be moved into storage.');
+        }
+    }
+
+    /**
      * Copy a local file onto the configured disk without loading it in memory.
      */
     public function putFromPath(string $storedPath, string $localPath): void

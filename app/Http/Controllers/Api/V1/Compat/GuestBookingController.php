@@ -6,7 +6,10 @@ use App\Models\Booking;
 use App\Models\GuestBookingCode;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
+use App\Services\Mail\BookingMailService;
 use App\Services\Mail\EmailSettingsService;
+use App\Support\Compat\Contract;
+use App\Support\Compat\PlatformView;
 use App\Support\Compat\PlayerBookingView;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -35,9 +38,10 @@ class GuestBookingController extends PlayerBookingController
     public function __construct(
         BookingAvailabilityService $availability,
         BookingHoldService $holds,
+        BookingMailService $bookingMail,
         private readonly EmailSettingsService $mail,
     ) {
-        parent::__construct($availability, $holds);
+        parent::__construct($availability, $holds, $bookingMail);
     }
 
     /**
@@ -203,7 +207,7 @@ class GuestBookingController extends PlayerBookingController
             return $this->fieldError('notes', 'Keep notes under 300 characters.');
         }
 
-        $methods = $this->payMethods($club['settings']);
+        $methods = $this->payMethods(Contract::bookingPayments($tenant));
         $method = (string) $request->input('payment_method', '');
 
         if (! in_array($method, $methods, true)) {
@@ -247,7 +251,7 @@ class GuestBookingController extends PlayerBookingController
                 'status' => $hold ? 'pending' : 'confirmed',
                 'source' => 'guest_web',
                 'payment_method' => $method,
-                'hold_expires_at' => $hold ? now()->addMinutes(30) : null,
+                'hold_expires_at' => $hold ? now()->addMinutes(PlatformView::bookingHoldMinutes()) : null,
                 'notes' => $notes !== '' ? $notes : null,
             ]);
 
@@ -273,6 +277,8 @@ class GuestBookingController extends PlayerBookingController
             ], Response::HTTP_CONFLICT);
         }
 
+        $this->bookingMail->sendBookingConfirmed($booking->fresh());
+
         return $this->successResponse(
             data: PlayerBookingView::view($booking->fresh(), 'guest:'.$email),
             message: 'Court booked.',
@@ -292,7 +298,7 @@ class GuestBookingController extends PlayerBookingController
         }
 
         [$booking, $email] = $found;
-        $this->expireHolds();
+        $this->cancelExpiredHolds();
 
         return $this->successResponse(
             data: PlayerBookingView::view($booking->refresh(), 'guest:'.$email)
@@ -363,12 +369,17 @@ class GuestBookingController extends PlayerBookingController
             );
         }
 
-        $this->expireHolds();
+        $this->cancelExpiredHolds();
 
+        // The code plus the email it was booked with is the whole credential. A
+        // booking made while signed in opens here too, for players who booked on
+        // a phone and lost the session: the email has to be the account's own.
         $booking = Booking::query()
             ->where('booking_reference', $code)
-            ->where('guest_email', $email)
-            ->where('source', 'guest_web')
+            ->where(function ($query) use ($email): void {
+                $query->where('guest_email', $email)
+                    ->orWhereHas('user', fn ($user) => $user->whereRaw('LOWER(email) = ?', [$email]));
+            })
             ->first();
 
         if ($booking === null) {

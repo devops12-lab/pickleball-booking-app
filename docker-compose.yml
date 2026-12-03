@@ -18,7 +18,7 @@ x-php-common: &php-common
   env_file:
     - ${DOCKER_ENV_FILE:-.env.docker}
   volumes:
-    - app_storage:/var/www/courtflex/storage/app
+    - app_storage:/var/www/courtflex-backend/storage/app
   ulimits: *high-concurrency-ulimits
   networks:
     - courtflex_internal
@@ -39,7 +39,7 @@ services:
     environment:
       TZ: ${APP_TIMEZONE:-UTC}
     volumes:
-      - app_storage:/var/www/courtflex/storage/app:ro
+      - app_storage:/var/www/courtflex-backend/storage/app:ro
     ulimits: *high-concurrency-ulimits
     depends_on:
       app:

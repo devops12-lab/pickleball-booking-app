@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROLE="${CONTAINER_ROLE:-app}"
-APP_DIR="/var/www/courtflex"
+APP_DIR="/var/www/courtflex-backend"
 export TZ="${APP_TIMEZONE:-UTC}"
 
 cd "$APP_DIR"

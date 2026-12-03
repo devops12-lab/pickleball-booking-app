@@ -64,7 +64,7 @@ FROM php-base AS vendor
 
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
-WORKDIR /var/www/courtflex
+WORKDIR /var/www/courtflex-backend
 
 COPY composer.json composer.lock ./
 RUN composer install \
@@ -94,9 +94,9 @@ RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
 COPY docker/php/php.ini "$PHP_INI_DIR/conf.d/99-courtflex.ini"
 COPY docker/php/www.conf /usr/local/etc/php-fpm.d/www.conf
 
-WORKDIR /var/www/courtflex
+WORKDIR /var/www/courtflex-backend
 
-COPY --from=vendor --chown=www-data:www-data /var/www/courtflex .
+COPY --from=vendor --chown=www-data:www-data /var/www/courtflex-backend .
 COPY --from=frontend --chown=www-data:www-data /build/public/build public/build
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -126,6 +126,6 @@ FROM nginx:1.27-alpine AS nginx
 
 COPY docker/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY docker/nginx/default.conf /etc/nginx/conf.d/default.conf
-COPY --from=app /var/www/courtflex/public /var/www/courtflex/public
+COPY --from=app /var/www/courtflex-backend/public /var/www/courtflex-backend/public
 
 EXPOSE 80

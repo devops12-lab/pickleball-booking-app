@@ -3,7 +3,7 @@ title: Ubuntu VPS Docker Compose deployment
 category: System architecture
 status: Implemented
 order: 55
-summary: Step-by-step guide to deploying CourtFlex on a fresh Ubuntu VPS using Docker Compose, including sudo user setup, SSH and UFW firewall hardening, kernel tuning, Host Nginx + Let's Encrypt HTTPS, scheduled backups (02:00 AM Asia/Manila), queue workers, and high-concurrency scaling.
+summary: Step-by-step guide to deploying CourtFlex on a fresh Ubuntu VPS using Docker Compose, including sudo user setup, SSH and UFW firewall hardening, kernel tuning, Nginx Proxy Manager + Let's Encrypt HTTPS, scheduled backups (02:00 AM Asia/Manila), queue workers, and high-concurrency scaling.
 sources:
   - Dockerfile
   - docker-compose.yml
@@ -32,8 +32,9 @@ This guide walks step by step through deploying **CourtFlex** (Laravel 13 / PHP 
 Internet (HTTPS :443 / HTTP :80)
         │
         ▼
-Host Nginx + Certbot (TLS Termination)
-        │  proxy_pass http://127.0.0.1:9000
+Nginx Proxy Manager (jc21/nginx-proxy-manager:latest — TLS + Let's Encrypt)
+        │  Admin UI on 127.0.0.1:81 (SSH tunnel)
+        │  Forward: http://host.docker.internal:9000
         ▼
 ┌────────────────────────────────────────────────────────────────┐
 │ Docker Compose Network (courtflex_internal — private)          │
@@ -51,19 +52,19 @@ Host Nginx + Certbot (TLS Termination)
 
 ### Target Plan & VPS Sizing (Baseline: KVM 2 — 2 vCPU / 8 GB RAM / 100 GB NVMe / 8 TB Bandwidth)
 
-The default `.env.docker` settings in Step 6 are tuned specifically for a **KVM 2 VPS (2 vCPU Cores, 8 GB RAM, 100 GB NVMe, 8 TB Bandwidth)** so MySQL, Redis, PHP-FPM, queue workers, and scheduled backups run smoothly with ~1.8 GB RAM headroom and zero OOM risk.
+The default `.env.docker` settings in Step 6 are tuned specifically for a **KVM 2 VPS (2 vCPU Cores, 8 GB RAM, 100 GB NVMe, 8 TB Bandwidth)** so MySQL, Redis, PHP-FPM, queue workers, scheduled backups, and Nginx Proxy Manager run smoothly with ~1.7 GB RAM headroom and zero OOM risk.
 
 #### KVM 2 (8 GB RAM) Memory Budget
 
 | Component | Target RAM | KVM 2 Setting |
 | --- | --- | --- |
-| Ubuntu OS + Host Nginx + Docker | ~600 MB | + 2 GB NVMe swap safety net |
+| Ubuntu OS + Docker + Nginx Proxy Manager | ~700 MB | + 2 GB NVMe swap safety net |
 | MySQL 8.4 (`mysql`) | ~2.8 GB | `MYSQL_INNODB_BUFFER_POOL_SIZE=2G`, `MYSQL_INNODB_REDO_LOG_CAPACITY=512M`, `MYSQL_MAX_CONNECTIONS=300` |
 | Redis 7 (`redis`) | ~900 MB | `REDIS_MAXMEMORY=768mb` (leaves COW headroom for AOF/RDB forks) |
 | PHP-FPM (`app`, 1 replica) | ~1.4 GB peak | `APP_REPLICAS=1`, `PHP_FPM_PM=dynamic`, `PHP_FPM_PM_MAX_CHILDREN=30` |
 | Queue Workers (`queue`, 2 replicas) | ~250 MB | `QUEUE_REPLICAS=2` (`--memory=256` cap each) |
-| Backup Worker + Scheduler + Nginx + phpMyAdmin | ~300 MB | 1 replica each (`mysqldump` streams to disk) |
-| **Total Peak Usage** | **~6.25 GB / 8 GB** | **~1.75 GB free for OS page cache & traffic spikes** |
+| Backup Worker + Scheduler + App Nginx + phpMyAdmin | ~300 MB | 1 replica each (`mysqldump` streams to disk) |
+| **Total Peak Usage** | **~6.35 GB / 8 GB** | **~1.65 GB free for OS page cache & traffic spikes** |
 
 #### Upgrade Path Beyond KVM 2
 
@@ -148,10 +149,7 @@ sudo sshd -t && sudo systemctl reload ssh
 ```
 
 > [!TIP]
-> **Optional passwordless `sudo` for CI/CD deployments:** If automated pipelines need to reload Nginx without a password prompt, create a narrow rule using `sudo visudo -f /etc/sudoers.d/deploy` instead of granting unrestricted `NOPASSWD: ALL`:
-> ```sudoers
-> deploy ALL=(root) NOPASSWD: /usr/sbin/nginx -t, /usr/bin/systemctl reload nginx, /usr/bin/certbot
-> ```
+> **Optional passwordless `sudo` for CI/CD deployments:** Once `deploy` is added to the `docker` group in Step 4, `docker compose` commands run without `sudo`. Avoid granting unrestricted `NOPASSWD: ALL` in `sudoers`.
 
 ---
 
@@ -159,7 +157,7 @@ sudo sshd -t && sudo systemctl reload ssh
 
 ### 3.1 Firewall Rules (`ufw`)
 
-Only expose **SSH (`22`)**, **HTTP (`80`)**, and **HTTPS (`443`)**. Keep Docker ports **`9000`** (internal app behind host Nginx), **`9002`** (phpMyAdmin), **`3306`** (MySQL), and **`6379`** (Redis) blocked from the public internet:
+Only expose **SSH (`22`)**, **HTTP (`80`)**, and **HTTPS (`443`)**. Keep ports **`81`** (Nginx Proxy Manager Admin UI), **`9000`** (internal app behind Nginx Proxy Manager), **`9002`** (phpMyAdmin), **`3306`** (MySQL), and **`6379`** (Redis) blocked from the public internet:
 
 ```bash
 sudo ufw default deny incoming
@@ -172,7 +170,7 @@ sudo ufw status verbose
 ```
 
 > [!WARNING]
-> **Docker, UFW & Provider Firewall (e.g., Hostinger hPanel):** Docker directly manages `iptables` rules when a container publishes `0.0.0.0:PORT`. In your VPS provider's external firewall (such as Hostinger **hPanel → VPS → Security → Firewall**), create an allowlist permitting **only** TCP ports **`22` (SSH)**, **`80` (HTTP)**, and **`443` (HTTPS)** so ports `9000` and `9002` (phpMyAdmin) cannot be reached directly from the public internet.
+> **Docker, UFW & Provider Firewall (e.g., Hostinger hPanel):** Docker directly manages `iptables` rules when a container publishes `0.0.0.0:PORT`. In your VPS provider's external firewall (such as Hostinger **hPanel → VPS → Security → Firewall**), create an allowlist permitting **only** TCP ports **`22` (SSH)**, **`80` (HTTP)**, and **`443` (HTTPS)** so ports `81` (NPM Admin), `9000`, and `9002` (phpMyAdmin) cannot be reached directly from the public internet.
 
 ### 3.2 Linux Kernel Tuning (1M+ User Concurrency)
 
@@ -246,21 +244,21 @@ docker compose version
 Create the application directory owned by `deploy:deploy`:
 
 ```bash
-sudo mkdir -p /var/www/courtflex
-sudo chown -R deploy:deploy /var/www/courtflex
+sudo mkdir -p /var/www/courtflex-backend
+sudo chown -R deploy:deploy /var/www/courtflex-backend
 ```
 
-Clone your repository into `/var/www/courtflex`:
+Clone your repository into `/var/www/courtflex-backend`:
 
 ```bash
-git clone <YOUR_GIT_REPOSITORY_URL> /var/www/courtflex
-cd /var/www/courtflex
+git clone <YOUR_GIT_REPOSITORY_URL> /var/www/courtflex-backend
+cd /var/www/courtflex-backend
 ```
 
 Ensure executable permissions on scripts if needed (Docker's `Dockerfile` also applies `chmod +x` to `docker/entrypoint.sh` during image build):
 
 ```bash
-chmod 755 /var/www/courtflex
+chmod 755 /var/www/courtflex-backend
 ```
 
 ---
@@ -380,7 +378,7 @@ ls -la .env.docker
 Build the multi-stage images (Vite 8 frontend assets, PHP 8.5 + extensions + MySQL/PostgreSQL/SQLite clients, Composer `--no-dev`, Nginx) and start all services:
 
 ```bash
-cd /var/www/courtflex
+cd /var/www/courtflex-backend
 docker compose up -d --build
 ```
 
@@ -410,66 +408,87 @@ docker compose exec app php artisan admin:create
 
 ---
 
-## Step 9: Configure Host Nginx Reverse Proxy & Free HTTPS (Let's Encrypt)
+## Step 9: Configure Nginx Proxy Manager & Free HTTPS (Let's Encrypt)
 
-Point your domain's DNS `A` record (`api.yourdomain.com`) to `YOUR_VPS_IP`, then install Nginx and Certbot on the Ubuntu host:
+Instead of installing host Nginx and Certbot manually, run **Nginx Proxy Manager (NPM)** in Docker following the [official Nginx Proxy Manager guide](https://nginxproxymanager.com/guide/). NPM manages ports `80` and `443`, routes domains via a web UI, and automatically issues and renews Let's Encrypt SSL certificates.
+
+> [!NOTE]
+> Make sure no host web server (Apache/Nginx) is occupying ports `80` or `443` on the fresh VPS (`sudo ss -tulpn | grep -E ':80|:443'`).
+
+### 9.1 Create the Nginx Proxy Manager Stack
+
+Point your domain's DNS `A` record (`api.yourdomain.com`) to `YOUR_VPS_IP`, then create `/opt/nginx-proxy-manager` owned by `deploy`:
 
 ```bash
-sudo apt install -y nginx certbot python3-certbot-nginx
+sudo mkdir -p /opt/nginx-proxy-manager
+sudo chown -R deploy:deploy /opt/nginx-proxy-manager
+cd /opt/nginx-proxy-manager
 ```
 
-Create the Nginx reverse-proxy config at `/etc/nginx/sites-available/courtflex`:
+Create `/opt/nginx-proxy-manager/compose.yaml`:
 
 ```bash
-sudo tee /etc/nginx/sites-available/courtflex > /dev/null <<'EOF'
-server {
-    listen 80;
-    listen [::]:80;
-    server_name api.yourdomain.com;
-
-    # Match container limit for 50 MB SQL backup uploads + multipart overhead
-    client_max_body_size 64M;
-
-    location / {
-        proxy_pass http://127.0.0.1:9000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-Port $server_port;
-
-        proxy_connect_timeout 10s;
-        proxy_send_timeout 120s;
-        proxy_read_timeout 120s;
-        proxy_buffering on;
-    }
-}
+cat <<'EOF' > /opt/nginx-proxy-manager/compose.yaml
+services:
+  npm:
+    image: jc21/nginx-proxy-manager:latest
+    restart: unless-stopped
+    ports:
+      - "80:80"             # Public HTTP (Let's Encrypt challenges & HTTPS redirect)
+      - "443:443"           # Public HTTPS
+      - "127.0.0.1:81:81"   # Admin Web UI (loopback only — access via SSH tunnel)
+    environment:
+      TZ: "Asia/Manila"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
 EOF
 ```
 
-Enable the site, test configuration, and reload Nginx:
+Start Nginx Proxy Manager:
 
 ```bash
-sudo ln -sf /etc/nginx/sites-available/courtflex /etc/nginx/sites-enabled/courtflex
-sudo rm -f /etc/nginx/sites-enabled/default
-sudo nginx -t
-sudo systemctl enable --now nginx
-sudo systemctl reload nginx
+docker compose up -d
+docker compose ps
 ```
 
-Issue the SSL certificate with Certbot (automatically configures HTTPS redirect & TLS 1.2/1.3):
+### 9.2 Access the Nginx Proxy Manager Admin UI Securely
+
+Because port `81` is bound to `127.0.0.1` for security, open an SSH tunnel from your local workstation:
 
 ```bash
-sudo certbot --nginx -d api.yourdomain.com --redirect --agree-tos -m ops@yourdomain.com
+ssh -L 81:127.0.0.1:81 deploy@YOUR_VPS_IP
 ```
 
-Verify automatic certificate renewal:
+Open **`http://localhost:81`** (or `http://127.0.0.1:81`) in your browser:
+- Current NPM versions prompt you to create your admin account on first launch.
+- Older NPM versions use the default credentials `admin@example.com` / `changeme` and immediately require changing them on first login.
 
-```bash
-sudo certbot renew --dry-run
-```
+### 9.3 Add the CourtFlex Proxy Host & SSL Certificate
+
+In the Nginx Proxy Manager Admin UI, go to **Hosts → Proxy Hosts → Add Proxy Host** and configure all three tabs:
+
+1. **Details tab:**
+   - **Domain Names:** `api.yourdomain.com`
+   - **Scheme:** `http`
+   - **Forward Hostname / IP:** `host.docker.internal`
+   - **Forward Port:** `9000`
+   - Enable **Block Common Exploits** and **Websockets Support**.
+2. **SSL tab:**
+   - **SSL Certificate:** select **Request a new SSL Certificate**
+   - Enable **Force SSL**, **HTTP/2 Support**, and **HSTS Enabled**
+   - Enter your email address for Let's Encrypt renewal notices and toggle **I Agree to the Let's Encrypt Terms of Service**.
+3. **Advanced tab → Custom Nginx Configuration:**
+   Paste the snippet below so 50 MB SQL database backup uploads and long API operations do not hit default Nginx limits (`413` / `504`):
+   ```nginx
+   client_max_body_size 64M;
+   proxy_connect_timeout 10s;
+   proxy_send_timeout 120s;
+   proxy_read_timeout 120s;
+   ```
+4. Click **Save**. NPM automatically requests the Let's Encrypt certificate, enables HTTPS on `https://api.yourdomain.com`, forwards `X-Forwarded-For` / `X-Forwarded-Proto` headers to CourtFlex, and auto-renews certificates in the background.
 
 ---
 
@@ -514,7 +533,7 @@ Then open **`http://localhost:9002`** (or `http://127.0.0.1:9002`) in your local
 ### Deploying Updates
 
 ```bash
-cd /var/www/courtflex
+cd /var/www/courtflex-backend
 git pull origin main
 docker compose up -d --build
 
@@ -591,9 +610,9 @@ docker stats --no-stream
 | Symptom | Cause | Resolution |
 | --- | --- | --- |
 | `permission denied` running `docker compose` | User not yet in `docker` group | Run `sudo usermod -aG docker $USER`, log out, and SSH back in |
-| `502 Bad Gateway` on public HTTPS domain | Host Nginx cannot reach `127.0.0.1:9000` or Docker `app` unhealthy | Check `docker compose ps` and `docker compose logs app nginx` |
-| `413 Request Entity Too Large` on SQL backup upload | Host Nginx missing `client_max_body_size 64M;` | Add `client_max_body_size 64M;` to `/etc/nginx/sites-available/courtflex` and run `sudo systemctl reload nginx` |
+| `502 Bad Gateway` on public HTTPS domain | Nginx Proxy Manager cannot reach `host.docker.internal:9000` or Docker `app` unhealthy | Verify `extra_hosts` in NPM `compose.yaml`, `docker compose ps`, and `docker compose logs app nginx` |
+| `413 Request Entity Too Large` on SQL backup upload | NPM Proxy Host missing `client_max_body_size 64M;` | Add `client_max_body_size 64M;` in the NPM Proxy Host **Advanced** tab and save |
 | `404` on `/docs-api-endpoints` | `API_DOCS_ENABLED=false` in `.env.docker` | Set `API_DOCS_ENABLED=true` in `.env.docker` and run `docker compose up -d` |
 | Backup stays `pending` | `backup-worker` not running or Redis unreachable | Check `docker compose ps backup-worker` and `docker compose logs backup-worker` |
 | Scheduled backups not triggering | `scheduler` container stopped or wrong timezone | Check `docker compose logs scheduler` and verify `DB_BACKUP_TIMEZONE=Asia/Manila` |
-| Rate limiter blocking all users together | External proxy headers not trusted or forwarded | Ensure `TRUSTED_PROXIES=*` in `.env.docker` and `X-Forwarded-For` is set in host Nginx |
+| Rate limiter blocking all users together | External proxy headers not trusted | Ensure `TRUSTED_PROXIES=*` in `.env.docker` (NPM sends `X-Forwarded-For` automatically) |

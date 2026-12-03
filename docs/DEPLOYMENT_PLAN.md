@@ -379,7 +379,7 @@ slowlog = /var/log/php/courtflex-slow.log
 request_slowlog_timeout = 5s
 
 ; Security
-php_admin_value[open_basedir] = /var/www/courtflex:/tmp
+php_admin_value[open_basedir] = /var/www/courtflex-backend:/tmp
 php_admin_value[disable_functions] = exec,passthru,shell_exec,system,proc_open,popen
 php_admin_value[expose_php] = Off
 
@@ -410,7 +410,7 @@ server {
     listen 443 ssl http2;
     server_name api.courtflex.com;
 
-    root /var/www/courtflex/public;
+    root /var/www/courtflex-backend/public;
     index index.php;
 
     # SSL — managed by Certbot or Cloudflare Origin cert
@@ -526,20 +526,20 @@ sudo systemctl restart redis-server
 
 ```bash
 # Set ownership
-sudo chown -R www-data:www-data /var/www/courtflex
+sudo chown -R www-data:www-data /var/www/courtflex-backend
 
 # Directories: readable + executable
-sudo find /var/www/courtflex -type d -exec chmod 755 {} \;
+sudo find /var/www/courtflex-backend -type d -exec chmod 755 {} \;
 
 # Files: readable only
-sudo find /var/www/courtflex -type f -exec chmod 644 {} \;
+sudo find /var/www/courtflex-backend -type f -exec chmod 644 {} \;
 
 # Storage and cache must be writable
-sudo chmod -R 775 /var/www/courtflex/storage
-sudo chmod -R 775 /var/www/courtflex/bootstrap/cache
+sudo chmod -R 775 /var/www/courtflex-backend/storage
+sudo chmod -R 775 /var/www/courtflex-backend/bootstrap/cache
 
 # .env must be readable only by the web user
-sudo chmod 600 /var/www/courtflex/.env
+sudo chmod 600 /var/www/courtflex-backend/.env
 ```
 
 #### SSL with Certbot
@@ -553,13 +553,13 @@ sudo systemctl status certbot.timer
 
 #### Deploy script
 
-Create `/var/www/courtflex/deploy.sh`:
+Create `/var/www/courtflex-backend/deploy.sh`:
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-APP_DIR="/var/www/courtflex"
+APP_DIR="/var/www/courtflex-backend"
 cd "$APP_DIR"
 
 echo "==> Pulling latest code..."
@@ -589,7 +589,7 @@ echo "==> Deployment complete!"
 ```
 
 ```bash
-chmod +x /var/www/courtflex/deploy.sh
+chmod +x /var/www/courtflex-backend/deploy.sh
 ```
 
 #### LAMP common pitfalls
@@ -626,8 +626,8 @@ sudo supervisorctl status
 crontab -l -u www-data | grep artisan
 
 # Verify file permissions
-ls -la /var/www/courtflex/.env         # should be -rw-------
-ls -la /var/www/courtflex/storage/logs # should be drwxrwxr-x
+ls -la /var/www/courtflex-backend/.env         # should be -rw-------
+ls -la /var/www/courtflex-backend/storage/logs # should be drwxrwxr-x
 ```
 
 ---
@@ -676,7 +676,7 @@ RUN mv "$PHP_INI_DIR/php.ini-production" "$PHP_INI_DIR/php.ini"
 COPY docker/php.ini "$PHP_INI_DIR/conf.d/99-courtflex.ini"
 
 # Copy application code
-WORKDIR /var/www/courtflex
+WORKDIR /var/www/courtflex-backend
 COPY --from=vendor /build .
 COPY --from=frontend /build/public/build public/build/
 
@@ -724,7 +724,7 @@ log_errors = On
 server {
     listen 80;
     server_name _;
-    root /var/www/courtflex/public;
+    root /var/www/courtflex-backend/public;
     index index.php;
 
     client_max_body_size 20M;
@@ -783,7 +783,7 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 
 [program:queue-worker]
-command=php /var/www/courtflex/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+command=php /var/www/courtflex-backend/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
 autostart=true
 autorestart=true
 numprocs=2
@@ -794,7 +794,7 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 
 [program:backup-worker]
-command=php /var/www/courtflex/artisan queue:work redis --queue=database-backups --sleep=10 --tries=1 --max-time=7200
+command=php /var/www/courtflex-backend/artisan queue:work redis --queue=database-backups --sleep=10 --tries=1 --max-time=7200
 autostart=true
 autorestart=true
 numprocs=1
@@ -804,7 +804,7 @@ stderr_logfile=/dev/stderr
 stderr_logfile_maxbytes=0
 
 [program:scheduler]
-command=sh -c "while true; do php /var/www/courtflex/artisan schedule:run --no-interaction; sleep 60; done"
+command=sh -c "while true; do php /var/www/courtflex-backend/artisan schedule:run --no-interaction; sleep 60; done"
 autostart=true
 autorestart=true
 stdout_logfile=/dev/stdout
@@ -852,7 +852,7 @@ services:
       - "80:80"
     env_file: .env.docker
     volumes:
-      - app-storage:/var/www/courtflex/storage/app
+      - app-storage:/var/www/courtflex-backend/storage/app
     depends_on:
       mysql:
         condition: service_healthy
@@ -1007,7 +1007,7 @@ docker compose up -d --scale queue-worker=4
 | Problem | Cause | Fix |
 | --- | --- | --- |
 | Container restarts in a loop | Database not ready when app starts | Use `depends_on` with `condition: service_healthy` and wait logic in `entrypoint.sh` |
-| File uploads lost on redeploy | Storage not mounted as a volume | Mount `app-storage` volume to `/var/www/courtflex/storage/app` |
+| File uploads lost on redeploy | Storage not mounted as a volume | Mount `app-storage` volume to `/var/www/courtflex-backend/storage/app` |
 | MySQL data lost on redeploy | Missing named volume | Always use a named volume (`mysql-data`) — never rely on anonymous volumes |
 | `APP_KEY` missing after rebuild | Key not persisted | Generate once, then store in `.env.docker` — do not regenerate on every build |
 | OPcache serves stale code | OPcache from previous layer cached | Multi-stage build ensures fresh code; `validate_timestamps=0` is safe because the entire image is rebuilt |
@@ -1353,7 +1353,7 @@ Create `/etc/supervisor/conf.d/courtflex-worker.conf`:
 ```ini
 [program:courtflex-worker]
 process_name=%(program_name)s_%(process_num)02d
-command=php /var/www/courtflex/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
+command=php /var/www/courtflex-backend/artisan queue:work redis --sleep=3 --tries=3 --max-time=3600
 autostart=true
 autorestart=true
 stopasgroup=true
@@ -1366,7 +1366,7 @@ stopwaitsecs=3600
 
 [program:courtflex-backup-worker]
 process_name=%(program_name)s_%(process_num)02d
-command=php /var/www/courtflex/artisan queue:work redis --queue=database-backups --sleep=10 --tries=1 --max-time=7200
+command=php /var/www/courtflex-backend/artisan queue:work redis --queue=database-backups --sleep=10 --tries=1 --max-time=7200
 autostart=true
 autorestart=true
 stopasgroup=true
@@ -1392,7 +1392,7 @@ sudo supervisorctl start courtflex-backup-worker:*
 Add to the server's crontab (`crontab -e`):
 
 ```cron
-* * * * * cd /var/www/courtflex && php artisan schedule:run >> /dev/null 2>&1
+* * * * * cd /var/www/courtflex-backend && php artisan schedule:run >> /dev/null 2>&1
 ```
 
 ### Existing scheduled commands

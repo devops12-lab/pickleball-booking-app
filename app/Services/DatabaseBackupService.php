@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Enums\BackupStatus;
 use App\Enums\BackupType;
 use App\Enums\DatabaseBackupAction;
+use App\Jobs\UploadDatabaseBackupToTelegramJob;
 use App\Models\DatabaseBackup;
 use App\Models\User;
 use App\Notifications\DatabaseBackupNotification;
@@ -12,6 +13,7 @@ use App\Services\DatabaseBackup\BackupDriverFactory;
 use App\Services\DatabaseBackup\BackupException;
 use App\Services\DatabaseBackup\DatabaseTarget;
 use App\Services\DatabaseBackup\ProcessRunner;
+use App\Services\DatabaseBackup\TelegramBackupStorageService;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Http\UploadedFile;
@@ -32,6 +34,7 @@ class DatabaseBackupService
         protected DatabaseBackupStorageService $storage,
         protected ProcessRunner $processRunner,
         protected DatabaseBackupAuditService $audit,
+        protected TelegramBackupStorageService $telegramStorage,
     ) {}
 
     /**
@@ -177,6 +180,10 @@ class DatabaseBackupService
                 level: 'success',
                 context: ['backup_uuid' => $backup->uuid],
             );
+
+            if ($this->telegramStorage->isConfigured() && (bool) config('database-backup.telegram.auto_upload', true)) {
+                UploadDatabaseBackupToTelegramJob::dispatch($backup->id);
+            }
 
             return $backup->refresh();
         } catch (Throwable $exception) {
@@ -399,6 +406,8 @@ class DatabaseBackupService
             level: 'error',
             context: ['backup_uuid' => $backup->uuid, 'error' => $this->sanitize($exception->getMessage())],
         );
+
+        $this->telegramStorage->notifyFailure($backup, $this->sanitize($exception->getMessage()));
     }
 
     private function durationSince(CarbonImmutable $startedAt): int

@@ -104,4 +104,42 @@ return [
         'email' => env('DB_BACKUP_NOTIFICATION_EMAIL'),
     ],
 
+    /*
+    |--------------------------------------------------------------------------
+    | Telegram Bot Storage & Remote Control
+    |--------------------------------------------------------------------------
+    |
+    | Mirrors completed backups as gzipped (.sql.gz) archives to a private
+    | Telegram chat or channel and lets allowlisted administrators trigger
+    | daily, weekly, monthly, yearly, or manual backups directly from Telegram.
+    |
+    */
+    'telegram' => [
+        'enabled' => (bool) env('TELEGRAM_BACKUP_ENABLED', false),
+        'bot_token' => env('TELEGRAM_BACKUP_BOT_TOKEN'),
+        'chat_id' => env('TELEGRAM_BACKUP_CHAT_ID'),
+        'topic_ids' => [
+            'manual' => env('TELEGRAM_BACKUP_TOPIC_MANUAL'),
+            'daily' => env('TELEGRAM_BACKUP_TOPIC_DAILY'),
+            'weekly' => env('TELEGRAM_BACKUP_TOPIC_WEEKLY'),
+            'monthly' => env('TELEGRAM_BACKUP_TOPIC_MONTHLY'),
+            'yearly' => env('TELEGRAM_BACKUP_TOPIC_YEARLY'),
+        ],
+        'allowed_user_ids' => array_values(array_filter(
+            array_map('trim', explode(',', (string) env('TELEGRAM_BACKUP_ALLOWED_USER_IDS', ''))),
+            static fn (string $id): bool => $id !== '' && ctype_digit($id)
+        )),
+        'allowed_chat_ids' => array_values(array_filter(
+            array_map('trim', explode(',', (string) env('TELEGRAM_BACKUP_ALLOWED_CHAT_IDS', ''))),
+            static fn (string $id): bool => $id !== '' && preg_match('/^-?\d+$/', $id) === 1
+        )),
+        'webhook_secret' => env('TELEGRAM_BACKUP_WEBHOOK_SECRET'),
+        'api_base_url' => rtrim((string) env('TELEGRAM_BACKUP_API_BASE_URL', 'https://api.telegram.org'), '/'),
+        'auto_upload' => (bool) env('TELEGRAM_BACKUP_AUTO_UPLOAD', true),
+        'notify_on_failure' => (bool) env('TELEGRAM_BACKUP_NOTIFY_ON_FAILURE', true),
+        'compression_level' => max(1, min(9, (int) env('TELEGRAM_BACKUP_GZIP_LEVEL', 6))),
+        'max_part_bytes' => max(1024, (int) env('TELEGRAM_BACKUP_MAX_PART_BYTES', 45 * 1024 * 1024)),
+        'http_timeout' => max(10, (int) env('TELEGRAM_BACKUP_HTTP_TIMEOUT', 300)),
+    ],
+
 ];

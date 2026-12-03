@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\V1\AdvertisementTrackingController;
 use App\Http\Controllers\Api\V1\FormDraftController;
+use App\Http\Controllers\Api\V1\Webhooks\TelegramBackupWebhookController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -27,6 +28,13 @@ Route::prefix('v1')->group(function (): void {
     Route::prefix('public')
         ->name('public.')
         ->group(base_path('routes/api/v1/public.php'));
+
+    // --------------------------------------------------------------------
+    // Internal Signed Webhooks (Hidden from public API docs)
+    // --------------------------------------------------------------------
+    Route::post('/webhooks/telegram/backup-bot', TelegramBackupWebhookController::class)
+        ->middleware('throttle:60,1')
+        ->name('webhooks.telegram.backup_bot');
 
     // --------------------------------------------------------------------
     // System Admin API

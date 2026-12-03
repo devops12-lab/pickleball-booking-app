@@ -1,0 +1,305 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-ulimits: &high-concurrency-ulimits
+  nofile:
+    soft: 65535
+    hard: 65535
+
+x-php-common: &php-common
+  image: courtflex-app:latest
+  build:
+    context: .
+    dockerfile: Dockerfile
+    target: app
+  env_file:
+    - ${DOCKER_ENV_FILE:-.env.docker}
+  volumes:
+    - app_storage:/var/www/courtflex/storage/app
+  ulimits: *high-concurrency-ulimits
+  networks:
+    - courtflex_internal
+  logging: *default-logging
+
+services:
+  # ============================================================================
+  # Reverse Proxy / Static Asset Server (behind external TLS proxy / Cloudflare)
+  # ============================================================================
+  nginx:
+    image: courtflex-nginx:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: nginx
+    ports:
+      - "${APP_HTTP_PORT:-9000}:80"
+    environment:
+      TZ: ${APP_TIMEZONE:-UTC}
+    volumes:
+      - app_storage:/var/www/courtflex/storage/app:ro
+    ulimits: *high-concurrency-ulimits
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - courtflex_internal
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1/up || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  # ============================================================================
+  # One-Shot Migration & Storage Init Container (eliminates multi-container races)
+  # ============================================================================
+  migrate:
+    <<: *php-common
+    environment:
+      CONTAINER_ROLE: migrate
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: "no"
+
+  # ============================================================================
+  # PHP-FPM Application Server (horizontally scalable via APP_REPLICAS)
+  # ============================================================================
+  app:
+    <<: *php-common
+    environment:
+      CONTAINER_ROLE: app
+    command: ["php-fpm", "--nodaemonize"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 60s
+    deploy:
+      replicas: ${APP_REPLICAS:-1}
+    healthcheck:
+      test: ["CMD-SHELL", "SCRIPT_NAME=/fpm-ping SCRIPT_FILENAME=/fpm-ping REQUEST_METHOD=GET cgi-fcgi -bind -connect 127.0.0.1:9000 | grep -q pong"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ============================================================================
+  # Default Queue Workers (horizontally scalable via QUEUE_REPLICAS)
+  # ============================================================================
+  queue:
+    <<: *php-common
+    environment:
+      CONTAINER_ROLE: queue
+    command:
+      - php
+      - artisan
+      - queue:work
+      - --queue=default
+      - --sleep=1
+      - --tries=3
+      - --backoff=10,30,60
+      - --timeout=90
+      - --max-time=3600
+      - --max-jobs=1000
+      - --memory=256
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 90s
+    deploy:
+      replicas: ${QUEUE_REPLICAS:-2}
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'artisan queue:work' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ============================================================================
+  # Dedicated Database Backup & Restore Queue Worker (single replica, long timeout)
+  # ============================================================================
+  backup-worker:
+    <<: *php-common
+    environment:
+      CONTAINER_ROLE: backup-worker
+    command:
+      - sh
+      - -c
+      - exec php artisan queue:work --queue="$${DB_BACKUP_QUEUE:-database-backups}" --sleep=10 --tries=1 --timeout=3720 --max-time=7200 --memory=512
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 120s
+    deploy:
+      replicas: 1
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'artisan queue:work' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ============================================================================
+  # Laravel Cron / Task Scheduler (runs all 6 routes/console.php schedules)
+  # ============================================================================
+  scheduler:
+    <<: *php-common
+    environment:
+      CONTAINER_ROLE: scheduler
+    command:
+      - php
+      - artisan
+      - schedule:work
+      - --no-interaction
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 30s
+    deploy:
+      replicas: 1
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'artisan schedule:work' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # ============================================================================
+  # MySQL 8.4 Primary Database (internal network only, env-tunable for high scale)
+  # ============================================================================
+  mysql:
+    image: mysql:8.4
+    env_file:
+      - ${DOCKER_ENV_FILE:-.env.docker}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        export TZ="$${APP_TIMEZONE:-UTC}"
+        export MYSQL_DATABASE="$${MYSQL_DATABASE:-$${DB_DATABASE:-courtflex}}"
+        export MYSQL_USER="$${MYSQL_USER:-$${DB_USERNAME:-courtflex_app}}"
+        export MYSQL_PASSWORD="$${MYSQL_PASSWORD:-$$DB_PASSWORD}"
+        export MYSQL_ROOT_PASSWORD="$${MYSQL_ROOT_PASSWORD:-$$DB_ROOT_PASSWORD}"
+        cp /tmp/courtflex.cnf /etc/mysql/conf.d/courtflex.cnf
+        chmod 0644 /etc/mysql/conf.d/courtflex.cnf
+        exec docker-entrypoint.sh mysqld \
+          --max-connections="$${MYSQL_MAX_CONNECTIONS:-1000}" \
+          --innodb-buffer-pool-size="$${MYSQL_INNODB_BUFFER_POOL_SIZE:-512M}" \
+          --innodb-redo-log-capacity="$${MYSQL_INNODB_REDO_LOG_CAPACITY:-512M}"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./docker/mysql/my.cnf:/tmp/courtflex.cnf:ro
+    ulimits: *high-concurrency-ulimits
+    restart: unless-stopped
+    stop_grace_period: 60s
+    networks:
+      - courtflex_internal
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$${MYSQL_ROOT_PASSWORD:-$$DB_ROOT_PASSWORD}\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ============================================================================
+  # phpMyAdmin (MySQL 8.4 Admin UI on port 9002; restrict via firewall in prod)
+  # ============================================================================
+  phpmyadmin:
+    image: phpmyadmin:5
+    ports:
+      - "${PMA_HTTP_PORT:-9002}:80"
+    environment:
+      TZ: ${APP_TIMEZONE:-UTC}
+      PMA_HOST: mysql
+      PMA_PORT: 3306
+      PMA_ARBITRARY: 0
+      UPLOAD_LIMIT: 64M
+      MEMORY_LIMIT: 256M
+      MAX_EXECUTION_TIME: 300
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - courtflex_internal
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "php -r 'exit(@file_get_contents(\"http://127.0.0.1/\") === false ? 1 : 0);'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ============================================================================
+  # Redis 7 (Isolated DBs for Locks, Cache, Queues & Sessions; env-tunable RAM)
+  # ============================================================================
+  redis:
+    image: redis:7-alpine
+    env_file:
+      - ${DOCKER_ENV_FILE:-.env.docker}
+    command:
+      - sh
+      - -c
+      - |
+        export TZ="$${APP_TIMEZONE:-UTC}"
+        if [ -z "$${REDIS_PASSWORD:-}" ]; then
+          echo "ERROR: REDIS_PASSWORD is not set in .env.docker" >&2
+          exit 1
+        fi
+        exec redis-server /usr/local/etc/redis/redis.conf \
+          --requirepass "$$REDIS_PASSWORD" \
+          --maxmemory "$${REDIS_MAXMEMORY:-512mb}"
+    volumes:
+      - redis_data:/data
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    ulimits: *high-concurrency-ulimits
+    restart: unless-stopped
+    stop_grace_period: 30s
+    networks:
+      - courtflex_internal
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  app_storage:
+  mysql_data:
+  redis_data:
+
+networks:
+  courtflex_internal:
+    driver: bridge

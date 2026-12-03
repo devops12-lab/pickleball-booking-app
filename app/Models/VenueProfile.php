@@ -13,6 +13,14 @@ class VenueProfile extends Model
 {
     use HasFactory;
 
+    /**
+     * @var array<string, mixed>
+     */
+    protected $attributes = [
+        'description' => '',
+        'rules' => '',
+    ];
+
     protected $fillable = [
         'tenant_id',
         'barangay_id',

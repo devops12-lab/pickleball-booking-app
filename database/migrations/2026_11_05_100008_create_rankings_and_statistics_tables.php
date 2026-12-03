@@ -19,7 +19,7 @@ return new class extends Migration
             $table->unsignedInteger('matches_lost')->default(0);
             $table->unsignedInteger('tournaments_played')->default(0);
             $table->unsignedInteger('tournaments_won')->default(0);
-            $table->decimal('current_rating', 5, 2)->default(1200.00);
+            $table->decimal('current_rating', 7, 2)->default(1200.00);
             $table->timestamps();
         });
 

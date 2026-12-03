@@ -47,9 +47,17 @@ test('a system administrator can read the backup schedule defaults', function ()
         ->getJson('/api/v1/admin/backup-schedules')
         ->assertOk();
 
-    $response->assertJsonCount(3, 'data')
+    $response->assertJsonCount(4, 'data')
         ->assertJsonPath('data.0.frequency', 'daily')
-        ->assertJsonPath('data.0.retention_count', 7);
+        ->assertJsonPath('data.0.execution_time', '02:00')
+        ->assertJsonPath('data.0.timezone', 'Asia/Manila')
+        ->assertJsonPath('data.0.retention_count', 7)
+        ->assertJsonPath('data.3.frequency', 'yearly')
+        ->assertJsonPath('data.3.execution_time', '02:00')
+        ->assertJsonPath('data.3.timezone', 'Asia/Manila')
+        ->assertJsonPath('data.3.month_of_year', 1)
+        ->assertJsonPath('data.3.day_of_month', 1)
+        ->assertJsonPath('data.3.retention_count', 5);
 });
 
 test('a user without the system admin role is denied even when the backup feature is enabled', function (): void {

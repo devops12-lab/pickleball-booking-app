@@ -25,6 +25,7 @@ Schedule::command('database:backup-schedule-run')
 
 Schedule::command('database:backup-cleanup')
     ->dailyAt('04:30')
+    ->timezone((string) config('database-backup.timezone', 'Asia/Manila'))
     ->withoutOverlapping(30)
     ->onOneServer();
 

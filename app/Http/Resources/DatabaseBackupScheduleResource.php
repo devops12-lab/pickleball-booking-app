@@ -25,6 +25,7 @@ class DatabaseBackupScheduleResource extends JsonResource
             'execution_time' => $this->execution_time,
             'day_of_week' => $this->day_of_week,
             'day_of_month' => $this->day_of_month,
+            'month_of_year' => $this->month_of_year,
             'timezone' => $this->timezone,
             'retention_count' => $this->retention_count,
             'last_run_at' => $this->last_run_at?->toIso8601String(),

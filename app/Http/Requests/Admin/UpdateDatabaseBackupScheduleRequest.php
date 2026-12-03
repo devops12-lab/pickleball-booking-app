@@ -51,6 +51,16 @@ class UpdateDatabaseBackupScheduleRequest extends FormRequest
                     }
                 },
             ],
+            'month_of_year' => [
+                'sometimes',
+                function (string $attribute, mixed $value, Closure $fail) use ($schedules): void {
+                    try {
+                        $schedules->normalizeMonthOfYear($value);
+                    } catch (InvalidArgumentException $exception) {
+                        $fail($exception->getMessage());
+                    }
+                },
+            ],
             'timezone' => ['sometimes', 'string', 'timezone'],
             'retention_count' => ['sometimes', 'integer', 'min:1', 'max:365'],
         ];

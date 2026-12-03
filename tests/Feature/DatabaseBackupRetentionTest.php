@@ -145,3 +145,23 @@ test('the cleanup command reports the retention summary', function (): void {
         ->expectsOutputToContain('Retention cleanup finished')
         ->assertSuccessful();
 });
+
+test('retention keeps the newest yearly backups and deletes older ones', function (): void {
+    $backups = collect();
+
+    foreach (range(0, 6) as $index) {
+        $backups->push(makeScheduledBackup('yearly', (7 - $index) * 365));
+    }
+
+    $summary = $this->retention->cleanup();
+
+    expect($summary['deleted'])->toBe(2)
+        ->and($summary['kept'])->toBe(5)
+        ->and($summary['skipped'])->toBe(0)
+        ->and($summary['errors'])->toBe([]);
+
+    expect($backups[0]->fresh()->status->value)->toBe('deleted')
+        ->and($backups[1]->fresh()->status->value)->toBe('deleted')
+        ->and($backups[2]->fresh()->status->value)->toBe('completed')
+        ->and($backups[6]->fresh()->status->value)->toBe('completed');
+});

@@ -73,7 +73,7 @@ return [
     'schedules' => [
         'daily' => [
             'enabled' => (bool) env('DB_BACKUP_DAILY_ENABLED', true),
-            'time' => env('DB_BACKUP_DAILY_TIME', '01:00'),
+            'time' => env('DB_BACKUP_DAILY_TIME', '02:00'),
             'retention' => (int) env('DB_BACKUP_DAILY_RETENTION', 7),
         ],
         'weekly' => [
@@ -85,13 +85,20 @@ return [
         ],
         'monthly' => [
             'enabled' => (bool) env('DB_BACKUP_MONTHLY_ENABLED', true),
-            'time' => env('DB_BACKUP_MONTHLY_TIME', '03:00'),
+            'time' => env('DB_BACKUP_MONTHLY_TIME', '02:00'),
             'day_of_month' => (int) env('DB_BACKUP_MONTHLY_DAY', 1),
             'retention' => (int) env('DB_BACKUP_MONTHLY_RETENTION', 12),
         ],
+        'yearly' => [
+            'enabled' => (bool) env('DB_BACKUP_YEARLY_ENABLED', true),
+            'time' => env('DB_BACKUP_YEARLY_TIME', '02:00'),
+            'month_of_year' => (int) env('DB_BACKUP_YEARLY_MONTH', 1),
+            'day_of_month' => (int) env('DB_BACKUP_YEARLY_DAY', 1),
+            'retention' => (int) env('DB_BACKUP_YEARLY_RETENTION', 5),
+        ],
     ],
 
-    'timezone' => env('DB_BACKUP_TIMEZONE', 'UTC'),
+    'timezone' => env('DB_BACKUP_TIMEZONE', 'Asia/Manila'),
 
     'notifications' => [
         'email' => env('DB_BACKUP_NOTIFICATION_EMAIL'),

@@ -7,7 +7,6 @@ use App\Models\ClubMember;
 use App\Models\OpenPlayQueueGame;
 use App\Models\OpenPlaySession;
 use App\Models\Tenant;
-use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 
@@ -22,6 +21,9 @@ use Illuminate\Support\Facades\DB;
  */
 class CommunityView
 {
+    /** Said to anyone trying to start a club without the organizer or admin role. */
+    public const START_CLUB_DENIED = 'Only organizers and CourtFlex admins can start a club. Ask a CourtFlex admin to set your account up as an organizer.';
+
     public const ACTIVE_SESSION_STATUSES = ['published', 'scheduled', 'live', 'in_progress'];
 
     /**
@@ -29,7 +31,7 @@ class CommunityView
      */
     public static function venueListing(Tenant $tenant): array
     {
-        $tenant->loadMissing(['venueProfile', 'subscription', 'courts']);
+        $tenant->loadMissing(['venueProfile', 'subscription', 'courts.images']);
 
         $club = Contract::club($tenant);
         $settings = $club['settings'];
@@ -48,7 +50,8 @@ class CommunityView
             'city' => (string) $club['city'],
             'province' => (string) $club['province'],
             'logo_url' => $club['logo_url'],
-            'cover_url' => $club['cover_url'],
+            // A court photo stands in until the venue uploads its own cover.
+            'cover_url' => Contract::venueCover($tenant),
             'status' => $club['status'],
             'member_count' => DB::table('tenant_users')->where('tenant_id', $tenant->id)->count(),
             'court_count' => $courts->count(),
@@ -106,7 +109,7 @@ class CommunityView
      */
     public static function venueProfile(Tenant $tenant, ?int $viewerId): array
     {
-        $tenant->loadMissing(['venueProfile', 'subscription', 'courts']);
+        $tenant->loadMissing(['venueProfile', 'subscription', 'courts.images']);
 
         $club = Contract::club($tenant);
         $settings = $club['settings'];
@@ -140,6 +143,7 @@ class CommunityView
                     'id' => (string) $court->id,
                     'name' => (string) $court->name,
                     'indoor_outdoor' => $court->court_type === 'outdoor' ? 'outdoor' : 'indoor',
+                    'image_url' => Contract::courtCover($court),
                 ])
                 ->values()
                 ->all(),

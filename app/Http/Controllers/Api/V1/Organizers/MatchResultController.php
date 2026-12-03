@@ -8,6 +8,7 @@ use App\Http\Resources\TournamentMatchResource;
 use App\Http\Traits\ApiResponse;
 use App\Models\Tournament;
 use App\Models\TournamentMatch;
+use App\Support\Compat\TournamentDraw;
 use Illuminate\Http\JsonResponse;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -29,12 +30,16 @@ class MatchResultController extends Controller
         }
 
         $validated = $request->validated();
+        $winnerId = (int) $validated['winner_id'];
 
-        $match->update([
-            'score' => $validated['score'],
-            'winner_id' => $validated['winner_id'],
-            'status' => 'completed',
-        ]);
+        if (! in_array($winnerId, [(int) $match->participant1_id, (int) $match->participant2_id], true)) {
+            return $this->errorResponse(
+                'The winner must be one of the players in this match.',
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        TournamentDraw::recordWinner($match, $winnerId, (string) $validated['score']);
 
         return $this->successResponse(
             data: new TournamentMatchResource($match->fresh(['participant1', 'participant2', 'winner'])),

@@ -33,8 +33,9 @@ class BillingView
             'code' => (string) $plan->slug,
             'name' => (string) $plan->name,
             'price' => Contract::money($plan->price),
-            // The Super Admin portal only offers monthly plans.
-            'billing_interval' => 'month',
+            'billing_interval' => $plan->billing_interval === 'yearly' ? 'year' : 'month',
+            'monthly_price' => Contract::planPrices($plan)['monthly'],
+            'yearly_price' => Contract::planPrices($plan)['yearly'],
             'limits' => [
                 'courts' => $plan->max_courts === null ? null : (int) $plan->max_courts,
                 'staff' => $plan->max_staff === null ? null : (int) $plan->max_staff,
@@ -120,6 +121,9 @@ class BillingView
                 'price' => Contract::money($plan?->price ?? 0),
             ],
             'status' => $status,
+            'billing_interval' => in_array($subscription->billing_interval, ['month', 'year'], true)
+                ? $subscription->billing_interval
+                : ($plan?->billing_interval === 'yearly' ? 'year' : 'month'),
             'trial_starts_at' => $status === 'trialing'
                 ? $subscription->starts_at?->toIso8601String()
                 : null,
@@ -148,6 +152,9 @@ class BillingView
             'invoice_number' => (string) $invoice->invoice_number,
             'amount' => Contract::money($invoice->amount),
             'currency' => Contract::CURRENCY,
+            'billing_interval' => in_array($invoice->billing_interval, ['month', 'year'], true)
+                ? $invoice->billing_interval
+                : null,
             'status' => self::invoiceStatus($invoice->status),
             'issued_at' => $issued->toIso8601String(),
             'due_at' => $due->toIso8601String(),

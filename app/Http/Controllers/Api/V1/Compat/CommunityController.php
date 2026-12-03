@@ -11,6 +11,8 @@ use App\Models\ClubMembershipPlan;
 use App\Models\Court;
 use App\Models\OpenPlaySession;
 use App\Models\Tenant;
+use App\Services\BookingAvailabilityService;
+use App\Support\Compat\CommunityRemoval;
 use App\Support\Compat\CommunityView;
 use App\Support\Compat\Contract;
 use App\Support\Compat\MembershipView;
@@ -146,6 +148,13 @@ class CommunityController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        if (! $request->user()->canStartClub()) {
+            return $this->errorResponse(
+                message: CommunityView::START_CLUB_DENIED,
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
         $viewer = (int) $request->user()->id;
         $input = $this->communityInput($request);
         $errors = $this->communityErrors($input, null);
@@ -218,6 +227,30 @@ class CommunityController extends Controller
         $club->update($this->cleanCommunity($input));
 
         return $this->successResponse(data: CommunityView::communityProfile($club->fresh(), $viewer));
+    }
+
+    /**
+     * `DELETE /communities/:id` — a club's organizers remove it and everything
+     * it hosted. Players' membership rows go with it.
+     */
+    public function destroy(Request $request, Club $club): JsonResponse
+    {
+        $viewer = (int) $request->user()->id;
+
+        if (! CommunityView::canManageCommunity($club, $viewer)) {
+            return $this->errorResponse(
+                message: "Only the club's owners and admins can delete it.",
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $name = (string) $club->name;
+        $removed = CommunityRemoval::purge($club);
+
+        return $this->successResponse(
+            data: ['deleted' => true, ...$removed],
+            message: "{$name} was deleted.",
+        );
     }
 
     /**
@@ -402,17 +435,12 @@ class CommunityController extends Controller
      */
     public function courtOptions(Request $request, string $venue): JsonResponse
     {
-        $tenant = Tenant::query()->where('slug', $venue)->first();
-
-        if ($tenant === null && ctype_digit($venue)) {
-            $tenant = Tenant::query()->find((int) $venue);
-        }
+        $tenant = $this->findVenue($venue);
 
         if ($tenant === null) {
             return $this->errorResponse(message: 'Venue not found.', code: Response::HTTP_NOT_FOUND);
         }
 
-        $tenant->loadMissing(['venueProfile', 'subscription']);
         $club = Contract::club($tenant);
 
         if ($club['status'] !== 'active' || $club['read_only']) {
@@ -480,6 +508,78 @@ class CommunityController extends Controller
     }
 
     /**
+     * `GET /venues/:venue/hours?date=YYYY-MM-DD`
+     *
+     * When the venue's courts are open that day, so the session time pickers
+     * offer only those hours. A 06:00-03:00 day closes the next morning, so
+     * the close instant is what callers should trust, not its clock time.
+     */
+    public function hours(Request $request, string $venue): JsonResponse
+    {
+        $tenant = $this->findVenue($venue);
+
+        if ($tenant === null) {
+            return $this->errorResponse(message: 'Venue not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $club = Contract::club($tenant);
+
+        if ($club['status'] !== 'active' || $club['read_only']) {
+            return $this->errorResponse(message: 'Venue not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $timezone = (string) $club['timezone'];
+        $raw = trim((string) $request->query('date', ''));
+
+        try {
+            $date = $raw !== '' ? CarbonImmutable::parse($raw, $timezone) : CarbonImmutable::now($timezone);
+        } catch (Throwable) {
+            return $this->errorResponse(
+                message: 'Choose a date.',
+                errors: ['date' => ['Choose a date.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $tenant->loadMissing('courts.operatingHours');
+        $day = $date->toDateString();
+
+        $spans = $tenant->courts
+            ->filter(fn (Court $court): bool => Contract::court($court)['status'] === 'active')
+            ->map(fn (Court $court) => collect(Contract::hours($court))->firstWhere('weekday', $date->dayOfWeek))
+            ->filter(fn (?array $hours): bool => $hours !== null && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at'])
+            ->map(fn (array $hours): array => ['opens_at' => (string) $hours['opens_at'], 'closes_at' => (string) $hours['closes_at']])
+            ->values()
+            ->all();
+
+        if ($spans === []) {
+            return $this->successResponse(data: ['date' => $day, 'opens_at' => null, 'closes_at' => null]);
+        }
+
+        [$open, $close] = Contract::widestWindow($day, $spans, $timezone);
+
+        return $this->successResponse(data: [
+            'date' => $day,
+            'opens_at' => $open->toIso8601String(),
+            'closes_at' => $close->toIso8601String(),
+        ]);
+    }
+
+    /**
+     * A venue by slug or id, with the relations the public views read.
+     */
+    private function findVenue(string $venue): ?Tenant
+    {
+        $tenant = Tenant::query()->where('slug', $venue)->first();
+
+        if ($tenant === null && ctype_digit($venue)) {
+            $tenant = Tenant::query()->find((int) $venue);
+        }
+
+        return $tenant?->loadMissing(['venueProfile', 'subscription']);
+    }
+
+    /**
      * Why a court cannot host that range, or null when it can.
      */
     private function unavailableReason(
@@ -495,14 +595,14 @@ class CommunityController extends Controller
             return $status === 'maintenance' ? 'Under maintenance.' : 'Not taking bookings.';
         }
 
-        $hours = collect(Contract::hours($court))->firstWhere('weekday', $start->dayOfWeek);
+        // Compare instants, not clock strings: a court open 06:00-03:00 would
+        // otherwise look closed for every session that ends after 03:00.
+        if (! app(BookingAvailabilityService::class)->isWithinOperatingHours($court, $start, $end)) {
+            $hours = collect(Contract::hours($court))->firstWhere('weekday', $start->dayOfWeek);
 
-        if (! $hours || $hours['is_closed'] || ! $hours['opens_at'] || ! $hours['closes_at']) {
-            return 'Closed that day.';
-        }
-
-        if ($start->format('H:i') < $hours['opens_at'] || $end->format('H:i') > $hours['closes_at']) {
-            return "Outside opening hours ({$hours['opens_at']}–{$hours['closes_at']}).";
+            return $hours && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at']
+                ? "Outside opening hours ({$hours['opens_at']}–{$hours['closes_at']})."
+                : 'Closed that day.';
         }
 
         $booking = Booking::query()

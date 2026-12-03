@@ -122,7 +122,7 @@ class PlayerBookingView
                 ->first(fn ($entry) => $entry->to_status === 'cancelled')
             : null;
 
-        $payments = is_array($settings['booking_payments'] ?? null) ? $settings['booking_payments'] : [];
+        $payments = $tenant !== null ? Contract::bookingPayments($tenant) : [];
         $method = $booking->payment_method;
 
         $receipt = $base['receipt'];

@@ -100,9 +100,7 @@ class DatabaseBackupScheduleService
      */
     public function nextRunAt(DatabaseBackupSchedule $schedule, ?CarbonImmutable $from = null): CarbonImmutable
     {
-        $timezone = $schedule->timezone !== null && $schedule->timezone !== ''
-            ? $this->assertTimezone($schedule->timezone)
-            : $this->timezone();
+        $timezone = $this->timezoneFor($schedule);
 
         try {
             $local = ($from ?? CarbonImmutable::now())->setTimezone($timezone);
@@ -417,6 +415,25 @@ class DatabaseBackupScheduleService
     private function timezone(): string
     {
         return $this->assertTimezone((string) config('database-backup.timezone', 'Asia/Manila'));
+    }
+
+    /**
+     * The timezone a schedule's execution_time is expressed in.
+     *
+     * Each row carries its own timezone so an administrator can move one
+     * schedule without touching the others; the configured default only
+     * applies when the column is empty or holds an identifier this PHP build
+     * does not know.
+     */
+    private function timezoneFor(DatabaseBackupSchedule $schedule): string
+    {
+        $timezone = (string) ($schedule->timezone ?? '');
+
+        if ($timezone !== '' && in_array($timezone, timezone_identifiers_list(), true)) {
+            return $timezone;
+        }
+
+        return $this->timezone();
     }
 
     private function assertTimezone(string $timezone): string

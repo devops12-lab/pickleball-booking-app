@@ -94,6 +94,13 @@
    > - Web root `http://localhost:8000/` explicitly returns `404 Not Found`.
    > - The interactive endpoint documentation is available at `http://localhost:8000/docs-api-endpoints`.
 
+   **Local Email Behaviour**:
+   In `local`, `development` and `testing`, every transactional email (sign-up codes, email verification codes, password reset links) is also written to `storage/logs/laravel.log` so a full sign-up can be completed without a real mailbox:
+   ```bash
+   grep "Email contents" storage/logs/laravel.log | tail -1
+   ```
+   Production environments never log email contents.
+
 ---
 
 ## Automated Testing

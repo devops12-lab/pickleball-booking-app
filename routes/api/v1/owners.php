@@ -1,8 +1,6 @@
 <?php
 
 use App\Http\Controllers\Api\V1\Auth\OwnerAuthController;
-use App\Http\Controllers\Api\V1\Owners\AdvertisementController as OwnerAdController;
-use App\Http\Controllers\Api\V1\Owners\AdvertisementRequestController;
 use App\Http\Controllers\Api\V1\Owners\BookingController;
 use App\Http\Controllers\Api\V1\Owners\CourtController;
 use App\Http\Controllers\Api\V1\Owners\CourtFrontController;
@@ -137,17 +135,4 @@ Route::middleware(['auth:sanctum', 'account.active', 'tenant.context', 'tenant.a
         Route::get('/usage', [SubscriptionController::class, 'usage'])->name('usage');
         Route::get('/payment-methods', [SubscriptionController::class, 'paymentMethods'])->name('payment_methods');
     });
-
-    /*
-    |--------------------------------------------------------------------------
-    | Advertisement Requests (/api/v1/owners/advertisement-requests)
-    |--------------------------------------------------------------------------
-    */
-    Route::prefix('advertisement-requests')->name('advertisement_requests.')->group(function (): void {
-        Route::get('/', [AdvertisementRequestController::class, 'index'])->name('index');
-        Route::post('/', [AdvertisementRequestController::class, 'store'])->middleware('throttle:resource-creation')->name('store');
-        Route::get('/{advertisementRequest}', [AdvertisementRequestController::class, 'show'])->whereNumber('advertisementRequest')->name('show');
-    });
-
-    Route::get('/advertisements', [OwnerAdController::class, 'index'])->name('advertisements.index');
 });

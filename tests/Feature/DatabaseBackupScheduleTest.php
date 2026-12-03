@@ -160,6 +160,36 @@ test('the schedule times are evaluated in the configured timezone and respect pe
         ->and($this->schedules->nextRunAt($withExplicitTimezone, $from)->toIso8601String())->toBe('2026-03-10T18:00:00+00:00');
 });
 
+test('a schedule uses its own timezone over the configured default', function (): void {
+    config(['database-backup.timezone' => 'UTC']);
+
+    $schedule = new DatabaseBackupSchedule([
+        'frequency' => BackupFrequency::Daily,
+        'execution_time' => '09:00',
+        'timezone' => 'Asia/Manila',
+    ]);
+
+    $from = CarbonImmutable::parse('2026-03-10 00:00:00', 'UTC');
+
+    expect($this->schedules->nextRunAt($schedule, $from)->toIso8601String())->toBe('2026-03-10T01:00:00+00:00');
+});
+
+test('changing a schedule timezone moves its next run', function (): void {
+    $this->schedules->ensureDefaults();
+
+    $daily = DatabaseBackupSchedule::query()->where('frequency', 'daily')->firstOrFail();
+
+    $this->actingAs($this->admin)
+        ->patchJson('/api/v1/admin/backup-schedules/'.$daily->id, [
+            'execution_time' => '09:00',
+            'timezone' => 'Asia/Manila',
+        ])
+        ->assertOk()
+        ->assertJsonPath('data.timezone', 'Asia/Manila');
+
+    expect($daily->fresh()->next_run_at->utc()->format('H:i:s'))->toBe('01:00:00');
+});
+
 test('weekday and month names are normalised to their numeric values', function (): void {
     expect($this->schedules->normalizeDayOfWeek('Monday'))->toBe(1)
         ->and($this->schedules->normalizeDayOfWeek('sunday'))->toBe(0)

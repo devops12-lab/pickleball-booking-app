@@ -5,6 +5,9 @@ namespace App\Support\Compat;
 use App\Models\AppNotification;
 use App\Models\NotificationPreference;
 use App\Models\PlayerProfile;
+use App\Models\Tenant;
+use App\Models\TenantUser;
+use App\Models\User;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Str;
 
@@ -12,13 +15,15 @@ use Illuminate\Support\Str;
  * In-app notifications and per-category preferences
  * (packages/api/src/notification-types.ts).
  *
- * Only players with a profile receive them, matching the SPA's mock. Email is
- * a stored preference for a later transport; nothing is sent from here.
+ * Players with a profile receive them through `send()`, matching the SPA's mock.
+ * Venue staff and Super Admins get the same inbox through `notify()`, which
+ * skips the player-profile check; email is a stored preference for a later
+ * transport, and nothing is sent from here.
  */
 class NotificationService
 {
     /** @var list<string> */
-    public const CATEGORIES = ['matches', 'tournaments', 'bookings', 'clubs', 'friends'];
+    public const CATEGORIES = ['matches', 'tournaments', 'bookings', 'clubs', 'friends', 'platform'];
 
     /**
      * Missing preference rows read as these defaults, exactly as the mock does.
@@ -33,6 +38,7 @@ class NotificationService
             'bookings' => ['in_app' => true, 'email' => true],
             'clubs' => ['in_app' => true, 'email' => false],
             'friends' => ['in_app' => true, 'email' => false],
+            'platform' => ['in_app' => true, 'email' => false],
         ];
     }
 
@@ -72,11 +78,31 @@ class NotificationService
         ?string $link = null,
         ?CarbonInterface $at = null,
     ): ?AppNotification {
-        if ($userId === null || ! in_array($category, self::CATEGORIES, true)) {
+        if ($userId === null) {
             return null;
         }
 
         if (! PlayerProfile::query()->where('user_id', $userId)->exists()) {
+            return null;
+        }
+
+        return self::notify($userId, $category, $type, $title, $body, $link, $at);
+    }
+
+    /**
+     * Create one notification for any account: a player, a venue's staff or a
+     * Super Admin. The category's in-app switch still applies.
+     */
+    public static function notify(
+        ?int $userId,
+        string $category,
+        string $type,
+        string $title,
+        string $body,
+        ?string $link = null,
+        ?CarbonInterface $at = null,
+    ): ?AppNotification {
+        if ($userId === null || ! in_array($category, self::CATEGORIES, true)) {
             return null;
         }
 
@@ -95,6 +121,74 @@ class NotificationService
             'read_at' => null,
             'created_at' => $at ?? now(),
         ]);
+    }
+
+    /**
+     * Everyone who works at a venue, so front desk alerts reach whoever is on.
+     * The person who caused the change is left out.
+     *
+     * @return list<int>
+     */
+    public static function staffOf(Tenant $tenant, ?int $exceptUserId = null): array
+    {
+        return TenantUser::query()
+            ->where('tenant_id', $tenant->id)
+            ->where('status', 'active')
+            ->when($exceptUserId !== null, fn ($query) => $query->where('user_id', '!=', $exceptUserId))
+            ->pluck('user_id')
+            ->map(fn ($id): int => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * @return list<int>
+     */
+    public static function systemAdmins(?int $exceptUserId = null): array
+    {
+        return User::query()
+            ->whereHas('tenantUsers', function ($query): void {
+                $query->where('status', 'active')
+                    ->whereHas('role', fn ($role) => $role->where('name', 'system_admin'));
+            })
+            ->when($exceptUserId !== null, fn ($query) => $query->whereKeyNot($exceptUserId))
+            ->pluck('id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
+    }
+
+    /**
+     * Alert everyone working at a venue.
+     */
+    public static function notifyStaff(
+        Tenant $tenant,
+        ?int $exceptUserId,
+        string $category,
+        string $type,
+        string $title,
+        string $body,
+        ?string $link = null,
+    ): void {
+        foreach (self::staffOf($tenant, $exceptUserId) as $userId) {
+            self::notify($userId, $category, $type, $title, $body, $link);
+        }
+    }
+
+    /**
+     * Alert the Super Admins: platform news and anything going wrong.
+     */
+    public static function notifyAdmins(
+        ?int $exceptUserId,
+        string $category,
+        string $type,
+        string $title,
+        string $body,
+        ?string $link = null,
+    ): void {
+        foreach (self::systemAdmins($exceptUserId) as $userId) {
+            self::notify($userId, $category, $type, $title, $body, $link);
+        }
     }
 
     /**

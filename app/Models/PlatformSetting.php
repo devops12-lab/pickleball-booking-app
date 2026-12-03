@@ -46,19 +46,34 @@ class PlatformSetting extends Model
 
     public static function get(string $key, mixed $default = null): mixed
     {
-        $setting = Cache::remember("platform_setting:{$key}", 3600, function () use ($key) {
-            return static::where('key', $key)->first();
-        });
+        $cacheKey = "platform_setting:{$key}";
 
-        if (! $setting) {
+        // Only plain arrays are cached: the cache store refuses to unserialize
+        // models, which would come back as incomplete objects.
+        $cached = Cache::remember($cacheKey, 3600, fn (): array => static::cachePayload($key));
+
+        if (! is_array($cached)) {
+            Cache::forget($cacheKey);
+            $cached = Cache::remember($cacheKey, 3600, fn (): array => static::cachePayload($key));
+        }
+
+        if (! ($cached['found'] ?? false)) {
             return $default;
         }
 
-        return match ($setting->type) {
-            'boolean' => filter_var($setting->value, FILTER_VALIDATE_BOOLEAN),
-            'integer' => (int) $setting->value,
-            'json' => json_decode($setting->value, true),
-            default => $setting->value,
-        };
+        return $cached['value'] ?? $default;
+    }
+
+    /**
+     * @return array{found: bool, value: mixed}
+     */
+    private static function cachePayload(string $key): array
+    {
+        $setting = static::where('key', $key)->first();
+
+        return [
+            'found' => $setting !== null,
+            'value' => $setting?->getTypedValueAttribute(),
+        ];
     }
 }

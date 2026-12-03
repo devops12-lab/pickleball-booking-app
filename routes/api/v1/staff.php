@@ -1,7 +1,6 @@
 <?php
 
 use App\Http\Controllers\Api\V1\Auth\StaffAuthController;
-use App\Http\Controllers\Api\V1\Staff\AdvertisementController as StaffAdController;
 use App\Http\Controllers\Api\V1\Staff\BookingController;
 use App\Http\Controllers\Api\V1\Staff\CheckInController;
 use App\Http\Controllers\Api\V1\Staff\DashboardController;
@@ -53,6 +52,4 @@ Route::middleware(['auth:sanctum', 'account.active', 'tenant.context', 'tenant.a
         Route::get('/{booking}', [GuestBookingController::class, 'show'])->name('show');
         Route::post('/{booking}/cancel', [GuestBookingController::class, 'cancel'])->name('cancel');
     });
-
-    Route::get('/advertisements', [StaffAdController::class, 'index'])->name('advertisements.index');
 });

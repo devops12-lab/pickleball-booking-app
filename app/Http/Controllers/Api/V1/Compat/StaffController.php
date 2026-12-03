@@ -10,8 +10,11 @@ use App\Models\Tenant;
 use App\Models\TenantUser;
 use App\Models\User;
 use App\Services\SubscriptionEntitlementService;
+use App\Support\Compat\AdminView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -38,11 +41,16 @@ class StaffController extends Controller
 
     public function index(Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
-        $members = $club->tenantUsers()->with(['user', 'role'])->orderBy('id')->get();
+        // The owner runs the venue rather than working as one of its staff.
+        $members = $club->tenantUsers()
+            ->with(['user', 'role'])
+            ->whereHas('role', fn ($query) => $query->where('name', '!=', 'owner'))
+            ->orderBy('id')
+            ->get();
 
         return $this->successResponse(
             data: $members->map(fn (TenantUser $member) => $this->shape($member))->all()
@@ -51,60 +59,67 @@ class StaffController extends Controller
 
     public function store(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
-        $this->entitlements->checkOrFail($club, 'staff');
-
-        $data = $request->validate([
-            'email' => ['required', 'email', 'max:255'],
-            'name' => ['required', 'string', 'max:255'],
-            'role_key' => ['required', 'in:manager,front_desk,court_attendant,scorer'],
+        $request->merge([
+            'name' => trim((string) $request->input('name', '')),
+            'email' => mb_strtolower(trim((string) $request->input('email', ''))),
         ]);
 
-        $roleId = $this->roleIdFor($data['role_key']);
+        $data = $request->validate([
+            'name' => ['required', 'string', 'min:2', 'max:255'],
+            'email' => ['required', 'email', 'max:255', 'unique:users,email'],
+            'password' => ['required', 'string', 'min:8', 'regex:/^(?=.*[A-Za-z])(?=.*\d).*$/'],
+        ], [
+            'name.required' => 'Enter their full name.',
+            'name.min' => 'Enter their full name.',
+            'email.required' => 'Enter the email they will sign in with.',
+            'email.email' => 'Enter a valid email address.',
+            'email.unique' => 'This email already has a CourtFlex account.',
+            'password.required' => 'Set a password they can sign in with.',
+            'password.min' => 'Use at least 8 characters with a letter and a number.',
+            'password.regex' => 'Use at least 8 characters with a letter and a number.',
+        ]);
+
+        // Staff created from the owner portal always work the front desk.
+        $roleId = $this->roleIdFor('front_desk');
 
         if (! $roleId) {
             return $this->errorResponse(
-                "No backend role matches {$data['role_key']}.",
+                'The Front desk role is not configured.',
                 code: Response::HTTP_UNPROCESSABLE_ENTITY
             );
         }
 
-        $user = User::firstOrCreate(
-            ['email' => $data['email']],
-            [
+        $member = DB::transaction(function () use ($club, $data, $roleId): TenantUser {
+            $user = User::create([
                 'name' => $data['name'],
-                'password' => Str::random(40),
+                'email' => $data['email'],
+                'password' => Hash::make($data['password']),
                 'account_status' => 'active',
-            ]
-        );
+                'email_verified_at' => now(),
+            ]);
 
-        $exists = TenantUser::where('tenant_id', $club->id)->where('user_id', $user->id)->first();
-
-        if ($exists && $exists->status === 'active') {
-            return $this->errorResponse(
-                'That person is already on this club\'s staff.',
-                code: Response::HTTP_UNPROCESSABLE_ENTITY
-            );
-        }
-
-        $member = TenantUser::updateOrCreate(
-            ['tenant_id' => $club->id, 'user_id' => $user->id],
-            ['role_id' => $roleId, 'status' => 'invited']
-        );
+            return TenantUser::create([
+                'tenant_id' => $club->id,
+                'user_id' => $user->id,
+                'role_id' => $roleId,
+                'status' => 'active',
+            ]);
+        });
 
         return $this->successResponse(
             data: $this->shape($member->load(['user', 'role'])),
-            message: 'Staff invited.',
+            message: 'Front desk account created.',
             code: Response::HTTP_CREATED
         );
     }
 
     public function update(Request $request, Tenant $club, TenantUser $membership): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
@@ -129,7 +144,23 @@ class StaffController extends Controller
             );
         }
 
+        $before = $this->roleKey($membership->role?->name);
         $membership->update(['role_id' => $roleId]);
+        $membership->load(['user', 'role']);
+        $after = $this->roleKey($membership->role?->name);
+
+        if ($before !== $after) {
+            AdminView::writeAudit(
+                action: 'user.role_changed',
+                summary: "Changed {$membership->user?->name}'s venue role from "
+                    .$this->roleLabel($before).' to '.$this->roleLabel($after),
+                type: 'user',
+                id: (int) $membership->user_id,
+                name: (string) ($membership->user?->name ?? ''),
+                reason: null,
+                tenantId: $club->id,
+            );
+        }
 
         return $this->successResponse(
             data: $this->shape($membership->load(['user', 'role'])),
@@ -139,7 +170,7 @@ class StaffController extends Controller
 
     public function destroy(Request $request, Tenant $club, TenantUser $membership): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
@@ -176,6 +207,25 @@ class StaffController extends Controller
         ];
     }
 
+    private function denyUnlessOwner(Tenant $club): ?JsonResponse
+    {
+        if ($denied = $this->denyUnlessMember($club)) {
+            return $denied;
+        }
+
+        $user = request()->user();
+
+        if ($user === null
+            || (! in_array('super_admin', $user->getAvailableRoles(), true) && ! $user->isOwnerOf($club))) {
+            return $this->errorResponse(
+                'Only the venue owner can manage staff.',
+                code: Response::HTTP_FORBIDDEN
+            );
+        }
+
+        return null;
+    }
+
     private function roleKey(?string $name): string
     {
         $normalized = strtolower(trim((string) $name));
@@ -187,6 +237,17 @@ class StaffController extends Controller
         }
 
         return 'manager';
+    }
+
+    private function roleLabel(string $key): string
+    {
+        return match ($key) {
+            'manager' => 'Manager',
+            'front_desk' => 'Front desk',
+            'court_attendant' => 'Court attendant',
+            'scorer' => 'Scorer',
+            default => Str::headline($key),
+        };
     }
 
     private function roleIdFor(string $roleKey): ?int

@@ -77,6 +77,7 @@ class CompetitionView
             'capacity' => self::capacity($tournament),
             'entry_fee' => Contract::money($tournament->entry_fee),
             'champion' => self::entryRef($champion),
+            'can_manage' => self::canManage($tournament, $viewerId),
         ];
     }
 
@@ -113,15 +114,24 @@ class CompetitionView
 
         $mine = self::myEntry($tournament, $viewerId);
         $block = self::registrationBlock($tournament, $viewerId);
+        $venue = $tournament->venue ?? $tournament->tenant;
+        $organizer = self::canManage($tournament, $viewerId);
 
         return self::summary($tournament, $viewerId) + [
             'description' => (string) ($tournament->description ?? ''),
+            // The organizer's own channels; the venue's list applies while they have none.
+            'payment_channels' => $venue === null
+                ? []
+                : Contract::hostPaymentChannels((int) $tournament->organizer_id, $venue),
             'game' => self::game($tournament->game),
             'courts' => self::courts($tournament),
             'pools' => $tournament->pools === null ? null : (int) $tournament->pools,
-            'entries' => $entries->map(fn (TournamentParticipant $entry): array => self::entry($entry, $tournament))->all(),
+            'entries' => $entries
+                ->map(fn (TournamentParticipant $entry): array => self::entry($entry, $tournament, $organizer))
+                ->all(),
             'matches' => self::matchViews($tournament),
             'standings' => self::standings($tournament),
+            'podium' => self::podium($tournament),
             'my_entry_id' => $mine === null ? null : (string) $mine->id,
             'can_manage' => self::canManage($tournament, $viewerId),
             'can_register' => $block === null,
@@ -199,7 +209,7 @@ class CompetitionView
     /**
      * @return array<string, mixed>
      */
-    public static function entry(TournamentParticipant $entry, Tournament $tournament): array
+    public static function entry(TournamentParticipant $entry, Tournament $tournament, bool $organizer = false): array
     {
         return [
             'id' => (string) $entry->id,
@@ -207,7 +217,121 @@ class CompetitionView
             'seed' => $entry->seed,
             'players' => self::entryPlayers($entry),
             'rating' => self::entryRating($entry, self::matchType($tournament->match_type)),
+            'status' => $entry->status ?: 'registered',
+            'payment_method' => $entry->payment_method,
+            // The screenshot proves someone's payment, so only the organizers see it.
+            'payment_reference' => $organizer ? $entry->payment_reference : null,
+            'receipt_url' => $organizer ? $entry->payment_receipt_url : null,
+            'payment_status' => $entry->payment_status ?: 'none',
         ];
+    }
+
+    /**
+     * The finished tournament's top four: champion, then the finalist and the
+     * two semifinal losers (or the next three places in a round robin).
+     *
+     * @return list<array{position: int, label: string, entry: array{id: string, name: string, seed: int|null}}>
+     */
+    public static function podium(Tournament $tournament): array
+    {
+        if (self::status($tournament->status) !== 'completed') {
+            return [];
+        }
+
+        $championId = (int) ($tournament->champion_participant_id ?? 0);
+
+        if ($championId === 0) {
+            return [];
+        }
+
+        $entries = self::activeEntries($tournament)
+            ->keyBy(fn (TournamentParticipant $entry): int => (int) $entry->id);
+        $podium = [];
+        $add = function (int $position, int $entryId) use (&$podium, $entries): void {
+            $entry = $entries->get($entryId);
+            $ref = self::entryRef($entry);
+
+            if ($ref !== null) {
+                $podium[] = [
+                    'position' => $position,
+                    'label' => self::placementLabel($position),
+                    'entry' => $ref,
+                ];
+            }
+        };
+
+        $add(1, $championId);
+
+        if (self::format($tournament->format) === 'round_robin') {
+            $rows = self::standings($tournament)[0]['rows'] ?? [];
+
+            foreach (array_slice($rows, 1, 3) as $index => $row) {
+                $add($index + 2, (int) $row['entry']['id']);
+            }
+
+            return $podium;
+        }
+
+        $knockout = $tournament->matches->where('stage', 'knockout');
+        $finalRound = (int) $knockout->max('round_number');
+
+        if ($finalRound < 1) {
+            return $podium;
+        }
+
+        $final = $knockout->firstWhere('round_number', $finalRound);
+
+        if ($final !== null) {
+            $runnerUpId = (int) $final->participant1_id === $championId
+                ? (int) $final->participant2_id
+                : (int) $final->participant1_id;
+
+            if ($runnerUpId !== 0) {
+                $add(2, $runnerUpId);
+            }
+        }
+
+        $semiLosers = $knockout
+            ->where('round_number', $finalRound - 1)
+            ->filter(fn (TournamentMatch $match): bool => $match->winner_id !== null
+                && $match->participant1_id !== null
+                && $match->participant2_id !== null)
+            ->map(function (TournamentMatch $match): int {
+                $winnerId = (int) $match->winner_id;
+
+                return (int) $match->participant1_id === $winnerId
+                    ? (int) $match->participant2_id
+                    : (int) $match->participant1_id;
+            })
+            ->unique()
+            ->sort(function (int $a, int $b) use ($entries): int {
+                $entryA = $entries->get($a);
+                $entryB = $entries->get($b);
+
+                return ($entryA?->seed ?? PHP_INT_MAX) <=> ($entryB?->seed ?? PHP_INT_MAX)
+                    ?: strcmp(
+                        $entryA === null ? '' : self::entryName($entryA),
+                        $entryB === null ? '' : self::entryName($entryB),
+                    );
+            })
+            ->values();
+
+        foreach ($semiLosers->take(2) as $index => $loserId) {
+            $add($index + 3, (int) $loserId);
+        }
+
+        return $podium;
+    }
+
+    private static function placementLabel(int $position): string
+    {
+        return match ($position) {
+            1 => 'Champion',
+            2 => '1st runner-up',
+            3 => '2nd runner-up',
+            4 => '3rd runner-up',
+            default => '#'.$position,
+        };
     }
 
     /**
@@ -300,6 +424,16 @@ class CompetitionView
             }
         }
 
+        if (($tournament->host_type ?: 'venue') === 'personal' && $tournament->host_id !== null) {
+            $organizer = User::query()->find($tournament->host_id);
+
+            return [
+                'type' => 'personal',
+                'id' => (string) $tournament->host_id,
+                'name' => (string) ($organizer?->name ?? 'Organizer'),
+            ];
+        }
+
         return [
             'type' => 'venue',
             'id' => (string) ($tournament->host_id ?? $tournament->tenant_id),
@@ -380,7 +514,8 @@ class CompetitionView
 
     /**
      * Venues and clubs the viewer runs. A venue hosts at itself; a club uses
-     * its home venue, which may still be null.
+     * its home venue, which may still be null. An organizer with neither runs
+     * tournaments under their own name.
      *
      * @return list<array{type: string, id: string, name: string, venue_id: string|null}>
      */
@@ -418,13 +553,29 @@ class CompetitionView
                 'venue_id' => $club->home_venue_id === null ? null : (string) $club->home_venue_id,
             ]);
 
-        return $venues->concat($communities)->values()->all();
+        $options = $venues->concat($communities)->values();
+
+        // An organizer with no venue or club still runs tournaments, under their own name.
+        if ($options->isEmpty() && $user->canStartClub()) {
+            $options->push([
+                'type' => 'personal',
+                'id' => (string) $user->id,
+                'name' => (string) $user->name,
+                'venue_id' => null,
+            ]);
+        }
+
+        return $options->all();
     }
 
     public static function registrationBlock(Tournament $tournament, ?int $viewerId): ?string
     {
         if (self::status($tournament->status) !== 'registration') {
             return 'Registration is closed.';
+        }
+
+        if (self::canManage($tournament, $viewerId)) {
+            return "You're organizing this tournament, so players register for it from their own account.";
         }
 
         if (self::registrationClosesAt($tournament)->lessThan(CarbonImmutable::now())) {
@@ -445,9 +596,13 @@ class CompetitionView
             return 'Set up a player profile to register.';
         }
 
-        if ($active->contains(fn (TournamentParticipant $entry): bool => (int) $entry->user_id === $viewerId
-            || (int) $entry->partner_id === $viewerId)) {
-            return "You're registered.";
+        $mine = $active->first(fn (TournamentParticipant $entry): bool => (int) $entry->user_id === $viewerId
+            || (int) $entry->partner_id === $viewerId);
+
+        if ($mine !== null) {
+            return $mine->status === 'pending_payment'
+                ? 'Your entry is waiting for the organizer to confirm your payment.'
+                : "You're registered.";
         }
 
         return null;
@@ -610,7 +765,7 @@ class CompetitionView
 
                 return $chain !== null && (string) $chain[$scope]->id === (string) $areaId;
             })
-            ->map(function (PlayerProfile $profile) use ($scope, $type): array {
+            ->map(function (PlayerProfile $profile) use ($type): array {
                 $stat = $profile->user->statistics;
                 $chain = GeoLocation::chain($profile->barangay_id);
                 $rating = $type === 'singles'
@@ -667,36 +822,125 @@ class CompetitionView
         ];
     }
 
+    /** How many places one level contributes to a location search. */
+    private const AREA_SEARCH_LIMIT = 25;
+
     /**
-     * Areas at one level that have at least one player with a rating.
+     * Areas at one level that have at least one player with a rating. `all` returns
+     * barangays, cities and provinces in one list, for the location search box.
+     *
+     * With a query the list is the whole PSGC tree instead: any barangay, city or
+     * province whose name matches, whether or not anyone there has a rating yet.
      *
      * @return list<array{scope: string, id: string, name: string}>
      */
-    public static function areas(string $scope): array
+    public static function areas(string $scope, string $query = ''): array
     {
-        $ids = PlayerProfile::query()
+        $levels = $scope === 'all' ? ['barangay', 'city', 'province'] : [$scope];
+        $query = trim($query);
+
+        if ($query !== '') {
+            return self::searchAreas($levels, $query);
+        }
+
+        // Resolve each rated player's home once, then keep the node id at every level asked for.
+        $barangays = PlayerProfile::query()
             ->with('user.statistics')
             ->whereNotNull('barangay_id')
             ->get()
             ->filter(fn (PlayerProfile $profile): bool => $profile->user?->statistics !== null
                 && (int) $profile->user->statistics->matches_played > 0)
-            ->map(function (PlayerProfile $profile) use ($scope): ?string {
-                $chain = GeoLocation::chain($profile->barangay_id);
+            ->pluck('barangay_id')
+            ->unique();
 
-                return $chain === null ? null : (string) $chain[$scope]->id;
-            })
-            ->filter()
-            ->unique()
-            ->values();
+        $ids = [];
+        foreach ($barangays as $barangayId) {
+            $chain = GeoLocation::chain($barangayId);
 
-        return GeoLocation::query()
-            ->whereIn('id', $ids)
-            ->orderBy('name')
-            ->get()
-            ->map(fn (GeoLocation $node): ?array => self::areaName($scope, (string) $node->id))
-            ->filter()
-            ->values()
-            ->all();
+            if ($chain === null) {
+                continue;
+            }
+
+            foreach ($levels as $level) {
+                $node = $chain[$level] ?? null;
+
+                if ($node !== null) {
+                    $ids[$level][(string) $node->id] = true;
+                }
+            }
+        }
+
+        $areas = [];
+        foreach ($levels as $level) {
+            $nodes = GeoLocation::query()
+                ->whereIn('id', array_keys($ids[$level] ?? []))
+                ->orderBy('name')
+                ->get();
+
+            foreach ($nodes as $node) {
+                $area = self::areaName($level, (string) $node->id);
+
+                if ($area !== null) {
+                    $areas[] = $area;
+                }
+            }
+        }
+
+        return $areas;
+    }
+
+    /**
+     * Places matching a name search, one level after another so the list stays
+     * grouped the way the picker shows it. Parents come along for the label a
+     * barangay or city is shown under.
+     *
+     * @param  list<string>  $levels
+     * @return list<array{scope: string, id: string, name: string}>
+     */
+    private static function searchAreas(array $levels, string $query): array
+    {
+        // Every word has to appear, in any order: PSGC names run "City of Cebu", and
+        // people type "Cebu City". `%` would only turn the search into "match everything".
+        $tokens = array_values(array_filter(
+            preg_split('/\s+/', str_replace(['%', '\\'], '', $query)) ?: [],
+            fn (string $token): bool => $token !== '',
+        ));
+
+        if ($tokens === []) {
+            return [];
+        }
+
+        $areas = [];
+        $first = mb_strtolower($tokens[0]);
+
+        foreach ($levels as $level) {
+            $nodes = GeoLocation::query()
+                ->with('parent')
+                ->where('level', $level)
+                ->where(function ($builder) use ($tokens): void {
+                    foreach ($tokens as $token) {
+                        $builder->where('name', 'like', '%'.$token.'%');
+                    }
+                })
+                // Names that start with what was typed come first ("Lapu-Lapu" over "Calapugan").
+                ->orderByRaw('case when lower(name) like ? then 0 else 1 end', [$first.'%'])
+                ->orderBy('name')
+                ->limit(self::AREA_SEARCH_LIMIT)
+                ->get();
+
+            foreach ($nodes as $node) {
+                $parent = $node->parent;
+                $areas[] = [
+                    'scope' => $level,
+                    'id' => (string) $node->id,
+                    'name' => $parent !== null && in_array($level, ['barangay', 'city'], true)
+                        ? $node->name.', '.$parent->name
+                        : (string) $node->name,
+                ];
+            }
+        }
+
+        return $areas;
     }
 
     /**

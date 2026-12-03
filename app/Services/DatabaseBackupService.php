@@ -14,6 +14,7 @@ use App\Services\DatabaseBackup\BackupException;
 use App\Services\DatabaseBackup\DatabaseTarget;
 use App\Services\DatabaseBackup\ProcessRunner;
 use App\Services\DatabaseBackup\TelegramBackupStorageService;
+use App\Support\Compat\NotificationService;
 use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Http\UploadedFile;
@@ -116,7 +117,7 @@ class DatabaseBackupService
                 'error_message' => null,
             ])->save();
 
-            [$outputPath, $stagingPath] = $this->prepareOutput($backup);
+            $outputPath = $this->prepareOutput($backup);
 
             try {
                 $result = $this->processRunner->run(
@@ -135,14 +136,17 @@ class DatabaseBackupService
                 }
 
                 $fileSize = (int) filesize($outputPath);
+
+                // A native dump can exit 0 while writing an empty or truncated
+                // file. Never record one of those as a completed backup.
+                $this->assertDumpIsComplete($target->engine, $outputPath, $fileSize);
+
                 $checksum = hash_file('sha256', $outputPath) ?: null;
 
-                if ($stagingPath !== null) {
-                    $this->storage->putFromPath($backup->storage_path, $stagingPath);
-                }
+                $this->storage->storeGenerated($backup->storage_path, $outputPath);
             } finally {
-                if ($stagingPath !== null && is_file($stagingPath)) {
-                    @unlink($stagingPath);
+                if (is_file($outputPath)) {
+                    @unlink($outputPath);
                 }
             }
 
@@ -365,21 +369,115 @@ class DatabaseBackupService
     /**
      * Decide where the native utility writes the dump.
      *
-     * @return array{0: string, 1: string|null}
+     * Every dump is written to a temporary staging file first and only moved
+     * into storage once it has been validated, so a partial or corrupt dump can
+     * never become the file a backup record points at.
      */
-    private function prepareOutput(DatabaseBackup $backup): array
+    private function prepareOutput(DatabaseBackup $backup): string
     {
-        $absolute = $this->storage->absolutePath($backup->storage_path);
+        $this->storage->ensureDirectoryExists();
 
-        if ($absolute !== null) {
-            $this->storage->ensureDirectoryExists();
+        return $this->storage->stagingPath($backup->filename);
+    }
 
-            return [$absolute, null];
+    /**
+     * Reject empty or structurally truncated dumps.
+     *
+     * Native tools can exit successfully while producing an empty file, and a
+     * truncated SQLite dump may still end with COMMIT; while containing no
+     * table definitions at all. Both would otherwise be stored as completed
+     * backups that silently fail (or destroy data) on restore.
+     */
+    private function assertDumpIsComplete(string $engine, string $path, int $size): void
+    {
+        if ($size <= 0) {
+            throw new BackupException('The database utility produced an empty backup file.');
         }
 
-        $staging = $this->storage->stagingPath($backup->filename);
+        $tail = $this->readFileTail($path, 8192);
 
-        return [$staging, $staging];
+        $completionMarkerFound = match ($engine) {
+            'sqlite' => str_ends_with(rtrim($tail), 'COMMIT;'),
+            'mysql' => str_contains($tail, 'Dump completed'),
+            'postgresql' => str_contains($tail, 'PostgreSQL database dump complete'),
+            default => true,
+        };
+
+        if (! $completionMarkerFound) {
+            throw new BackupException('The database utility produced an incomplete backup file.');
+        }
+
+        [$hasTableDefinitions, $referencesTables] = $this->scanDump($path);
+
+        if (! $hasTableDefinitions && $referencesTables) {
+            throw new BackupException('The backup file references tables but contains no table definitions.');
+        }
+    }
+
+    /**
+     * Stream the dump once and look for table definitions and table references.
+     *
+     * @return array{0: bool, 1: bool}
+     */
+    private function scanDump(string $path): array
+    {
+        $handle = @fopen($path, 'rb');
+
+        if ($handle === false) {
+            throw new BackupException('The backup file could not be read.');
+        }
+
+        $hasTableDefinitions = false;
+        $referencesTables = false;
+        $carry = '';
+
+        try {
+            while (! feof($handle)) {
+                $chunk = (string) fread($handle, 65536);
+
+                if ($chunk === '') {
+                    break;
+                }
+
+                $buffer = strtolower($carry.$chunk);
+
+                $hasTableDefinitions = $hasTableDefinitions || str_contains($buffer, 'create table');
+                $referencesTables = $referencesTables
+                    || str_contains($buffer, 'create index')
+                    || str_contains($buffer, 'create unique index')
+                    || str_contains($buffer, 'insert into');
+
+                // Overlap chunks so a needle split across the border is still found.
+                $carry = substr($buffer, -32);
+
+                if ($hasTableDefinitions && $referencesTables) {
+                    break;
+                }
+            }
+        } finally {
+            fclose($handle);
+        }
+
+        return [$hasTableDefinitions, $referencesTables];
+    }
+
+    private function readFileTail(string $path, int $bytes): string
+    {
+        $size = (int) filesize($path);
+        $length = min($bytes, $size);
+        $handle = @fopen($path, 'rb');
+
+        if ($handle === false) {
+            return '';
+        }
+
+        try {
+            fseek($handle, max(0, $size - $length));
+
+            return (string) fread($handle, $length);
+        } finally {
+            fclose($handle);
+        }
     }
 
     private function markFailed(DatabaseBackup $backup, CarbonImmutable $startedAt, Throwable $exception): void
@@ -434,6 +532,22 @@ class DatabaseBackupService
      */
     private function notify(string $title, string $message, string $level, array $context = []): void
     {
+        // A failure is also an in-app alert for the Super Admins, so it shows in their bell.
+        if ($level === 'error') {
+            try {
+                NotificationService::notifyAdmins(
+                    null,
+                    'platform',
+                    'backup_failed',
+                    $title,
+                    $message,
+                    '/database-backups',
+                );
+            } catch (Throwable) {
+                // In-app alerts must never fail a backup.
+            }
+        }
+
         $email = config('database-backup.notifications.email');
 
         if (! is_string($email) || $email === '') {

@@ -158,6 +158,32 @@ test('a completed backup can be deleted and its file removed', function (): void
     Storage::disk('local')->assertMissing($path);
 });
 
+test('deleted backups leave the history unless they are asked for', function (): void {
+    $path = 'database-backups/removed.sql';
+
+    Storage::disk('local')->put($path, "PRAGMA foreign_keys=OFF;\n");
+
+    $removed = makeDatabaseBackup(['storage_path' => $path]);
+    $kept = makeDatabaseBackup(['backup_type' => 'daily']);
+
+    $this->actingAs($this->admin)
+        ->deleteJson('/api/v1/admin/database-backups/'.$removed->id)
+        ->assertOk();
+
+    $this->actingAs($this->admin)
+        ->getJson('/api/v1/admin/database-backups')
+        ->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('meta.total', 1)
+        ->assertJsonPath('data.0.id', $kept->id);
+
+    $this->actingAs($this->admin)
+        ->getJson('/api/v1/admin/database-backups?status=deleted')
+        ->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('data.0.id', $removed->id);
+});
+
 test('the history can be filtered by status and type', function (): void {
     makeDatabaseBackup(['backup_type' => 'manual', 'status' => 'completed']);
     makeDatabaseBackup([

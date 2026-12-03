@@ -148,9 +148,10 @@ class SubscriptionEntitlementService
     {
         return match ($resourceType) {
             'court' => $tenant->courts()->count(),
+            // The owner account doesn't take a staff seat on the venue's plan.
             'staff' => $tenant->tenantUsers()
                 ->where('status', 'active')
-                ->whereHas('role', fn ($q) => $q->whereIn('name', ['staff', 'owner']))
+                ->whereHas('role', fn ($q) => $q->where('name', '!=', 'owner'))
                 ->count(),
             default => 0,
         };

@@ -1,0 +1,101 @@
+<?php
+
+namespace App\Support\Compat;
+
+use App\Models\Advertisement;
+use App\Services\FileUploadService;
+use Carbon\CarbonImmutable;
+
+/**
+ * The advertisement contract in packages/api/src/advertisement-types.ts: the
+ * player carousel reads the public shape, the Super Admin desk reads the full
+ * one (status, scheduling, order).
+ */
+class AdvertisementView
+{
+    /**
+     * The banner the player app renders: nothing it doesn't need.
+     *
+     * @return array<string, mixed>
+     */
+    public static function banner(Advertisement $advertisement): array
+    {
+        return [
+            'id' => (string) $advertisement->id,
+            'title' => (string) $advertisement->title,
+            'tagline' => $advertisement->tagline,
+            'advertiser' => $advertisement->advertiser,
+            'image_url' => self::imageUrl($advertisement),
+            'link_url' => $advertisement->link_url,
+            'cta_label' => (string) ($advertisement->cta_label ?: 'Learn more'),
+        ];
+    }
+
+    /**
+     * Everything the Super Admin desk lists and edits.
+     *
+     * @return array<string, mixed>
+     */
+    public static function advertisement(Advertisement $advertisement): array
+    {
+        return [
+            ...self::banner($advertisement),
+            'is_active' => (bool) $advertisement->is_active,
+            'sort_order' => (int) $advertisement->sort_order,
+            'starts_at' => $advertisement->starts_at->toIso8601String(),
+            'ends_at' => $advertisement->ends_at?->toIso8601String(),
+            'created_at' => $advertisement->created_at->toIso8601String(),
+            'status' => self::status($advertisement),
+        ];
+    }
+
+    public static function status(Advertisement $advertisement, ?CarbonImmutable $now = null): string
+    {
+        $now ??= CarbonImmutable::now();
+
+        if ($advertisement->ends_at !== null && $advertisement->ends_at->lessThanOrEqualTo($now)) {
+            return 'ended';
+        }
+
+        if (! $advertisement->is_active) {
+            return 'paused';
+        }
+
+        if ($advertisement->starts_at->greaterThan($now)) {
+            return 'scheduled';
+        }
+
+        return 'live';
+    }
+
+    /** A stored upload resolves through the upload disk; a pasted URL is used as is. */
+    public static function imageUrl(Advertisement $advertisement): ?string
+    {
+        $path = (string) $advertisement->image_path;
+
+        if ($path === '') {
+            return null;
+        }
+
+        if (str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
+            return $path;
+        }
+
+        // A pasted link may already be the public storage path; don't prefix it twice.
+        if (str_starts_with($path, '/storage/')) {
+            return $path;
+        }
+
+        if (str_starts_with($path, 'storage/')) {
+            return '/'.$path;
+        }
+
+        // The public disk is served from this app's own origin, so a root-relative
+        // path keeps working behind any host (local proxy, tunnel or production).
+        if ((string) config('filesystems.upload_disk', 'public') === 'public') {
+            return '/storage/'.ltrim($path, '/');
+        }
+
+        return app(FileUploadService::class)->url($path);
+    }
+}

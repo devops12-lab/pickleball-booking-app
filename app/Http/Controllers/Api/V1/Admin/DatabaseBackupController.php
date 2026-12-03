@@ -47,12 +47,16 @@ class DatabaseBackupController extends Controller
         Gate::authorize('viewAny', DatabaseBackup::class);
 
         $perPage = min(max($request->integer('per_page', 20), 1), 100);
+        $status = $request->input('status');
 
         $backups = DatabaseBackup::query()
             ->with('creator')
+            // Deleted backups keep their audit trail but leave the history, so
+            // only an explicit "status=deleted" request brings them back.
             ->when(
-                in_array($request->input('status'), BackupStatus::values(), true),
-                fn ($query) => $query->where('status', $request->input('status'))
+                in_array($status, BackupStatus::values(), true),
+                fn ($query) => $query->where('status', $status),
+                fn ($query) => $query->where('status', '!=', BackupStatus::Deleted->value),
             )
             ->when(
                 in_array($request->input('type'), BackupType::values(), true),

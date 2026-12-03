@@ -131,6 +131,62 @@ test('court is unavailable outside configured operating hours', function (): voi
     expect($available)->toBeFalse();
 });
 
+test('a court open around the clock is bookable in every hour', function (): void {
+    $nextFriday = Carbon::now('Asia/Manila')->next(Carbon::FRIDAY);
+
+    CourtOperatingHour::create([
+        'court_id' => $this->court->id,
+        'day_of_week' => $nextFriday->dayOfWeek,
+        'open_time' => '00:00:00',
+        'close_time' => '24:00:00',
+        'is_closed' => false,
+    ]);
+
+    $lateNight = $nextFriday->copy()->setTime(23, 0);
+    $afterMidnight = $nextFriday->copy()->setTime(2, 0);
+
+    expect($this->availabilityService->isWithinOperatingHours(
+        $this->court,
+        $lateNight,
+        $lateNight->copy()->addHour(),
+    ))->toBeTrue();
+
+    expect($this->availabilityService->isWithinOperatingHours(
+        $this->court,
+        $afterMidnight,
+        $afterMidnight->copy()->addHour(),
+    ))->toBeTrue();
+});
+
+test('a booking past midnight is refused when the next day is closed', function (): void {
+    $nextFriday = Carbon::now('Asia/Manila')->next(Carbon::FRIDAY);
+    $nextSaturday = $nextFriday->copy()->addDay();
+
+    CourtOperatingHour::create([
+        'court_id' => $this->court->id,
+        'day_of_week' => $nextFriday->dayOfWeek,
+        'open_time' => '00:00:00',
+        'close_time' => '24:00:00',
+        'is_closed' => false,
+    ]);
+
+    CourtOperatingHour::create([
+        'court_id' => $this->court->id,
+        'day_of_week' => $nextSaturday->dayOfWeek,
+        'open_time' => '00:00:00',
+        'close_time' => '00:00:00',
+        'is_closed' => true,
+    ]);
+
+    $start = $nextFriday->copy()->setTime(23, 0);
+
+    expect($this->availabilityService->isWithinOperatingHours(
+        $this->court,
+        $start,
+        $start->copy()->addHours(2),
+    ))->toBeFalse();
+});
+
 test('payment approval transitions booking status and logs audit', function (): void {
     $verifier = User::create([
         'name' => 'Verifier Staff',

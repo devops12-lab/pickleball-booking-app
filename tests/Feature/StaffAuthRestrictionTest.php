@@ -2,7 +2,9 @@
 
 use App\Models\Role;
 use App\Models\StaffInvitation;
+use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
+use App\Models\TenantSubscription;
 use App\Models\TenantUser;
 use App\Models\User;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -36,6 +38,24 @@ beforeEach(function (): void {
         'user_id' => $this->owner->id,
         'role_id' => $this->ownerRole->id,
         'status' => 'active',
+    ]);
+
+    // Adding staff is a paid-plan entitlement, so the venue needs an active plan.
+    $plan = SubscriptionPlan::create([
+        'name' => 'Test Plan',
+        'slug' => 'test-plan',
+        'price' => 1499.00,
+        'billing_interval' => 'monthly',
+        'max_courts' => 4,
+        'max_staff' => 3,
+        'features' => ['court_booking'],
+        'is_active' => true,
+    ]);
+    TenantSubscription::create([
+        'tenant_id' => $this->tenant->id,
+        'subscription_plan_id' => $plan->id,
+        'status' => 'active',
+        'starts_at' => now()->subMonth(),
     ]);
 });
 
@@ -93,9 +113,10 @@ test('staff can accept invitation with token', function (): void {
 
     StaffInvitation::create([
         'tenant_id' => $this->tenant->id,
+        'invited_by' => $this->owner->id,
         'email' => 'carol@metro.test',
         'role_id' => $this->staffRole->id,
-        'token' => hash('sha256', $token),
+        'token' => $token,
         'status' => 'pending',
         'expires_at' => now()->addDays(7),
     ]);
@@ -104,6 +125,7 @@ test('staff can accept invitation with token', function (): void {
         'token' => $token,
         'name' => 'Staff Carol',
         'password' => 'Password123!',
+        'password_confirmation' => 'Password123!',
     ])
         ->assertCreated()
         ->assertJsonStructure(['data' => ['token']]);

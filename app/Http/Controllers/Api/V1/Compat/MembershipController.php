@@ -70,6 +70,13 @@ class MembershipController extends Controller
             }
         }
 
+        if (MembershipView::clubCount($viewer) >= MembershipView::maxClubs()) {
+            return $this->errorResponse(
+                message: MembershipView::clubLimitMessage(),
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
         $plans = $club->membershipPlans()->where('is_active', true)->get();
         $requestedPlan = filled($request->input('plan_id'))
             ? $plans->firstWhere('id', (int) $request->input('plan_id'))

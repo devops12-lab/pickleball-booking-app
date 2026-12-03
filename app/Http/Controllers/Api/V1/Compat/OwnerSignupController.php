@@ -13,12 +13,14 @@ use App\Models\PlatformSetting;
 use App\Models\Role;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
+use App\Models\TenantPaymentMethod;
 use App\Models\TenantSubscription;
 use App\Models\TenantUser;
 use App\Models\User;
 use App\Models\VenueProfile;
 use App\Services\Auth\AccountProvisioningService;
 use App\Services\Mail\EmailSettingsService;
+use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlatformView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -215,8 +217,14 @@ class OwnerSignupController extends Controller
             $errors['venue.address'][] = 'Enter the street, building or landmark.';
         }
 
-        if ($courtCount === false || $courtCount < 1 || $courtCount > 10) {
-            $errors['venue.court_count'][] = 'Choose 1 to 10 courts. You can add more on a paid plan.';
+        // The free trial runs on the Starter plan, so sign-up cannot start with
+        // more courts than that plan allows.
+        $courtLimit = PlatformView::trialCourtLimit();
+
+        if ($courtCount === false || $courtCount < 1 || $courtCount > $courtLimit) {
+            $errors['venue.court_count'][] = $courtLimit === 1
+                ? 'Choose 1 court. The trial starts on the Starter plan, which allows one.'
+                : 'Choose 1 to '.$courtLimit.' courts. The trial starts on the Starter plan.';
         }
 
         if (! preg_match('/^(\+?63|0)9\d{9}$/', $phone)) {
@@ -232,6 +240,8 @@ class OwnerSignupController extends Controller
         $closesAt = (string) ($courts['closes_at'] ?? '');
         $hourlyRate = $courts['hourly_rate'] ?? null;
         $halfHour = '/^([01]\d|2[0-3]):(00|30)$/';
+        // Midnight closes the day, so a venue can open around the clock.
+        $halfHourOrMidnight = '/^(([01]\d|2[0-3]):(00|30)|24:00)$/';
 
         if (! in_array($indoorOutdoor, ['indoor', 'outdoor'], true)) {
             $errors['courts.indoor_outdoor'][] = 'Choose indoor or outdoor.';
@@ -241,7 +251,7 @@ class OwnerSignupController extends Controller
             $errors['courts.opens_at'][] = 'Choose an opening time.';
         }
 
-        if (! preg_match($halfHour, $closesAt)) {
+        if (! preg_match($halfHourOrMidnight, $closesAt)) {
             $errors['courts.closes_at'][] = 'Choose a closing time.';
         } elseif (preg_match($halfHour, $opensAt) && $closesAt <= $opensAt) {
             $errors['courts.closes_at'][] = 'Close after you open.';
@@ -388,6 +398,15 @@ class OwnerSignupController extends Controller
                 ],
             ]);
 
+            // One payment list for everything: a new venue takes cash at the desk.
+            TenantPaymentMethod::create([
+                'tenant_id' => $tenant->id,
+                'name' => 'Cash at the desk',
+                'type' => 'cash',
+                'is_active' => true,
+                'sort_order' => 1,
+            ]);
+
             for ($n = 1; $n <= $courtCount; $n++) {
                 $court = Court::create([
                     'facility_id' => $facility->id,
@@ -430,6 +449,16 @@ class OwnerSignupController extends Controller
                 $request->session()->regenerate();
             }
         }
+
+        // A new venue waits for approval, so the Super Admins get told.
+        NotificationService::notifyAdmins(
+            null,
+            'clubs',
+            'venue_signup',
+            'New venue signup',
+            "{$result['tenant']->name} signed up and is waiting for review.",
+            "/venues/{$result['tenant']->id}",
+        );
 
         return $this->successResponse(data: [
             'club_id' => (string) $result['tenant']->id,

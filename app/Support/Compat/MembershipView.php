@@ -178,6 +178,36 @@ class MembershipView
         ];
     }
 
+    /**
+     * Clubs one player can be in at the same time. The Super Admin sets this in
+     * platform settings; it falls back to 3 when nothing is saved.
+     */
+    public static function maxClubs(): int
+    {
+        return max(1, (int) PlatformView::settings()['max_player_clubs']);
+    }
+
+    /** Why a join was refused once the player is already in as many clubs as allowed. */
+    public static function clubLimitMessage(): string
+    {
+        $max = self::maxClubs();
+
+        return 'You can be in '.$max.' '.($max === 1 ? 'club' : 'clubs').' at a time. Leave one of your clubs to join another.';
+    }
+
+    /**
+     * Memberships that use up one of those club slots: current, waiting and suspended ones.
+     * Expired memberships and turned-down requests free the slot again.
+     */
+    public static function clubCount(int $userId): int
+    {
+        return ClubMember::query()
+            ->where('user_id', $userId)
+            ->get()
+            ->filter(fn (ClubMember $member): bool => in_array(self::status($member), ['pending', 'active', 'suspended'], true))
+            ->count();
+    }
+
     public static function status(ClubMember $member): string
     {
         $status = match ((string) $member->status) {

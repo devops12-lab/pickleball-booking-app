@@ -1,7 +1,6 @@
 <?php
 
 use App\Http\Controllers\Api\V1\Auth\PlayerAuthController;
-use App\Http\Controllers\Api\V1\Players\AdvertisementController as PlayerAdController;
 use App\Http\Controllers\Api\V1\Players\BookingController;
 use App\Http\Controllers\Api\V1\Players\ClubController;
 use App\Http\Controllers\Api\V1\Players\DashboardController;
@@ -71,6 +70,4 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:player', 'throttle:ap
     Route::get('/tenants/{tenant}/payment-methods', [PaymentController::class, 'tenantMethods'])
         ->whereNumber('tenant')
         ->name('payments.tenant_methods');
-
-    Route::get('/advertisements', [PlayerAdController::class, 'index'])->name('advertisements.index');
 });

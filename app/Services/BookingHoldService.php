@@ -43,7 +43,7 @@ class BookingHoldService
                             'changed_by' => null,
                             'from_status' => 'pending',
                             'to_status' => 'cancelled',
-                            'reason' => 'The 30-minute hold ended before a receipt was checked',
+                            'reason' => 'The hold ended before a receipt was checked',
                         ]);
 
                         $booking->update([

@@ -222,7 +222,7 @@ test('dispatches UploadDatabaseBackupToTelegramJob automatically when a backup r
     $storage = app(DatabaseBackupStorageService::class);
     $filename = 'database_backup_test_auto_upload.sql';
     $relativePath = $storage->relativePath($filename);
-    Storage::disk('local')->put($relativePath, "-- dump\nSELECT 1;\n");
+    file_put_contents($storage->stagingPath($filename), "-- dump\nCREATE TABLE demo (id integer);\nCOMMIT;\n");
 
     $backup = DatabaseBackup::create([
         'filename' => $filename,
@@ -265,7 +265,7 @@ test('does not dispatch Telegram upload job when Telegram backup storage is disa
     $storage = app(DatabaseBackupStorageService::class);
     $filename = 'database_backup_test_disabled.sql';
     $relativePath = $storage->relativePath($filename);
-    Storage::disk('local')->put($relativePath, "-- dump\nSELECT 1;\n");
+    file_put_contents($storage->stagingPath($filename), "-- dump\nCREATE TABLE demo (id integer);\nCOMMIT;\n");
 
     $backup = DatabaseBackup::create([
         'filename' => $filename,

@@ -54,7 +54,8 @@ class CourtController extends Controller
             'court_code' => ['nullable', 'string', 'max:50'],
             'indoor_outdoor' => ['required', 'in:indoor,outdoor'],
             'surface_type' => ['required', 'string', 'max:100'],
-            'base_price' => ['required', 'regex:/^-?\d+\.\d{2}$/'],
+            // Whole pesos are fine: 600 means ₱600.00.
+            'base_price' => ['required', 'regex:/^\d+(\.\d{1,2})?$/'],
             'status' => ['required', 'in:active,inactive,maintenance'],
         ]);
 
@@ -102,6 +103,13 @@ class CourtController extends Controller
         $request->validate([
             'images' => ['required', 'array', 'min:1', 'max:'.CourtImage::MAX_PER_COURT],
             'images.*' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
+        ], [
+            // PHP drops a file over upload_max_filesize before it reaches any rule,
+            // which otherwise reads as the unhelpful "failed to upload".
+            'images.*.uploaded' => 'That photo is too large for the server to accept. Resize it to about 1600 × 1200 px (4:3) and try again.',
+            'images.*.max' => 'Each photo must be 5 MB or less. A 1600 × 1200 px JPG is usually well under 1 MB.',
+            'images.*.mimes' => 'Use a JPG, PNG or WebP photo.',
+            'images.*.image' => 'That file is not a photo. Use a JPG, PNG or WebP image.',
         ]);
 
         $existing = $court->images()->count();
@@ -222,7 +230,7 @@ class CourtController extends Controller
             'court_code' => ['sometimes', 'string', 'max:50'],
             'indoor_outdoor' => ['sometimes', 'in:indoor,outdoor'],
             'surface_type' => ['sometimes', 'string', 'max:100'],
-            'base_price' => ['sometimes', 'regex:/^-?\d+\.\d{2}$/'],
+            'base_price' => ['sometimes', 'regex:/^\d+(\.\d{1,2})?$/'],
             'status' => ['sometimes', 'in:active,inactive,maintenance'],
         ]);
 
@@ -301,7 +309,7 @@ class CourtController extends Controller
             'rules.*.day_of_week' => ['nullable', 'integer', 'between:0,6'],
             'rules.*.starts_at' => ['required', 'regex:/^\d{2}:\d{2}$/'],
             'rules.*.ends_at' => ['required', 'regex:/^\d{2}:\d{2}$/'],
-            'rules.*.price' => ['required', 'regex:/^-?\d+\.\d{2}$/'],
+            'rules.*.price' => ['required', 'regex:/^\d+(\.\d{1,2})?$/'],
         ]);
 
         $court->priceRules()->delete();
@@ -352,8 +360,7 @@ class CourtController extends Controller
         }
 
         $day = $validated['date'];
-        $opensAt = CarbonImmutable::parse("{$day} {$hours['opens_at']}", $timezone);
-        $closesAt = CarbonImmutable::parse("{$day} {$hours['closes_at']}", $timezone);
+        [$opensAt, $closesAt] = Contract::hoursWindow($day, $hours['opens_at'], $hours['closes_at'], $timezone);
 
         $slots = [];
 

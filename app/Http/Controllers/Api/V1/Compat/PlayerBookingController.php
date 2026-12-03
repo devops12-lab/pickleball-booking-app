@@ -12,7 +12,10 @@ use App\Models\PlayerProfile;
 use App\Models\Tenant;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
+use App\Services\Mail\BookingMailService;
 use App\Support\Compat\Contract;
+use App\Support\Compat\NotificationService;
+use App\Support\Compat\PlatformView;
 use App\Support\Compat\PlayerBookingView;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -34,12 +37,10 @@ class PlayerBookingController extends Controller
     /** The durations the app offers. */
     private const DURATIONS = [60, 90, 120, 180];
 
-    /** A GCash/Maya booking holds the court this long while the receipt is sent. */
-    private const HOLD_MINUTES = 30;
-
     public function __construct(
         private readonly BookingAvailabilityService $availability,
         private readonly BookingHoldService $holds,
+        protected readonly BookingMailService $bookingMail,
     ) {}
 
     public function quote(Request $request): JsonResponse
@@ -82,7 +83,7 @@ class PlayerBookingController extends Controller
             return $this->fieldError('notes', 'Keep notes under 300 characters.');
         }
 
-        $methods = $this->payMethods($club['settings']);
+        $methods = $this->payMethods(Contract::bookingPayments($tenant));
         $method = (string) $request->input('payment_method', '');
 
         if (! in_array($method, $methods, true)) {
@@ -127,7 +128,7 @@ class PlayerBookingController extends Controller
                 'status' => $hold ? 'pending' : 'confirmed',
                 'source' => 'player_app',
                 'payment_method' => $method,
-                'hold_expires_at' => $hold ? now()->addMinutes(self::HOLD_MINUTES) : null,
+                'hold_expires_at' => $hold ? now()->addMinutes(PlatformView::bookingHoldMinutes()) : null,
                 'notes' => $notes !== '' ? $notes : null,
             ]);
 
@@ -150,6 +151,25 @@ class PlayerBookingController extends Controller
                 'details' => ['alternatives' => $this->alternatives($court, $startsLocal, $minutes)],
             ], Response::HTTP_CONFLICT);
         }
+
+        NotificationService::notifyStaff(
+            $tenant,
+            (int) $request->user()->id,
+            'bookings',
+            'booking_created',
+            'New court booking',
+            sprintf(
+                '%s booked %s for %s. %s',
+                $request->user()->name,
+                $court->name,
+                $startsLocal->format('D, M j · g:i A'),
+                $method === 'pay_at_court' ? 'They pay at the court.' : 'Their receipt is on its way.',
+            ),
+            "/bookings/{$booking->id}",
+        );
+
+        // The player has the slot; put the details and code in their inbox too.
+        $this->bookingMail->sendBookingConfirmed($booking->fresh());
 
         return $this->successResponse(
             data: PlayerBookingView::view($booking->fresh(), (string) $request->user()->id),
@@ -240,6 +260,27 @@ class PlayerBookingController extends Controller
             'reference_number' => $reference,
             'status' => 'in_review',
         ]);
+
+        $booking->loadMissing(['tenant.venueProfile', 'court']);
+
+        if ($booking->tenant !== null) {
+            $wallet = $booking->payment_method === 'maya' ? 'Maya' : 'GCash';
+
+            NotificationService::notifyStaff(
+                $booking->tenant,
+                $changedBy,
+                'bookings',
+                'receipt_pending',
+                'A receipt is waiting for review',
+                sprintf(
+                    '%s sent a %s receipt for %s. Approve it to confirm the booking.',
+                    $booking->court?->name ?? 'A court',
+                    $wallet,
+                    ($booking->starts_at ?? now())->copy()->setTimezone($booking->tenant->venueProfile?->timezone ?: 'Asia/Manila')->format('D, M j · g:i A'),
+                ),
+                "/bookings/{$booking->id}",
+            );
+        }
 
         $booking->statusHistories()->create([
             'changed_by' => $changedBy,
@@ -352,6 +393,24 @@ class PlayerBookingController extends Controller
 
         $booking->update(['status' => 'cancelled', 'hold_expires_at' => null]);
 
+        $booking->loadMissing(['tenant.venueProfile', 'court']);
+
+        if ($booking->tenant !== null) {
+            NotificationService::notifyStaff(
+                $booking->tenant,
+                $changedBy,
+                'bookings',
+                'booking_cancelled',
+                'A booking was cancelled',
+                sprintf(
+                    '%s is free again: the booking for %s was cancelled.',
+                    $booking->court?->name ?? 'A court',
+                    ($booking->starts_at ?? now())->copy()->setTimezone($booking->tenant->venueProfile?->timezone ?: 'Asia/Manila')->format('D, M j · g:i A'),
+                ),
+                "/bookings/{$booking->id}",
+            );
+        }
+
         return $this->successResponse(
             data: PlayerBookingView::view($booking->fresh(), $viewerId),
             message: 'Booking cancelled.'
@@ -365,7 +424,7 @@ class PlayerBookingController extends Controller
     {
         $tenant = Tenant::query()
             ->where('slug', $slug)
-            ->with(['venueProfile', 'subscription', 'courts.operatingHours', 'courts.priceRules'])
+            ->with(['venueProfile', 'subscription', 'courts.operatingHours', 'courts.priceRules', 'courts.images'])
             ->first();
 
         if ($tenant === null || $tenant->venueProfile === null) {
@@ -417,10 +476,8 @@ class PlayerBookingController extends Controller
         $rowStarts = [];
 
         if ($spans !== []) {
-            $opens = min(array_column($spans, 'opens_at'));
-            $closes = max(array_column($spans, 'closes_at'));
-            $cursor = CarbonImmutable::parse("{$date} {$opens}", $timezone);
-            $close = CarbonImmutable::parse("{$date} {$closes}", $timezone);
+            // Compare closes as instants: 06:00-03:00 ends after a 05:00-23:00 court.
+            [$cursor, $close] = Contract::widestWindow($date, $spans, $timezone);
 
             while ($cursor->addHour()->lessThanOrEqualTo($close)) {
                 $rowStarts[] = $cursor;
@@ -440,28 +497,29 @@ class PlayerBookingController extends Controller
                 'province' => $club['province'],
                 'latitude' => (float) $profile->latitude,
                 'longitude' => (float) $profile->longitude,
-                'cover_url' => $club['cover_url'],
+                // A court photo stands in for the venue cover until one is uploaded.
+                'cover_url' => Contract::venueCover($tenant),
                 'contact_phone' => $club['contact_phone'],
                 'bookable' => (bool) ($club['settings']['allow_online_booking'] ?? true),
                 'booking_window_days' => $window,
                 'price_from' => Contract::money($courts->min(fn (Court $court) => (float) $court->hourly_rate)),
                 'cancellation_policy' => (string) ($club['settings']['cancellation_policy'] ?? ''),
-                'payments' => $club['settings']['booking_payments'],
+                'payments' => Contract::bookingPayments($tenant),
                 'guest_booking' => (bool) ($club['settings']['allow_guest_booking'] ?? false),
             ],
             'date' => $date,
             'rows' => array_map(fn (CarbonImmutable $start) => $start->format('H:i'), $rowStarts),
-            'courts' => $courts->map(function (Court $court) use ($rowStarts, $weekday, $now, $timezone): array {
+            'courts' => $courts->map(function (Court $court) use ($rowStarts, $weekday, $now, $timezone, $date): array {
                 $hours = collect(Contract::hours($court))->firstWhere('weekday', $weekday);
+                // A 24-hour court closes at midnight, so compare instants, not clock strings.
+                $window = $hours && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at']
+                    ? Contract::hoursWindow($date, $hours['opens_at'], $hours['closes_at'], $timezone)
+                    : null;
 
-                $cells = array_map(function (CarbonImmutable $start) use ($court, $hours, $now, $timezone): ?array {
+                $cells = array_map(function (CarbonImmutable $start) use ($court, $window, $now, $timezone): ?array {
                     $end = $start->addHour();
 
-                    if (! $hours || $hours['is_closed'] || ! $hours['opens_at'] || ! $hours['closes_at']) {
-                        return null;
-                    }
-
-                    if ($start->format('H:i') < $hours['opens_at'] || $end->format('H:i') > $hours['closes_at']) {
+                    if ($window === null || $start->lessThan($window[0]) || $end->greaterThan($window[1])) {
                         return null;
                     }
 
@@ -502,6 +560,7 @@ class PlayerBookingController extends Controller
                     'indoor_outdoor' => $court->court_type === 'outdoor' ? 'outdoor' : 'indoor',
                     'surface_type' => (string) ($court->surface_type ?? ''),
                     'base_price' => Contract::money($court->hourly_rate),
+                    'image_url' => Contract::courtCover($court),
                     'cells' => $cells,
                 ];
             })->all(),
@@ -645,12 +704,13 @@ class PlayerBookingController extends Controller
     }
 
     /**
-     * @param  array<string, mixed>  $settings
+     * The channels from Contract::bookingPayments(), in the order checkout lists them.
+     *
+     * @param  array<string, mixed>  $payments
      * @return list<string>
      */
-    protected function payMethods(array $settings): array
+    protected function payMethods(array $payments): array
     {
-        $payments = is_array($settings['booking_payments'] ?? null) ? $settings['booking_payments'] : [];
         $methods = [];
 
         if (($payments['pay_at_court'] ?? false) && ! ($payments['require_prepayment'] ?? false)) {
@@ -722,8 +782,12 @@ class PlayerBookingController extends Controller
 
         if ($hours && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at']) {
             $day = $start->toDateString();
-            $opens = CarbonImmutable::parse("{$day} {$hours['opens_at']}", $start->getTimezone());
-            $closes = CarbonImmutable::parse("{$day} {$hours['closes_at']}", $start->getTimezone());
+            [$opens, $closes] = Contract::hoursWindow(
+                $day,
+                $hours['opens_at'],
+                $hours['closes_at'],
+                $start->getTimezone()->getName(),
+            );
             $nearby = [];
 
             for ($cursor = $opens; $cursor->addMinutes($minutes)->lessThanOrEqualTo($closes); $cursor = $cursor->addMinutes(30)) {

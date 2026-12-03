@@ -10,6 +10,7 @@ use App\Models\Court;
 use App\Models\GuestBookingCode;
 use App\Services\BookingAvailabilityService;
 use App\Services\Mail\EmailSettingsService;
+use App\Support\Compat\PlatformView;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -214,7 +215,7 @@ class GuestBookingController extends Controller
                 'status' => $hold ? 'pending' : 'confirmed',
                 'source' => 'guest_web',
                 'payment_method' => $method,
-                'hold_expires_at' => $hold ? now()->addMinutes(30) : null,
+                'hold_expires_at' => $hold ? now()->addMinutes(PlatformView::bookingHoldMinutes()) : null,
                 'notes' => $notes !== '' ? $notes : null,
             ]);
 

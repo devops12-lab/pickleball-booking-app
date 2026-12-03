@@ -15,6 +15,9 @@ enum DatabaseBackupAction: string
     case RestoreFailed = 'restore.failed';
     case ScheduleUpdated = 'schedule.updated';
     case RetentionCleanup = 'backup.retention_cleanup';
+    case TelegramUploaded = 'backup.telegram_uploaded';
+    case TelegramUploadFailed = 'backup.telegram_upload_failed';
+    case TelegramCommandTriggered = 'backup.telegram_command';
 
     public function label(): string
     {
@@ -30,6 +33,9 @@ enum DatabaseBackupAction: string
             self::RestoreFailed => 'Database restore failed',
             self::ScheduleUpdated => 'Backup schedule modified',
             self::RetentionCleanup => 'Backup retention cleanup',
+            self::TelegramUploaded => 'Backup archived to Telegram',
+            self::TelegramUploadFailed => 'Telegram backup archive failed',
+            self::TelegramCommandTriggered => 'Backup triggered via Telegram bot',
         };
     }
 }

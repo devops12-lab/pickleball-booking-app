@@ -60,7 +60,7 @@ return [
     | URI patterns or route names that are never documented.
     */
     'hidden_routes' => [
-        //
+        'api/v1/webhooks/telegram/*',
     ],
 
     /*

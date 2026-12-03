@@ -3,7 +3,7 @@ title: Ubuntu VPS Docker Compose deployment
 category: System architecture
 status: Implemented
 order: 55
-summary: Step-by-step guide to deploying CourtFlex on a fresh Ubuntu VPS using Docker Compose, including sudo user setup, SSH and UFW firewall hardening, kernel tuning, Nginx Proxy Manager + Let's Encrypt HTTPS, scheduled backups (02:00 AM Asia/Manila), queue workers, and high-concurrency scaling.
+summary: Step-by-step guide to deploying CourtFlex on a fresh Ubuntu VPS using Docker Compose, including sudo user setup, SSH and UFW firewall hardening, kernel tuning, Nginx Proxy Manager + Let's Encrypt HTTPS, crontab & scheduled backups (02:00 AM Asia/Manila), queue workers, and high-concurrency scaling.
 sources:
   - Dockerfile
   - docker-compose.yml
@@ -88,7 +88,7 @@ Update packages, install base utilities, and set the host timezone (optional —
 
 ```bash
 apt update && apt upgrade -y
-apt install -y ca-certificates curl git ufw fail2ban unzip openssl
+apt install -y ca-certificates curl git ufw fail2ban unzip openssl cron
 timedatectl set-timezone Asia/Manila
 ```
 
@@ -492,7 +492,110 @@ In the Nginx Proxy Manager Admin UI, go to **Hosts → Proxy Hosts → Add Proxy
 
 ---
 
-## Step 10: Post-Deployment Verification Checklist
+## Step 10: Set Up Host `crontab` (Scheduled Tasks & VPS Maintenance)
+
+CourtFlex registers **6 scheduled Laravel commands** in `routes/console.php`:
+
+| Command | Schedule | Purpose |
+| --- | --- | --- |
+| `sanctum:prune-expired --hours=24` | Daily (`00:00` `APP_TIMEZONE`) | Removes expired Sanctum API tokens |
+| `database:backup-schedule-run` | Every minute (`withoutOverlapping`, `onOneServer`) | Dispatches daily, weekly, monthly, and yearly backups (`02:00 AM Asia/Manila`) |
+| `database:backup-cleanup` | Daily at `04:30 AM Asia/Manila` (`20:30 UTC`) | Enforces backup retention counts (`7d / 4w / 12m / 5y`) |
+| `subscriptions:generate-renewals` | Daily at `06:00` (`APP_TIMEZONE`) | Generates renewal invoices for expiring subscriptions |
+| `subscriptions:process-downgrades` | Daily at `06:15` (`APP_TIMEZONE`) | Applies scheduled plan downgrades |
+| `subscriptions:process-expiration` | Daily at `06:30` (`APP_TIMEZONE`) | Expires unpaid or lapsed subscriptions |
+
+> [!WARNING]
+> **Do not run both schedulers at once:** By default, `docker-compose.yml` already runs a dedicated **`scheduler`** container (`php artisan schedule:work --no-interaction`). Choose **Option A** (keep the `scheduler` container + use host `crontab` for VPS/Docker maintenance) **or** **Option B** (disable the `scheduler` container and trigger Laravel's scheduler from host `crontab`).
+
+### 10.1 Ensure the Ubuntu `cron` Service Is Installed & Running
+
+Run as `deploy`:
+
+```bash
+sudo apt install -y cron
+sudo systemctl enable --now cron
+sudo systemctl status cron --no-pager
+```
+
+### 10.2 Option A (Recommended): Host `crontab` for VPS Maintenance Only
+
+Keep the Docker `scheduler` container handling Laravel's 6 cron jobs, and configure the `deploy` user's crontab for weekly Docker cleanup (to protect your 100 GB NVMe disk) and periodic health checks.
+
+Open the `deploy` user's crontab (**do not** use `sudo crontab -e` — run it as `deploy`, which already has `docker` group access):
+
+```bash
+crontab -e
+```
+
+*(If prompted to select an editor on first run, choose `1` for `nano`.)*
+
+Add these lines at the bottom of the file:
+
+```cron
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Manila
+
+# Every Sunday at 03:30 AM Asia/Manila — reclaim dangling Docker images & old build cache (> 7 days)
+30 3 * * 0 /usr/bin/docker image prune -f && /usr/bin/docker builder prune -f --filter "until=168h" 2>&1 | /usr/bin/logger -t courtflex-cron
+```
+
+Save and exit (`Ctrl+O`, `Enter`, `Ctrl+X`).
+
+### 10.3 Option B (Alternative): Run Laravel `schedule:run` via Host `crontab`
+
+If you prefer traditional Linux `crontab` instead of the always-on `scheduler` container (saves ~60–80 MB RAM on KVM 2):
+
+1. Scale the `scheduler` container down to `0` so it does not run alongside host cron:
+
+```bash
+cd /var/www/courtflex-backend
+docker compose up -d --scale scheduler=0 --remove-orphans
+```
+
+*(To make this permanent across future `docker compose up -d` runs, remove or comment out the `scheduler` service in `docker-compose.yml`.)*
+
+2. Open the `deploy` user's crontab:
+
+```bash
+crontab -e
+```
+
+3. Add the Laravel scheduler entry (note `-T` is **required** because cron has no interactive TTY, and `logger` routes output to `systemd-journald` with automatic log rotation):
+
+```cron
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Manila
+
+# Run Laravel Scheduler every minute inside the app container
+* * * * * cd /var/www/courtflex-backend && /usr/bin/docker compose exec -T app php artisan schedule:run --no-interaction 2>&1 | /usr/bin/logger -t courtflex-scheduler
+
+# Every Sunday at 03:30 AM Asia/Manila — reclaim dangling Docker images & old build cache (> 7 days)
+30 3 * * 0 /usr/bin/docker image prune -f && /usr/bin/docker builder prune -f --filter "until=168h" 2>&1 | /usr/bin/logger -t courtflex-cron
+```
+
+### 10.4 Verify `crontab` Execution & Logs
+
+```bash
+# 1. Confirm the deploy user's crontab entries are saved
+crontab -l
+
+# 2. Test the exact cron command manually (Option B)
+cd /var/www/courtflex-backend && /usr/bin/docker compose exec -T app php artisan schedule:run --no-interaction
+
+# 3. Inspect cron daemon execution history
+sudo journalctl -u cron -n 30 --no-pager
+
+# 4. Inspect output logged by CourtFlex cron jobs
+sudo journalctl -t courtflex-scheduler -n 30 --no-pager
+sudo journalctl -t courtflex-cron -n 30 --no-pager
+```
+
+---
+
+## Step 11: Post-Deployment Verification Checklist
 
 Run these checks on the VPS after deployment:
 
@@ -526,9 +629,43 @@ ssh -L 9002:127.0.0.1:9002 deploy@YOUR_VPS_IP
 
 Then open **`http://localhost:9002`** (or `http://127.0.0.1:9002`) in your local browser and log in with `DB_USERNAME` / `DB_PASSWORD` from `.env.docker`.
 
+### Telegram Database Backup Bot (Off-Site `.sql.gz` Archive & Remote Triggers)
+
+CourtFlex includes a built-in Telegram bot that automatically mirrors every completed backup (`manual`, `daily`, `weekly`, `monthly`, `yearly`) as a gzipped `.sql.gz` archive (auto-split into `<= 45 MB` parts if needed) into a private Telegram channel/chat, and lets allowlisted admins trigger backups directly from Telegram (`/menu`, `/backup_daily`, `/backup_weekly`, `/backup_monthly`, `/backup_yearly`, `/backup_manual`, `/status`, `/list`, `/schedules`).
+
+1. **Create your bot & private backup channel:**
+   - Message `@BotFather` in Telegram → `/newbot` → copy the **Bot Token**.
+   - Get your numeric Telegram **User ID** (e.g., via `@userinfobot`).
+   - Create a **Private Channel** (e.g., `CourtFlex DB Backups`), add your bot as an **Administrator** (with permission to post messages), and get the channel's numeric ID (starts with `-100...`).
+2. **Generate a webhook secret & update `.env.docker`:**
+   ```bash
+   echo "TELEGRAM_BACKUP_WEBHOOK_SECRET=$(openssl rand -hex 32)"
+   ```
+   Set these values in `/var/www/courtflex-backend/.env.docker`:
+   ```env
+   TELEGRAM_BACKUP_ENABLED=true
+   TELEGRAM_BACKUP_BOT_TOKEN=<BOT_FATHER_TOKEN>
+   TELEGRAM_BACKUP_CHAT_ID=-100<YOUR_PRIVATE_CHANNEL_ID>
+   TELEGRAM_BACKUP_ALLOWED_USER_IDS=<YOUR_NUMERIC_USER_ID>
+   TELEGRAM_BACKUP_WEBHOOK_SECRET=<GENERATED_HEX_SECRET>
+   TELEGRAM_BACKUP_AUTO_UPLOAD=true
+   TELEGRAM_BACKUP_NOTIFY_ON_FAILURE=true
+   ```
+3. **Apply changes & register the HTTPS webhook + slash-command menu:**
+   ```bash
+   cd /var/www/courtflex-backend
+   docker compose up -d
+   docker compose exec app php artisan telegram:backup-bot:set-webhook
+   docker compose exec app php artisan telegram:backup-bot:set-webhook --info
+   ```
+4. **Test immediately:**
+   - Message your bot `/menu` or `/backup_daily` in Telegram — it queues the backup immediately and uploads the `.sql.gz` archive to your private channel once `backup-worker` finishes.
+   - To manually upload/retry an existing completed backup: `docker compose exec app php artisan telegram:backup-bot:sync --sync`.
+   - For local development without a public HTTPS URL, run `php artisan telegram:backup-bot:poll` instead of registering a webhook.
+
 ---
 
-## Step 11: Ongoing Deployments, Scaling & Operations
+## Step 12: Ongoing Deployments, Scaling & Operations
 
 ### Deploying Updates
 
@@ -614,5 +751,6 @@ docker stats --no-stream
 | `413 Request Entity Too Large` on SQL backup upload | NPM Proxy Host missing `client_max_body_size 64M;` | Add `client_max_body_size 64M;` in the NPM Proxy Host **Advanced** tab and save |
 | `404` on `/docs-api-endpoints` | `API_DOCS_ENABLED=false` in `.env.docker` | Set `API_DOCS_ENABLED=true` in `.env.docker` and run `docker compose up -d` |
 | Backup stays `pending` | `backup-worker` not running or Redis unreachable | Check `docker compose ps backup-worker` and `docker compose logs backup-worker` |
-| Scheduled backups not triggering | `scheduler` container stopped or wrong timezone | Check `docker compose logs scheduler` and verify `DB_BACKUP_TIMEZONE=Asia/Manila` |
+| Scheduled backups not triggering | `scheduler` container stopped, host `crontab` missing, or wrong timezone | Check `docker compose logs scheduler` (Option A) or `crontab -l` + `sudo journalctl -t courtflex-scheduler -n 30` (Option B), and verify `DB_BACKUP_TIMEZONE=Asia/Manila` |
+| Host `crontab` fails with `the input device is not a TTY` | Missing `-T` flag on `docker compose exec` | Always use `docker compose exec -T app php artisan schedule:run --no-interaction` inside cron jobs |
 | Rate limiter blocking all users together | External proxy headers not trusted | Ensure `TRUSTED_PROXIES=*` in `.env.docker` (NPM sends `X-Forwarded-For` automatically) |

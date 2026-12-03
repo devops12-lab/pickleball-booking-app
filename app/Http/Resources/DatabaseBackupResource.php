@@ -37,6 +37,7 @@ class DatabaseBackupResource extends JsonResource
             'error_message' => $this->error_message,
             'can_download' => $this->status->isDownloadable(),
             'can_restore' => $this->status->isRestorable(),
+            'telegram_archived' => data_get($this->metadata, 'telegram.status') === 'uploaded',
             'metadata' => $this->metadata,
             'created_by' => $this->created_by,
             'creator' => $this->whenLoaded('creator', fn () => $this->creator?->only(['id', 'name', 'email'])),

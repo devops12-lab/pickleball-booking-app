@@ -17,6 +17,7 @@ use App\Support\Compat\CommunityRemoval;
 use App\Support\Compat\CommunityView;
 use App\Support\Compat\Contract;
 use App\Support\Compat\MembershipView;
+use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlayerBookingView;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -142,8 +143,11 @@ class CommunityController extends Controller
     }
 
     /**
-     * `POST /communities/media` — upload a community logo (max 5 MB) or cover
-     * image (max 10 MB) and return its public URL for use in club forms.
+     * `POST /communities/media` — store a club logo or cover image, up to 20 MB,
+     * and return its public URL for the club forms.
+     *
+     * A club row keeps a short URL for its logo and cover, so the picture itself
+     * lives on the public disk instead of inside the clubs row.
      */
     public function uploadMedia(Request $request): JsonResponse
     {
@@ -167,9 +171,8 @@ class CommunityController extends Controller
             : ($request->hasFile('file') ? 'file' : 'image');
 
         $kind = strtolower(trim((string) ($request->input('kind') ?? $request->input('slot') ?? $request->input('type') ?? '')));
-        $isLogo = $kind === 'logo';
-        $maxKilobytes = $isLogo ? 5120 : 10240;
-        $maxMegabytes = $isLogo ? 5 : 10;
+        // Club owners pick photos straight off a phone, so both slots take 20 MB.
+        $maxMegabytes = 20;
         $directory = match ($kind) {
             'logo' => 'communities/logos',
             'cover' => 'communities/covers',
@@ -177,9 +180,9 @@ class CommunityController extends Controller
         };
 
         $request->validate([
-            $field => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:'.$maxKilobytes],
+            $field => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:'.($maxMegabytes * 1024)],
         ], [
-            $field.'.uploaded' => 'That image is too large for the server to accept. Please resize it and try again.',
+            $field.'.uploaded' => 'That image is too large for the server to accept. Use one under 20 MB.',
             $field.'.max' => "Keep the image under {$maxMegabytes} MB.",
             $field.'.mimes' => 'Upload a JPG, PNG or WebP image.',
             $field.'.image' => 'That file is not a valid image. Use a JPG, PNG or WebP photo.',
@@ -257,6 +260,17 @@ class CommunityController extends Controller
 
             return $club;
         });
+
+        // A new club waits for review, so it lands in the Super Admins' bell the
+        // same way a venue signup does.
+        NotificationService::notifyAdmins(
+            $viewer,
+            'clubs',
+            'club_signup',
+            'New club waiting for review',
+            "{$club->name} was started by {$request->user()->name} in {$club->city} and is waiting for review.",
+            "/clubs/{$club->id}",
+        );
 
         return $this->successResponse(data: CommunityView::communityProfile($club->fresh(), $viewer), code: 201);
     }
@@ -447,8 +461,8 @@ class CommunityController extends Controller
             'contact_phone' => trim((string) ($input['contact_phone'] ?? '')),
             'join_policy' => (string) $input['join_policy'],
             'cancellation_hours' => (int) $input['cancellation_hours'],
-            'logo' => filled($input['logo_url'] ?? null) ? (string) $input['logo_url'] : null,
-            'cover' => filled($input['cover_url'] ?? null) ? (string) $input['cover_url'] : null,
+            'logo' => $this->storeMedia($input['logo_url'] ?? null, 'clubs/logo'),
+            'cover' => $this->storeMedia($input['cover_url'] ?? null, 'clubs/cover'),
             'waiver' => trim((string) $input['waiver']),
             'payment_options' => [
                 'in_person' => (bool) ($options['in_person'] ?? false),
@@ -457,6 +471,22 @@ class CommunityController extends Controller
                 'instructions' => trim((string) ($options['instructions'] ?? '')),
             ],
         ];
+    }
+
+    /**
+     * A client that still posts its picture inline gets it written to the disk;
+     * the club keeps the link. An uploaded link or null passes straight through.
+     */
+    private function storeMedia(?string $value, string $directory): ?string
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        $upload = app(FileUploadService::class);
+        $path = $upload->uploadDataUrl($value, $directory);
+
+        return $path === null ? $value : $upload->url($path);
     }
 
     private function uniqueSlug(string $name): string

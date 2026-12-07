@@ -42,6 +42,14 @@ return [
 
     'queue' => env('DB_BACKUP_QUEUE', 'database-backups'),
 
+    /*
+    | Execute admin-triggered manual backups and restores immediately within the
+    | HTTP request instead of waiting for the background queue worker. Set to
+    | false via DB_BACKUP_SYNC=false if your database grows too large for a
+    | single web request.
+    */
+    'execute_synchronously' => (bool) env('DB_BACKUP_SYNC', true),
+
     'timeouts' => [
         'backup' => (int) env('DB_BACKUP_TIMEOUT', 3600),
         'restore' => (int) env('DB_BACKUP_RESTORE_TIMEOUT', 3600),

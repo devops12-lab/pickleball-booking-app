@@ -19,6 +19,7 @@ beforeEach(function (): void {
 
     Storage::fake('local');
     Queue::fake();
+    config(['database-backup.execute_synchronously' => false]);
 
     $this->admin = databaseBackupAdmin();
 });
@@ -51,6 +52,22 @@ test('an administrator can queue a manual backup', function (): void {
     ]);
 });
 
+test('an administrator manual backup executes immediately when synchronous mode is enabled', function (): void {
+    config(['database-backup.execute_synchronously' => true]);
+
+    $response = $this->actingAs($this->admin)
+        ->postJson('/api/v1/admin/database-backups', ['notes' => 'immediate backup']);
+
+    $response->assertCreated()
+        ->assertJsonPath('success', true)
+        ->assertJsonPath('data.backup_type', 'manual')
+        ->assertJsonPath('data.status', 'completed');
+
+    expect($response->json('data.file_size'))->toBeGreaterThan(0);
+
+    Queue::assertNotPushed(CreateDatabaseBackupJob::class);
+});
+
 test('an administrator can upload an external sqlite dump', function (): void {
     $content = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE players (id integer primary key, name text);\nCOMMIT;\n";
 
@@ -69,7 +86,7 @@ test('an administrator can upload an external sqlite dump', function (): void {
     expect($backup->file_size)->toBe(strlen($content));
     expect($backup->checksum_sha256)->toBe(hash('sha256', $content));
 
-    Queue::assertNothingPushed();
+    Queue::assertNotPushed(CreateDatabaseBackupJob::class);
     Storage::disk('local')->assertExists($backup->storage_path);
 });
 

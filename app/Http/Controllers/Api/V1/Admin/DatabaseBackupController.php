@@ -103,7 +103,11 @@ class DatabaseBackupController extends Controller
                 ]),
             );
 
-            CreateDatabaseBackupJob::dispatch($backup->id);
+            if ((bool) config('database-backup.execute_synchronously', true)) {
+                $backup = $this->backups->run($backup);
+            } else {
+                CreateDatabaseBackupJob::dispatch($backup->id);
+            }
         } catch (BackupException $exception) {
             return $this->errorResponse(
                 message: $this->backups->sanitize($exception->getMessage()),
@@ -111,10 +115,12 @@ class DatabaseBackupController extends Controller
             );
         }
 
+        $completed = $backup->status === BackupStatus::Completed;
+
         return $this->successResponse(
             data: new DatabaseBackupResource($backup->load('creator')),
-            message: 'Database backup queued.',
-            code: Response::HTTP_ACCEPTED,
+            message: $completed ? 'Database backup completed.' : 'Database backup queued.',
+            code: $completed ? Response::HTTP_CREATED : Response::HTTP_ACCEPTED,
             meta: ['operation_id' => $backup->uuid]
         );
     }
@@ -214,10 +220,12 @@ class DatabaseBackupController extends Controller
             );
         }
 
+        $completed = $log->restore_status === RestoreStatus::Completed;
+
         return $this->successResponse(
             data: new DatabaseRestoreLogResource($log->load(['executor', 'backup'])),
-            message: 'Database restore queued.',
-            code: Response::HTTP_ACCEPTED,
+            message: $completed ? 'Database restore completed.' : 'Database restore queued.',
+            code: $completed ? Response::HTTP_OK : Response::HTTP_ACCEPTED,
             meta: ['operation_id' => $log->uuid]
         );
     }
@@ -246,10 +254,12 @@ class DatabaseBackupController extends Controller
             );
         }
 
+        $completed = $log->restore_status === RestoreStatus::Completed;
+
         return $this->successResponse(
             data: new DatabaseRestoreLogResource($log->load(['executor', 'backup'])),
-            message: 'Uploaded backup accepted and restore queued.',
-            code: Response::HTTP_ACCEPTED,
+            message: $completed ? 'Uploaded backup restored successfully.' : 'Uploaded backup accepted and restore queued.',
+            code: $completed ? Response::HTTP_OK : Response::HTTP_ACCEPTED,
             meta: ['operation_id' => $log->uuid, 'backup_id' => $backup->id]
         );
     }

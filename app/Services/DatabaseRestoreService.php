@@ -19,6 +19,7 @@ use App\Support\Compat\NotificationService;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Notification;
 use Throwable;
 
@@ -139,6 +140,10 @@ class DatabaseRestoreService
             ],
         );
 
+        if ((bool) config('database-backup.execute_synchronously', true)) {
+            return $this->run($log);
+        }
+
         RestoreDatabaseBackupJob::dispatch($log->id)->onQueue((string) config('database-backup.queue', 'database-backups'));
 
         return $log;
@@ -207,6 +212,10 @@ class DatabaseRestoreService
             $copy = $this->storage->localCopy($backup->storage_path, $backup->filename);
             $temporaryPath = $copy['cleanup'] ? $copy['path'] : null;
 
+            $preservedBackups = $this->snapshotBackupHistory();
+            $preservedLog = $log->fresh()?->getAttributes() ?? $log->getAttributes();
+            $backupUuid = $backup->uuid;
+
             $result = $this->processRunner->run(
                 command: $driver->restoreCommand($target),
                 environment: $driver->environment($target),
@@ -218,21 +227,30 @@ class DatabaseRestoreService
                 throw new BackupException($result->failureMessage());
             }
 
-            $log->forceFill([
-                'restore_status' => RestoreStatus::Completed,
-                'completed_at' => CarbonImmutable::now(),
-                'duration_seconds' => max(0, $startedAt->diffInSeconds(CarbonImmutable::now())),
-                'error_message' => null,
-                'metadata' => array_merge((array) $log->metadata, [
-                    'checksum_verified' => $backup->checksum_sha256 !== null,
-                    'database' => $target->database,
-                    'engine' => $target->engine,
-                ]),
-            ])->save();
+            DB::reconnect();
+
+            $this->restorePreservedBackupHistory($preservedBackups);
+            $restoredBackup = DatabaseBackup::query()->where('uuid', $backupUuid)->first();
+
+            $completedAt = CarbonImmutable::now();
+            $durationSeconds = max(0, $startedAt->diffInSeconds($completedAt));
+            $completedMetadata = array_merge((array) $log->metadata, [
+                'checksum_verified' => $backup->checksum_sha256 !== null,
+                'database' => $target->database,
+                'engine' => $target->engine,
+            ]);
+
+            $log = $this->persistCompletedRestoreLog(
+                preservedLog: $preservedLog,
+                restoredBackupId: $restoredBackup?->id,
+                completedAt: $completedAt,
+                durationSeconds: $durationSeconds,
+                metadata: $completedMetadata,
+            );
 
             $this->audit->record(
                 action: DatabaseBackupAction::RestoreCompleted,
-                backup: $backup,
+                backup: $restoredBackup ?? $backup,
                 metadata: [
                     'restore_uuid' => $log->uuid,
                     'duration_seconds' => $log->duration_seconds,
@@ -285,6 +303,122 @@ class DatabaseRestoreService
 
             $lock->release();
         }
+    }
+
+    /**
+     * Snapshot the live database_backups rows in memory before overwriting the
+     * database so completed backups (and pre-restore safety backups) are never
+     * rolled back to a stale "processing" state stored inside the SQL dump.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function snapshotBackupHistory(): array
+    {
+        return DB::table('database_backups')
+            ->orderBy('id')
+            ->get()
+            ->map(static fn (object $row): array => (array) $row)
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Re-sync preserved backup history after a restore and heal any leftover
+     * pending/processing rows that came from inside the restored SQL dump.
+     *
+     * @param  list<array<string, mixed>>  $preservedBackups
+     */
+    private function restorePreservedBackupHistory(array $preservedBackups): void
+    {
+        $existingUserIds = DB::table('users')->pluck('id')->all();
+        $userIdLookup = array_flip($existingUserIds);
+
+        foreach ($preservedBackups as $row) {
+            $uuid = $row['uuid'] ?? null;
+
+            if (! is_string($uuid) || $uuid === '') {
+                continue;
+            }
+
+            $payload = $row;
+            unset($payload['id']);
+
+            if (isset($payload['created_by']) && ! isset($userIdLookup[$payload['created_by']])) {
+                $payload['created_by'] = null;
+            }
+
+            DB::table('database_backups')->updateOrInsert(
+                ['uuid' => $uuid],
+                $payload,
+            );
+        }
+
+        // Heal any remaining in-flight rows that were captured mid-dump inside the restored SQL file.
+        $stuckRows = DatabaseBackup::query()
+            ->whereIn('status', [BackupStatus::Pending->value, BackupStatus::Processing->value])
+            ->get();
+
+        foreach ($stuckRows as $stuck) {
+            if ($stuck->storage_path !== '' && $this->storage->exists($stuck->storage_path)) {
+                $stuck->forceFill([
+                    'status' => BackupStatus::Completed,
+                    'file_size' => $stuck->file_size ?? $this->storage->size($stuck->storage_path),
+                    'completed_at' => $stuck->completed_at ?? $stuck->started_at ?? CarbonImmutable::now(),
+                    'error_message' => null,
+                ])->save();
+            } else {
+                $stuck->forceFill([
+                    'status' => BackupStatus::Failed,
+                    'completed_at' => CarbonImmutable::now(),
+                    'error_message' => 'Backup was in progress when this restored snapshot was captured.',
+                ])->save();
+            }
+        }
+    }
+
+    /**
+     * Re-insert or update the restore log after the SQL dump overwrote the
+     * database_restore_logs table.
+     *
+     * @param  array<string, mixed>  $preservedLog
+     * @param  array<string, mixed>  $metadata
+     */
+    private function persistCompletedRestoreLog(
+        array $preservedLog,
+        ?int $restoredBackupId,
+        CarbonImmutable $completedAt,
+        int $durationSeconds,
+        array $metadata,
+    ): DatabaseRestoreLog {
+        $uuid = (string) ($preservedLog['uuid'] ?? '');
+        $executedBy = $preservedLog['executed_by'] ?? null;
+
+        if ($executedBy !== null && ! DB::table('users')->where('id', $executedBy)->exists()) {
+            $executedBy = null;
+        }
+
+        $now = CarbonImmutable::now()->toDateTimeString();
+
+        DB::table('database_restore_logs')->updateOrInsert(
+            ['uuid' => $uuid],
+            [
+                'database_backup_id' => $restoredBackupId,
+                'original_filename' => $preservedLog['original_filename'] ?? null,
+                'database_driver' => $preservedLog['database_driver'] ?? null,
+                'database_name' => $preservedLog['database_name'] ?? null,
+                'restore_status' => RestoreStatus::Completed->value,
+                'executed_by' => $executedBy,
+                'error_message' => null,
+                'metadata' => json_encode($metadata),
+                'started_at' => $preservedLog['started_at'] ?? $completedAt->toDateTimeString(),
+                'completed_at' => $completedAt->toDateTimeString(),
+                'duration_seconds' => $durationSeconds,
+                'created_at' => $preservedLog['created_at'] ?? $now,
+                'updated_at' => $now,
+            ],
+        );
+
+        return DatabaseRestoreLog::query()->where('uuid', $uuid)->firstOrFail();
     }
 
     /**

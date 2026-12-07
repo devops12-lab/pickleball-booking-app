@@ -21,6 +21,7 @@ beforeEach(function (): void {
 
     Storage::fake('local');
     Queue::fake();
+    config(['database-backup.execute_synchronously' => false]);
 
     $this->admin = databaseBackupAdmin();
     $this->targetName = DatabaseTarget::fromConnection()->database;
@@ -85,6 +86,45 @@ test('a completed backup queues a restore when confirmed with the RESTORE keywor
         ->assertJsonPath('data.database_name', $this->targetName);
 
     Queue::assertPushed(RestoreDatabaseBackupJob::class);
+});
+
+test('a restore executes immediately when synchronous mode is enabled and preserves completed backup status', function (): void {
+    config([
+        'database-backup.execute_synchronously' => true,
+        'database-backup.restore.safety_backup' => false,
+    ]);
+
+    // Simulate a real SQL dump captured while the backup row itself was still "processing".
+    $backup = ($this->makeRestoreBackup)();
+    $dumpUpdatingToProcessing = "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\n"
+        ."UPDATE database_backups SET status = 'processing', file_size = 0, completed_at = NULL WHERE uuid = '{$backup->uuid}';\n"
+        ."DELETE FROM database_restore_logs;\n"
+        ."COMMIT;\n";
+
+    Storage::disk('local')->put($backup->storage_path, $dumpUpdatingToProcessing);
+    $backup->forceFill([
+        'file_size' => strlen($dumpUpdatingToProcessing),
+        'checksum_sha256' => hash('sha256', $dumpUpdatingToProcessing),
+    ])->save();
+
+    $response = $this->actingAs($this->admin)
+        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload('RESTORE'));
+
+    $response->assertOk()
+        ->assertJsonPath('success', true)
+        ->assertJsonPath('data.restore_status', 'completed');
+
+    Queue::assertNothingPushed();
+
+    // The restored backup must stay completed (never rolled back to "processing").
+    $this->assertDatabaseHas('database_backups', [
+        'uuid' => $backup->uuid,
+        'status' => 'completed',
+    ]);
+
+    $this->assertDatabaseHas('database_restore_logs', [
+        'restore_status' => 'completed',
+    ]);
 });
 
 test('a restore is rejected when the typed database name does not match', function (): void {

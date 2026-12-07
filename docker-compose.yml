@@ -143,7 +143,7 @@ services:
     command:
       - sh
       - -c
-      - exec php artisan queue:work --queue="$${DB_BACKUP_QUEUE:-database-backups}" --sleep=10 --tries=1 --timeout=3720 --max-time=7200 --memory=512
+      - exec php artisan queue:work --queue="$${DB_BACKUP_QUEUE:-database-backups}" --sleep=1 --tries=1 --timeout=3720 --max-time=7200 --memory=512
     depends_on:
       mysql:
         condition: service_healthy

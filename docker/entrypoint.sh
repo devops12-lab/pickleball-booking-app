@@ -42,6 +42,8 @@ run_as_app_user() {
 if [ "$ROLE" = "migrate" ]; then
     echo "==> [migrate] Running database migrations..."
     run_as_app_user php artisan migrate --force --isolated
+    echo "==> [migrate] Syncing canonical roles and permissions..."
+    run_as_app_user php artisan db:seed --class=RolesAndPermissionsSeeder --force --no-interaction
     echo "==> [migrate] Ensuring public storage link..."
     run_as_app_user php artisan storage:link --no-interaction 2>/dev/null || true
     echo "==> [migrate] Initialization complete."

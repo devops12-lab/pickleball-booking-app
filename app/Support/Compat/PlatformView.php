@@ -65,6 +65,7 @@ class PlatformView
             'support_email' => (string) PlatformSetting::get('support_email', self::DEFAULTS['support_email']),
             'support_phone' => (string) PlatformSetting::get('support_phone', self::DEFAULTS['support_phone']),
             'support_facebook_url' => (string) PlatformSetting::get('support_facebook_url', self::DEFAULTS['support_facebook_url']),
+            'google_auth_enabled' => (bool) config('services.google.enabled', false),
         ];
     }
 

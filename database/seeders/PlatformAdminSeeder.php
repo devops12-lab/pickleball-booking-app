@@ -24,7 +24,7 @@ class PlatformAdminSeeder extends Seeder
      */
     public function run(): void
     {
-        $adminRole = Role::where('name', 'system_admin')->first();
+        $adminRole = Role::where('name', 'admin')->first();
 
         // System tenant for platform-wide operations
         $systemTenant = Tenant::firstOrCreate(

@@ -11,6 +11,7 @@ use App\Http\Traits\ApiResponse;
 use App\Services\Auth\AuthenticationService;
 use App\Services\Auth\PasswordResetService;
 use App\Services\Auth\TokenManagementService;
+use App\Services\Auth\TotpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -22,7 +23,8 @@ class AdminAuthController extends Controller
 
     public function __construct(
         protected AuthenticationService $authService,
-        protected TokenManagementService $tokenService
+        protected TokenManagementService $tokenService,
+        protected TotpService $totpService
     ) {}
 
     /**
@@ -35,25 +37,37 @@ class AdminAuthController extends Controller
         $user = $this->authService->attempt(
             email: $validated['email'],
             password: $validated['password'],
-            role: 'system_admin'
+            role: 'admin'
         );
 
-        if ($user->mfa_enabled && empty($validated['mfa_code'])) {
-            return $this->errorResponse(
-                message: 'MFA challenge required. Please provide a valid 6-digit MFA code.',
-                code: Response::HTTP_UNPROCESSABLE_ENTITY
-            );
+        if ($user->mfa_enabled) {
+            $code = (string) ($validated['mfa_code'] ?? '');
+
+            if ($code === '') {
+                return $this->errorResponse(
+                    message: 'MFA challenge required. Please provide a valid 6-digit MFA code.',
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
+
+            if (! $this->totpService->verify((string) $user->mfa_secret, $code)) {
+                return $this->errorResponse(
+                    message: 'Invalid MFA code provided.',
+                    errors: ['mfa_code' => ['The provided MFA code is invalid or expired.']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
         }
 
         $response = $this->authService->buildAuthResponse(
             user: $user,
-            activeRole: 'system_admin',
-            message: 'System Admin authentication successful.'
+            activeRole: 'admin',
+            message: 'Admin authentication successful.'
         );
 
         return $this->successResponse(
             data: $response,
-            message: 'System Admin authentication successful.'
+            message: 'Admin authentication successful.'
         );
     }
 
@@ -70,11 +84,11 @@ class AdminAuthController extends Controller
                     'email' => $request->user()->email,
                     'avatar' => $request->user()->avatar,
                     'mfa_enabled' => $request->user()->mfa_enabled,
-                    'is_system_admin' => true,
-                    'active_role' => 'system_admin',
+                    'is_admin' => true,
+                    'active_role' => 'admin',
                     'available_roles' => $request->user()->getAvailableRoles(),
                 ],
-                'permissions' => ['*'],
+                'permissions' => $request->user()->getPermissions(),
             ],
             message: 'Admin profile retrieved.'
         );

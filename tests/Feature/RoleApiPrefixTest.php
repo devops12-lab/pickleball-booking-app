@@ -17,7 +17,7 @@ beforeEach(function (): void {
 
     $this->ownerRole = Role::where('name', 'owner')->first();
     $this->staffRole = Role::where('name', 'staff')->first();
-    $this->clubManagerRole = Role::where('name', 'club_manager')->first();
+    $this->clubManagerRole = Role::where('name', 'organizer')->first();
 
     // Tenant 1
     $this->tenant1 = Tenant::create([
@@ -183,12 +183,11 @@ test('organizer can access /api/v1/organizers/* endpoints', function (): void {
         ->assertJsonPath('success', true);
 });
 
-test('multi-role user (Owner + Player) can access both /players/* and authorized /owners/*', function (): void {
-    // Owner is also a Player globally
+test('owner is strictly rejected from /players/* and only allowed on authorized /owners/*', function (): void {
     $this->actingAs($this->owner1)
         ->getJson('/api/v1/players/profile')
-        ->assertOk()
-        ->assertJsonPath('data.email', 'olivia@bgc.test');
+        ->assertStatus(403)
+        ->assertJsonPath('success', false);
 
     $this->actingAs($this->owner1)
         ->withHeader('X-Tenant-ID', (string) $this->tenant1->id)

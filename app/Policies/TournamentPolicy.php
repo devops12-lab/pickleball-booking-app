@@ -7,15 +7,6 @@ use App\Models\User;
 
 class TournamentPolicy
 {
-    public function before(User $user, string $ability): ?bool
-    {
-        if ($user->isSystemAdmin()) {
-            return true;
-        }
-
-        return null;
-    }
-
     public function view(User $user, Tournament $tournament): bool
     {
         return $user->isActive();
@@ -23,7 +14,7 @@ class TournamentPolicy
 
     public function create(User $user): bool
     {
-        return $user->hasRole('club_manager') || $user->hasRole('owner') || $user->isSystemAdmin();
+        return $user->isActive() && $user->isOrganizer();
     }
 
     public function update(User $user, Tournament $tournament): bool

@@ -7,15 +7,6 @@ use App\Models\User;
 
 class PaymentPolicy
 {
-    public function before(User $user, string $ability): ?bool
-    {
-        if ($user->isSystemAdmin()) {
-            return true;
-        }
-
-        return null;
-    }
-
     public function view(User $user, Payment $payment): bool
     {
         if ($payment->user_id === $user->id) {

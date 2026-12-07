@@ -30,13 +30,13 @@ class AdminUserController extends Controller
 {
     use ApiResponse, AuthorizesPlatformAdmin;
 
-    /** Roles a Super Admin can hand out when creating an account. */
+    /** Roles an Admin can hand out when creating an account. */
     private const CREATABLE_ROLES = [
         'player' => 'Player',
-        'owner' => 'Venue owner',
-        'staff' => 'Venue staff',
+        'owner' => 'Owner',
+        'staff' => 'Staff',
         'organizer' => 'Organizer',
-        'super_admin' => 'Super Admin',
+        'admin' => 'Admin',
     ];
 
     /** Roles that need a venue to belong to. */
@@ -179,15 +179,15 @@ class AdminUserController extends Controller
             $roleName = match ($role) {
                 'owner' => 'owner',
                 'staff' => 'staff',
-                'organizer' => 'club_manager',
-                'super_admin' => 'system_admin',
+                'organizer' => 'organizer',
+                'admin' => 'admin',
                 default => null,
             };
 
             if ($roleName !== null) {
                 $roleModel = Role::query()->where('name', $roleName)->firstOrFail();
 
-                $tenant = $role === 'super_admin'
+                $tenant = $role === 'admin'
                     ? Tenant::firstOrCreate(
                         ['slug' => 'platform-admin'],
                         ['name' => 'CourtFlex Platform System', 'business_email' => $email, 'status' => 'active'],
@@ -196,7 +196,11 @@ class AdminUserController extends Controller
 
                 TenantUser::updateOrCreate(
                     ['tenant_id' => $tenant->id, 'user_id' => $user->id],
-                    ['role_id' => $roleModel->id, 'status' => 'active'],
+                    [
+                        'role_id' => $roleModel->id,
+                        'staff_role' => $roleName === 'staff' ? 'frontdesk' : null,
+                        'status' => 'active',
+                    ],
                 );
             }
 

@@ -3,10 +3,12 @@
 namespace App\Support\Compat;
 
 use App\Models\GameMatch;
+use App\Models\GeoLocation;
 use App\Models\MatchConfirmation;
 use App\Models\MatchEvent;
 use App\Models\MatchPlayer;
 use App\Models\MatchRatingChange;
+use App\Models\PlayerProfile;
 use App\Models\PlayerStatistic;
 use App\Models\TournamentMatch;
 use App\Models\User;
@@ -271,7 +273,7 @@ class MatchEngine
      */
     public static function reverse(GameMatch $match, int $by, string $reason): int
     {
-        return DB::transaction(function () use ($match, $by, $reason): int {
+        return DB::transaction(function () use ($match, $reason): int {
             $row = GameMatch::query()
                 ->with(['players'])
                 ->lockForUpdate()
@@ -366,7 +368,7 @@ class MatchEngine
             return false;
         }
 
-        if ($user->isSystemAdmin() || (int) $match->created_by === $viewerId) {
+        if ((int) $match->created_by === $viewerId) {
             return true;
         }
 
@@ -386,7 +388,7 @@ class MatchEngine
      */
     public static function stats(int $userId, int $viewerId): ?array
     {
-        $profile = \App\Models\PlayerProfile::query()->with('user')->where('user_id', $userId)->first();
+        $profile = PlayerProfile::query()->with('user')->where('user_id', $userId)->first();
 
         if ($profile === null || $profile->user === null) {
             return null;
@@ -415,7 +417,7 @@ class MatchEngine
                 ->where('side', (int) $match->winner_side)
                 ->contains(fn (MatchPlayer $player): bool => (int) $player->user_id === $userId);
 
-        $chain = \App\Models\GeoLocation::chain($profile->barangay_id);
+        $chain = GeoLocation::chain($profile->barangay_id);
         $ratingSummary = function (string $type) use ($stat, $rules): array {
             $games = (int) $stat->{$type.'_matches'};
             $rating = (int) round((float) ($stat->{$type.'_rating'} ?? $stat->current_rating ?? $rules['initial']));

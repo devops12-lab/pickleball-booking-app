@@ -22,6 +22,7 @@ class StoreStaffRequest extends FormRequest
             'email' => ['required', 'email', 'max:255'],
             'phone' => ['nullable', 'string', 'max:30'],
             'role' => ['nullable', 'string', 'in:staff'],
+            'staff_role' => ['nullable', 'string', 'in:manager,frontdesk,scorer'],
         ];
     }
 }

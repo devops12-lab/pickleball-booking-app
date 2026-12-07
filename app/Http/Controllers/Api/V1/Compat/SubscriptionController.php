@@ -11,7 +11,6 @@ use App\Models\PlatformPaymentMethod;
 use App\Models\SubscriptionInvoice;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
-use App\Models\TenantUser;
 use App\Support\Compat\AdminView;
 use App\Support\Compat\BillingView;
 use App\Support\Compat\Contract;
@@ -31,7 +30,7 @@ class SubscriptionController extends Controller
 
     public function show(Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessBillingManager($club)) {
             return $denied;
         }
 
@@ -401,33 +400,7 @@ class SubscriptionController extends Controller
 
     private function denyUnlessBillingManager(Tenant $club): ?JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
-            return $denied;
-        }
-
-        $user = request()->user();
-
-        if ($user === null) {
-            return $this->errorResponse('Unauthenticated.', code: Response::HTTP_UNAUTHORIZED);
-        }
-
-        // The SPA's owner role is this backend's "owner" tenant role (see MePayload).
-        $isOwner = $user->isSystemAdmin()
-            || TenantUser::query()
-                ->where('tenant_id', $club->id)
-                ->where('user_id', $user->id)
-                ->where('status', 'active')
-                ->whereHas('role', fn ($query) => $query->where('name', 'owner'))
-                ->exists();
-
-        if (! $isOwner) {
-            return $this->errorResponse(
-                'Only the venue owner can change its plan and billing.',
-                code: Response::HTTP_FORBIDDEN,
-            );
-        }
-
-        return null;
+        return $this->denyUnlessOwner($club);
     }
 
     /**

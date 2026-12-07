@@ -11,6 +11,7 @@ use App\Http\Traits\ApiResponse;
 use App\Services\Auth\AuthenticationService;
 use App\Services\Auth\PasswordResetService;
 use App\Services\Auth\TokenManagementService;
+use App\Services\Auth\TotpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -22,7 +23,8 @@ class SysadminAuthController extends Controller
 
     public function __construct(
         protected AuthenticationService $authService,
-        protected TokenManagementService $tokenService
+        protected TokenManagementService $tokenService,
+        protected TotpService $totpService
     ) {}
 
     /**
@@ -38,11 +40,23 @@ class SysadminAuthController extends Controller
             role: 'sysadmin'
         );
 
-        if ($user->mfa_enabled && empty($validated['mfa_code'])) {
-            return $this->errorResponse(
-                message: 'MFA challenge required. Please provide a valid 6-digit MFA code.',
-                code: Response::HTTP_UNPROCESSABLE_ENTITY
-            );
+        if ($user->mfa_enabled) {
+            $code = (string) ($validated['mfa_code'] ?? '');
+
+            if ($code === '') {
+                return $this->errorResponse(
+                    message: 'MFA challenge required. Please provide a valid 6-digit MFA code.',
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
+
+            if (! $this->totpService->verify((string) $user->mfa_secret, $code)) {
+                return $this->errorResponse(
+                    message: 'Invalid MFA code provided.',
+                    errors: ['mfa_code' => ['The provided MFA code is invalid or expired.']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY
+                );
+            }
         }
 
         $response = $this->authService->buildAuthResponse(
@@ -112,14 +126,26 @@ class SysadminAuthController extends Controller
 
     public function forgotPassword(ForgotPasswordRequest $request, PasswordResetService $resetService): JsonResponse
     {
-        $resetService->sendResetLink($request->validated('email'));
+        $resetService->sendResetToken($request->validated('email'));
 
-        return $this->successResponse(message: 'If an account matches that email, a password reset link has been sent.');
+        return $this->successResponse(
+            data: ['reset_token_sent' => true],
+            message: 'If an account matches that email, a password reset link has been sent.'
+        );
     }
 
     public function resetPassword(ResetPasswordRequest $request, PasswordResetService $resetService): JsonResponse
     {
-        $resetService->resetPassword($request->validated());
+        $validated = $request->validated();
+        $success = $resetService->resetPassword($validated['email'], $validated['token'], $validated['password']);
+
+        if (! $success) {
+            return $this->errorResponse(
+                message: 'Invalid or expired password reset token.',
+                errors: ['token' => ['The password reset token is invalid.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
 
         return $this->successResponse(message: 'Password has been reset successfully.');
     }

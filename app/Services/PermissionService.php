@@ -25,10 +25,6 @@ class PermissionService
      */
     public function hasTenantAccess(User $user, int $tenantId): bool
     {
-        if ($user->isSystemAdmin()) {
-            return true;
-        }
-
         return $user->tenantUsers()
             ->where('tenant_id', $tenantId)
             ->where('status', 'active')

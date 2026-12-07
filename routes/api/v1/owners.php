@@ -26,11 +26,11 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
     Route::post('/google', [OwnerAuthController::class, 'google'])->middleware('throttle:login')->name('google');
     Route::post('/forgot-password', [OwnerAuthController::class, 'forgotPassword'])->middleware('throttle:forgot-password')->name('password.forgot');
     Route::post('/reset-password', [OwnerAuthController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.reset');
-    Route::post('/verify-email', [OwnerAuthController::class, 'verifyEmail'])->middleware('throttle:email-verification')->name('verify_email');
 
-    Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(function (): void {
+    Route::middleware(['auth:sanctum', 'account.active', 'role:owner', 'throttle:api'])->group(function (): void {
         Route::get('/me', [OwnerAuthController::class, 'me'])->name('me');
         Route::post('/change-password', [OwnerAuthController::class, 'changePassword'])->middleware('throttle:sensitive')->name('password.change');
+        Route::post('/verify-email', [OwnerAuthController::class, 'verifyEmail'])->middleware('throttle:email-verification')->name('verify_email');
         Route::post('/logout', [OwnerAuthController::class, 'logout'])->name('logout');
         Route::post('/tokens/revoke-all', [OwnerAuthController::class, 'revokeAll'])->name('tokens.revoke_all');
     });

@@ -48,6 +48,7 @@ class User extends Authenticatable
         'google_id' => null,
         'email_verified_at' => null,
         'account_status' => 'active',
+        'organizer_status' => null,
         'mfa_enabled' => false,
         'mfa_secret' => null,
     ];
@@ -111,19 +112,26 @@ class User extends Authenticatable
      */
     public function getAvailableRoles(): array
     {
-        $roles = ['player'];
-
         $tenantRoles = $this->tenantUsers()
             ->with('role')
             ->where('status', 'active')
             ->get()
             ->pluck('role.name')
             ->filter()
+            ->values()
             ->all();
 
-        $merged = array_unique(array_merge($roles, $tenantRoles));
+        $roles = $tenantRoles;
 
-        return array_values($merged);
+        if ($this->organizer_status === 'approved' && ! in_array('organizer', $roles, true)) {
+            $roles[] = 'organizer';
+        }
+
+        if ($roles === [] && $this->isPlayerOnly()) {
+            $roles[] = 'player';
+        }
+
+        return array_values(array_unique($roles));
     }
 
     /**
@@ -207,51 +215,64 @@ class User extends Authenticatable
     }
 
     /**
-     * Check if user has System Admin role.
+     * Check if user has Admin role (`admin`).
+     */
+    public function isAdmin(): bool
+    {
+        return $this->hasRole('admin');
+    }
+
+    /**
+     * Backwards-compatible alias for `isAdmin()`.
      */
     public function isSystemAdmin(): bool
     {
-        return $this->hasRole('system_admin');
+        return $this->isAdmin();
     }
 
+    /**
+     * Check if user has System Admin role (`sysadmin`).
+     */
     public function isSysadmin(): bool
     {
         return $this->hasRole('sysadmin');
     }
 
     /**
-     * An organizer: either approved through organizer sign-up, or given the
-     * club_manager role by a venue.
+     * An organizer: either approved through organizer sign-up, or holding the
+     * canonical `organizer` role.
      */
     public function isOrganizer(): bool
     {
-        return $this->organizer_status === 'approved' || $this->hasRole('club_manager');
+        if (! $this->isActive()) {
+            return false;
+        }
+
+        return $this->organizer_status === 'approved' || $this->hasActiveTenantRole('organizer');
     }
 
     /**
-     * A plain player account: active, and holding no venue, organizer or admin
-     * role anywhere. Only these accounts get the player onboarding flow, which
-     * is why owners, staff, organizers and admins never see it.
+     * A plain player account: active, and holding no owner, staff, organizer,
+     * admin, or sysadmin role anywhere.
      */
     public function isPlayerOnly(): bool
     {
-        if (! $this->isActive() || $this->isOrganizer() || $this->isSystemAdmin() || $this->isSysadmin()) {
+        if (! $this->isActive() || $this->organizer_status === 'approved') {
             return false;
         }
 
         return ! $this->tenantUsers()
             ->where('status', 'active')
-            ->whereHas('role', fn ($query) => $query->whereIn('name', ['owner', 'staff', 'club_manager', 'system_admin', 'sysadmin']))
+            ->whereHas('role', fn ($query) => $query->whereIn('name', ['owner', 'staff', 'organizer', 'admin', 'sysadmin']))
             ->exists();
     }
 
     /**
-     * Only organizers and platform admins start clubs:
-     * players, venue staff and venue owners can't.
+     * Only organizers can start community clubs.
      */
     public function canStartClub(): bool
     {
-        return $this->isOrganizer() || $this->isSystemAdmin();
+        return $this->isOrganizer();
     }
 
     /**
@@ -283,20 +304,43 @@ class User extends Authenticatable
     }
 
     /**
-     * Check if user holds a specific role either globally or within a specific tenant.
+     * Check if user holds a specific canonical role either globally or within a specific tenant.
      */
     public function hasRole(string $roleName, ?int $tenantId = null): bool
     {
-        $normalized = str_replace('-', '_', strtolower($roleName));
-
-        // In CourtFlex, all active registered users have the baseline player capabilities
-        if ($normalized === 'player') {
-            return $this->isActive();
+        if (! $this->isActive()) {
+            return false;
         }
 
+        $normalized = str_replace('-', '_', strtolower($roleName));
+
+        if ($normalized === 'player') {
+            return $this->isPlayerOnly();
+        }
+
+        if (in_array($normalized, ['admin', 'sysadmin'], true)) {
+            return $this->hasActiveTenantRole($normalized, null);
+        }
+
+        if ($normalized === 'organizer') {
+            if ($tenantId === null) {
+                return $this->isOrganizer();
+            }
+
+            return $this->hasActiveTenantRole('organizer', $tenantId);
+        }
+
+        return $this->hasActiveTenantRole($normalized, $tenantId);
+    }
+
+    /**
+     * Check if the user has an active tenant_users membership with the given role name.
+     */
+    protected function hasActiveTenantRole(string $roleName, ?int $tenantId = null): bool
+    {
         return $this->tenantUsers()
-            ->whereHas('role', function ($query) use ($normalized): void {
-                $query->where('name', $normalized);
+            ->whereHas('role', function ($query) use ($roleName): void {
+                $query->where('name', $roleName);
             })
             ->when($tenantId !== null, function ($query) use ($tenantId): void {
                 $query->where('tenant_id', $tenantId);
@@ -306,14 +350,53 @@ class User extends Authenticatable
     }
 
     /**
+     * Return all effective permission slugs for this user.
+     *
+     * @return list<string>
+     */
+    public function getPermissions(?int $tenantId = null): array
+    {
+        $rolePermissions = $this->tenantUsers()
+            ->where('status', 'active')
+            ->when($tenantId !== null, fn ($query) => $query->where('tenant_id', $tenantId))
+            ->with('role.permissions')
+            ->get()
+            ->flatMap(fn (TenantUser $tu) => $tu->role?->permissions ?? collect())
+            ->pluck('name');
+
+        $granted = $this->userPermissions()
+            ->where('is_revoked', false)
+            ->when($tenantId !== null, fn ($query) => $query->where(function ($sub) use ($tenantId): void {
+                $sub->whereNull('tenant_id')->orWhere('tenant_id', $tenantId);
+            }))
+            ->with('permission')
+            ->get()
+            ->pluck('permission.name')
+            ->filter();
+
+        $revoked = $this->userPermissions()
+            ->where('is_revoked', true)
+            ->when($tenantId !== null, fn ($query) => $query->where(function ($sub) use ($tenantId): void {
+                $sub->whereNull('tenant_id')->orWhere('tenant_id', $tenantId);
+            }))
+            ->with('permission')
+            ->get()
+            ->pluck('permission.name')
+            ->filter();
+
+        return $rolePermissions
+            ->merge($granted)
+            ->unique()
+            ->reject(fn (string $name): bool => $revoked->contains($name))
+            ->values()
+            ->all();
+    }
+
+    /**
      * Check if user has a permission in platform scope or tenant scope.
      */
     public function hasPermission(string $permissionName, ?int $tenantId = null): bool
     {
-        if ($this->isSystemAdmin()) {
-            return true;
-        }
-
         // Check direct revoked overrides first
         $isRevoked = $this->userPermissions()
             ->where('is_revoked', true)

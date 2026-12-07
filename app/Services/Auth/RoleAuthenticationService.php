@@ -19,11 +19,12 @@ class RoleAuthenticationService
         }
 
         return match ($normalized) {
-            'system_admin' => $user->isSystemAdmin(),
+            'admin' => $user->isAdmin(),
+            'sysadmin' => $user->isSysadmin(),
             'owner' => $this->canAuthenticateAsOwner($user, $tenantId),
             'staff' => $this->canAuthenticateAsStaff($user, $tenantId),
-            'player' => true, // All active registered users are players globally
-            'club_manager', 'organizer' => $this->canAuthenticateAsOrganizer($user, $tenantId),
+            'player' => $user->isPlayerOnly(),
+            'organizer' => $this->canAuthenticateAsOrganizer($user, $tenantId),
             default => false,
         };
     }
@@ -40,7 +41,7 @@ class RoleAuthenticationService
     protected function canAuthenticateAsStaff(User $user, ?int $tenantId = null): bool
     {
         return $user->tenantUsers()
-            ->whereHas('role', fn ($q) => $q->whereIn('name', ['staff', 'owner']))
+            ->whereHas('role', fn ($q) => $q->where('name', 'staff'))
             ->when($tenantId !== null, fn ($q) => $q->where('tenant_id', $tenantId))
             ->where('status', 'active')
             ->exists();
@@ -48,13 +49,13 @@ class RoleAuthenticationService
 
     protected function canAuthenticateAsOrganizer(User $user, ?int $tenantId = null): bool
     {
-        if ($user->isSystemAdmin()) {
+        if ($tenantId === null && $user->isOrganizer()) {
             return true;
         }
 
-        // Check if user has club_manager role in a tenant
+        // Check if user has canonical organizer role in a tenant
         $hasTenantRole = $user->tenantUsers()
-            ->whereHas('role', fn ($q) => $q->where('name', 'club_manager'))
+            ->whereHas('role', fn ($q) => $q->where('name', 'organizer'))
             ->when($tenantId !== null, fn ($q) => $q->where('tenant_id', $tenantId))
             ->where('status', 'active')
             ->exists();
@@ -63,7 +64,11 @@ class RoleAuthenticationService
             return true;
         }
 
-        // Check if user is an active manager/organizer in any club
+        // Check if user is an active organizer in any club (only if not another role)
+        if ($user->isAdmin() || $user->isSysadmin() || $user->hasRole('owner') || $user->hasRole('staff')) {
+            return false;
+        }
+
         return ClubMember::where('user_id', $user->id)
             ->whereIn('role', ['manager', 'organizer'])
             ->where('status', 'active')

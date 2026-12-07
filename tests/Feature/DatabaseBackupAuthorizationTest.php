@@ -14,8 +14,8 @@ beforeEach(function (): void {
 });
 
 test('guests cannot access the database backup endpoints', function (): void {
-    $this->getJson('/api/v1/admin/database-backups')->assertUnauthorized();
-    $this->getJson('/api/v1/admin/backup-schedules')->assertUnauthorized();
+    $this->getJson('/api/v1/sysadmin/database-backups')->assertUnauthorized();
+    $this->getJson('/api/v1/sysadmin/backup-schedules')->assertUnauthorized();
 });
 
 test('a regular player is denied access to database backups', function (): void {
@@ -26,14 +26,14 @@ test('a regular player is denied access to database backups', function (): void 
         'account_status' => 'active',
     ]);
 
-    $this->actingAs($player)->getJson('/api/v1/admin/database-backups')->assertForbidden();
-    $this->actingAs($player)->getJson('/api/v1/admin/backup-schedules')->assertForbidden();
-    $this->actingAs($player)->postJson('/api/v1/admin/database-backups')->assertForbidden();
+    $this->actingAs($player)->getJson('/api/v1/sysadmin/database-backups')->assertForbidden();
+    $this->actingAs($player)->getJson('/api/v1/sysadmin/backup-schedules')->assertForbidden();
+    $this->actingAs($player)->postJson('/api/v1/sysadmin/database-backups')->assertForbidden();
 });
 
 test('a system administrator can list database backups', function (): void {
     $this->actingAs(databaseBackupAdmin())
-        ->getJson('/api/v1/admin/database-backups')
+        ->getJson('/api/v1/sysadmin/database-backups')
         ->assertOk()
         ->assertJsonPath('success', true)
         ->assertJsonStructure([
@@ -44,7 +44,7 @@ test('a system administrator can list database backups', function (): void {
 
 test('a system administrator can read the backup schedule defaults', function (): void {
     $response = $this->actingAs(databaseBackupAdmin())
-        ->getJson('/api/v1/admin/backup-schedules')
+        ->getJson('/api/v1/sysadmin/backup-schedules')
         ->assertOk();
 
     $response->assertJsonCount(4, 'data')
@@ -69,6 +69,6 @@ test('a user without the system admin role is denied even when the backup featur
     ]);
 
     $this->actingAs($player)
-        ->getJson('/api/v1/admin/database-backups/monitoring')
+        ->getJson('/api/v1/sysadmin/database-backups/monitoring')
         ->assertForbidden();
 });

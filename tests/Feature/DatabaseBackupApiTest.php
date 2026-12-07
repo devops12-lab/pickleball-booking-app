@@ -34,7 +34,7 @@ afterEach(function (): void {
 
 test('an administrator can queue a manual backup', function (): void {
     $response = $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups', ['notes' => 'before upgrade']);
+        ->postJson('/api/v1/sysadmin/database-backups', ['notes' => 'before upgrade']);
 
     $response->assertAccepted()
         ->assertJsonPath('success', true)
@@ -56,7 +56,7 @@ test('an administrator manual backup executes immediately when synchronous mode 
     config(['database-backup.execute_synchronously' => true]);
 
     $response = $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups', ['notes' => 'immediate backup']);
+        ->postJson('/api/v1/sysadmin/database-backups', ['notes' => 'immediate backup']);
 
     $response->assertCreated()
         ->assertJsonPath('success', true)
@@ -74,7 +74,7 @@ test('an administrator can upload an external sqlite dump', function (): void {
     $file = UploadedFile::fake()->createWithContent('external-dump.sql', $content);
 
     $response = $this->actingAs($this->admin)
-        ->post('/api/v1/admin/database-backups/upload', ['file' => $file], ['Accept' => 'application/json']);
+        ->post('/api/v1/sysadmin/database-backups/upload', ['file' => $file], ['Accept' => 'application/json']);
 
     $response->assertCreated()
         ->assertJsonPath('data.status', 'completed')
@@ -94,7 +94,7 @@ test('an upload with a disallowed extension is rejected', function (): void {
     $file = UploadedFile::fake()->createWithContent('dump.txt', 'select 1;');
 
     $this->actingAs($this->admin)
-        ->post('/api/v1/admin/database-backups/upload', ['file' => $file], ['Accept' => 'application/json'])
+        ->post('/api/v1/sysadmin/database-backups/upload', ['file' => $file], ['Accept' => 'application/json'])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('file');
 
@@ -105,7 +105,7 @@ test('an unreadable dump is stored with an unknown database driver', function ()
     $file = UploadedFile::fake()->createWithContent('mystery.sql', 'select 1;');
 
     $this->actingAs($this->admin)
-        ->post('/api/v1/admin/database-backups/upload', ['file' => $file], ['Accept' => 'application/json'])
+        ->post('/api/v1/sysadmin/database-backups/upload', ['file' => $file], ['Accept' => 'application/json'])
         ->assertCreated()
         ->assertJsonPath('data.database_driver', 'unknown');
 });
@@ -124,7 +124,7 @@ test('a completed backup can be downloaded', function (): void {
     ]);
 
     $response = $this->actingAs($this->admin)
-        ->get('/api/v1/admin/database-backups/'.$backup->id.'/download');
+        ->get('/api/v1/sysadmin/database-backups/'.$backup->id.'/download');
 
     $response->assertOk();
 
@@ -137,7 +137,7 @@ test('a pending backup cannot be downloaded', function (): void {
     $backup = makeDatabaseBackup(['status' => 'pending', 'storage_path' => 'database-backups/pending.sql']);
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups/'.$backup->id.'/download')
+        ->getJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/download')
         ->assertUnprocessable();
 });
 
@@ -145,7 +145,7 @@ test('a completed backup download fails when the file is missing', function (): 
     $backup = makeDatabaseBackup(['storage_path' => 'database-backups/gone.sql']);
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups/'.$backup->id.'/download')
+        ->getJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/download')
         ->assertNotFound();
 });
 
@@ -153,7 +153,7 @@ test('a pending backup cannot be deleted', function (): void {
     $backup = makeDatabaseBackup(['status' => 'processing']);
 
     $this->actingAs($this->admin)
-        ->deleteJson('/api/v1/admin/database-backups/'.$backup->id)
+        ->deleteJson('/api/v1/sysadmin/database-backups/'.$backup->id)
         ->assertUnprocessable();
 
     expect($backup->fresh()->status->value)->toBe('processing');
@@ -167,7 +167,7 @@ test('a completed backup can be deleted and its file removed', function (): void
     $backup = makeDatabaseBackup(['storage_path' => $path]);
 
     $this->actingAs($this->admin)
-        ->deleteJson('/api/v1/admin/database-backups/'.$backup->id)
+        ->deleteJson('/api/v1/sysadmin/database-backups/'.$backup->id)
         ->assertOk()
         ->assertJsonPath('success', true);
 
@@ -184,18 +184,18 @@ test('deleted backups leave the history unless they are asked for', function ():
     $kept = makeDatabaseBackup(['backup_type' => 'daily']);
 
     $this->actingAs($this->admin)
-        ->deleteJson('/api/v1/admin/database-backups/'.$removed->id)
+        ->deleteJson('/api/v1/sysadmin/database-backups/'.$removed->id)
         ->assertOk();
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups')
+        ->getJson('/api/v1/sysadmin/database-backups')
         ->assertOk()
         ->assertJsonCount(1, 'data')
         ->assertJsonPath('meta.total', 1)
         ->assertJsonPath('data.0.id', $kept->id);
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups?status=deleted')
+        ->getJson('/api/v1/sysadmin/database-backups?status=deleted')
         ->assertOk()
         ->assertJsonCount(1, 'data')
         ->assertJsonPath('data.0.id', $removed->id);
@@ -211,14 +211,14 @@ test('the history can be filtered by status and type', function (): void {
     ]);
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups?status=failed')
+        ->getJson('/api/v1/sysadmin/database-backups?status=failed')
         ->assertOk()
         ->assertJsonCount(1, 'data')
         ->assertJsonPath('meta.total', 1)
         ->assertJsonPath('data.0.status', 'failed');
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups?type=daily')
+        ->getJson('/api/v1/sysadmin/database-backups?type=daily')
         ->assertOk()
         ->assertJsonCount(1, 'data')
         ->assertJsonPath('data.0.backup_type', 'daily');
@@ -235,7 +235,7 @@ test('the monitoring endpoint reports backup and restore health', function (): v
     ]);
 
     $response = $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups/monitoring')
+        ->getJson('/api/v1/sysadmin/database-backups/monitoring')
         ->assertOk()
         ->assertJsonPath('data.is_enabled', true)
         ->assertJsonPath('data.storage_bytes', 2048)
@@ -264,11 +264,11 @@ test('the audit log for a backup can be listed', function (): void {
     $backup = makeDatabaseBackup(['storage_path' => $path]);
 
     $this->actingAs($this->admin)
-        ->deleteJson('/api/v1/admin/database-backups/'.$backup->id)
+        ->deleteJson('/api/v1/sysadmin/database-backups/'.$backup->id)
         ->assertOk();
 
     $this->actingAs($this->admin)
-        ->getJson('/api/v1/admin/database-backups/audit-logs?backup_id='.$backup->id)
+        ->getJson('/api/v1/sysadmin/database-backups/audit-logs?backup_id='.$backup->id)
         ->assertOk()
         ->assertJsonPath('data.0.action', 'backup.deleted');
 });

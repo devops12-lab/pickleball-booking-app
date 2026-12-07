@@ -13,7 +13,7 @@ return [
     |
     */
 
-    'enabled' => (bool) env('API_DOCS_ENABLED', true),
+    'enabled' => (bool) env('API_DOCS_ENABLED', env('APP_ENV', 'production') !== 'production'),
 
     'path' => 'docs-api-endpoints',
 
@@ -54,6 +54,7 @@ return [
 
     'internal_routes' => [
         'api/v1/admin/*',
+        'api/v1/sysadmin/*',
     ],
 
     /*
@@ -61,6 +62,7 @@ return [
     */
     'hidden_routes' => [
         'api/v1/webhooks/telegram/*',
+        'api/v1/sysadmin/*',
     ],
 
     /*

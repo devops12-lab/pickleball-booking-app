@@ -20,7 +20,7 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
     Route::post('/forgot-password', [StaffAuthController::class, 'forgotPassword'])->middleware('throttle:forgot-password')->name('password.forgot');
     Route::post('/reset-password', [StaffAuthController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.reset');
 
-    Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(function (): void {
+    Route::middleware(['auth:sanctum', 'account.active', 'role:staff', 'throttle:api'])->group(function (): void {
         Route::get('/me', [StaffAuthController::class, 'me'])->name('me');
         Route::post('/change-password', [StaffAuthController::class, 'changePassword'])->middleware('throttle:sensitive')->name('password.change');
         Route::post('/logout', [StaffAuthController::class, 'logout'])->name('logout');

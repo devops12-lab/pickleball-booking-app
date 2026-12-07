@@ -56,6 +56,15 @@ use Illuminate\Support\Facades\Route;
 Route::post('/auth/login', [AuthController::class, 'login'])
     ->middleware('throttle:login')
     ->name('compat.auth.login');
+Route::post('/auth/google', [AuthController::class, 'google'])
+    ->middleware('throttle:login')
+    ->name('compat.auth.google');
+Route::get('/auth/google/redirect', [AuthController::class, 'googleRedirect'])
+    ->middleware('throttle:login')
+    ->name('compat.auth.google.redirect');
+Route::get('/auth/google/callback', [AuthController::class, 'googleCallback'])
+    ->middleware(['web', 'throttle:login'])
+    ->name('compat.auth.google.callback');
 Route::post('/auth/register', [PlayerAuthController::class, 'register'])
     ->middleware('throttle:register')
     ->name('compat.auth.register');
@@ -143,6 +152,9 @@ Route::post('/guest/booking/cancel', [GuestBookingController::class, 'cancelBook
     ->name('compat.guest.cancel');
 
 Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(function (): void {
+    // ----------------------------------------------------------------
+    // Shared Authenticated Account & Discovery Routes (any active role)
+    // ----------------------------------------------------------------
     Route::post('/auth/logout', [AuthController::class, 'logout'])->name('compat.auth.logout');
     Route::post('/auth/verify', [PlayerAuthController::class, 'verify'])
         ->middleware('throttle:email-verification')
@@ -151,7 +163,6 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         ->middleware('throttle:email-verification')
         ->name('compat.auth.verify_resend');
     Route::get('/me', [AuthController::class, 'me'])->name('compat.me');
-    // The signed-in person's own details: venue staff fix these themselves.
     Route::patch('/account', [AccountController::class, 'update'])->name('compat.account.update');
     Route::post('/account/password', [AccountController::class, 'changePassword'])
         ->middleware('throttle:sensitive')
@@ -163,89 +174,115 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
     Route::get('/notification-preferences', [NotificationController::class, 'preferences'])->name('compat.notification_preferences.show');
     Route::put('/notification-preferences', [NotificationController::class, 'updatePreferences'])->name('compat.notification_preferences.update');
 
-    // The organizer's own channels for the sessions and tournaments they host.
-    Route::get('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'index'])->name('compat.organizer.payment_methods.index');
-    Route::post('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'store'])->name('compat.organizer.payment_methods.store');
-    Route::patch('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'update'])->name('compat.organizer.payment_methods.update');
-    Route::delete('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'destroy'])->name('compat.organizer.payment_methods.destroy');
-    Route::get('/organizer/payment-reviews', [OrganizerReceiptController::class, 'index'])->name('compat.organizer.payment_reviews.index');
-
-    Route::get('/player/clubs', [PlayerClubController::class, 'index'])->name('compat.player.clubs');
     Route::get('/players', [PlayerSearchController::class, 'index'])->name('compat.players.search');
     Route::get('/players/{player}/stats', [MatchController::class, 'stats'])->name('compat.players.stats');
-
-    Route::get('/player/matches', [MatchController::class, 'playerIndex'])->name('compat.matches.mine');
-    Route::post('/matches', [MatchController::class, 'store'])->name('compat.matches.store');
-    Route::post('/matches/{match}/start', [MatchController::class, 'start'])->name('compat.matches.start');
-    Route::post('/matches/{match}/score-events', [MatchController::class, 'score'])->name('compat.matches.score');
-    Route::post('/matches/{match}/undo', [MatchController::class, 'undo'])->name('compat.matches.undo');
-    Route::post('/matches/{match}/submit-result', [MatchController::class, 'submit'])->name('compat.matches.submit');
-    Route::post('/matches/{match}/confirm-result', [MatchController::class, 'confirm'])->name('compat.matches.confirm');
-    Route::post('/matches/{match}/dispute', [MatchController::class, 'dispute'])->name('compat.matches.dispute');
-    Route::post('/matches/{match}/verify', [MatchController::class, 'verify'])->name('compat.matches.verify');
-    Route::post('/matches/{match}/scorer', [MatchController::class, 'changeScorer'])->name('compat.matches.scorer');
-    Route::post('/matches/{match}/void', [MatchController::class, 'void'])->name('compat.matches.void');
-
-    Route::get('/tournaments/hosting-options', [TournamentController::class, 'hostingOptions'])->name('compat.tournaments.hosting_options');
-    Route::post('/tournaments', [TournamentController::class, 'store'])->name('compat.tournaments.store');
-    Route::post('/tournaments/{tournament}/register', [TournamentController::class, 'register'])->name('compat.tournaments.register');
-    Route::post('/tournaments/{tournament}/entries/{participant}/payment/{decision}', [TournamentController::class, 'decideEntryPayment'])->name('compat.tournaments.entry_payment');
-    Route::post('/tournaments/{tournament}/withdraw', [TournamentController::class, 'withdraw'])->name('compat.tournaments.withdraw');
-    Route::post('/tournaments/{tournament}/start', [TournamentController::class, 'start'])->name('compat.tournaments.start');
-    Route::post('/tournaments/{tournament}/cancel', [TournamentController::class, 'cancel'])->name('compat.tournaments.cancel');
-    Route::patch('/tournaments/{tournament}', [TournamentController::class, 'update'])->name('compat.tournaments.update');
-    Route::delete('/tournaments/{tournament}', [TournamentController::class, 'destroy'])->name('compat.tournaments.destroy');
-
-    Route::get('/player/profile', [PlayerProfileController::class, 'show'])->name('compat.player.profile.show');
-    Route::patch('/player/profile', [PlayerProfileController::class, 'update'])->name('compat.player.profile.update');
-    Route::patch('/player/location', [PlayerProfileController::class, 'updateLocation'])->name('compat.player.location');
-    Route::get('/player/home', [PlayerHomeController::class, 'show'])->name('compat.player.home');
-
     Route::get('/discovery/clubs', [CommunityController::class, 'index'])->name('compat.community.index');
-    // Logo and cover images are uploaded before the club exists, so this sits
-    // outside the /communities/{club} routes.
-    Route::post('/communities/media', [CommunityController::class, 'uploadMedia'])
-        ->middleware('throttle:resource-creation')
-        ->name('compat.community.media.upload');
-    Route::post('/communities', [CommunityController::class, 'store'])->name('compat.community.store');
-    Route::patch('/communities/{club}', [CommunityController::class, 'update'])->name('compat.community.update');
-    Route::delete('/communities/{club}', [CommunityController::class, 'destroy'])->name('compat.community.destroy');
     Route::get('/venues/{venue}/court-options', [CommunityController::class, 'courtOptions'])->name('compat.venues.court_options');
     Route::get('/venues/{venue}/hours', [CommunityController::class, 'hours'])->name('compat.venues.hours');
 
-    Route::post('/organizers/{type}/{id}/join', [MembershipController::class, 'join'])->name('compat.membership.join');
-    Route::post('/organizers/community/{id}/membership/receipt', [MembershipController::class, 'receipt'])->name('compat.membership.receipt');
-    Route::post('/organizers/{type}/{id}/leave', [MembershipController::class, 'leave'])->name('compat.membership.leave');
-    Route::get('/organizers/{type}/{id}/members', [MembershipController::class, 'members'])->name('compat.membership.members');
-    Route::get('/organizers/{type}/{id}/members/{member}', [MembershipController::class, 'member'])->name('compat.membership.member');
-    Route::post('/organizers/{type}/{id}/members/{member}/dues', [MembershipController::class, 'dues'])->name('compat.membership.dues');
-    Route::post('/organizers/{type}/{id}/members/{member}/{action}', [MembershipController::class, 'action'])->name('compat.membership.action');
-    Route::get('/organizers/{type}/{id}/plans', [MembershipController::class, 'plans'])->name('compat.membership.plans');
-    Route::post('/organizers/{type}/{id}/plans', [MembershipController::class, 'storePlan'])->name('compat.membership.plans.store');
-    Route::patch('/organizers/{type}/{id}/plans/{plan}', [MembershipController::class, 'updatePlan'])->name('compat.membership.plans.update');
-    Route::get('/organizers/{type}/{id}/payments', [OrganizerMoneyController::class, 'payments'])->name('compat.organizers.payments');
-    Route::get('/organizers/{type}/{id}/reports/revenue', [OrganizerMoneyController::class, 'revenue'])->name('compat.organizers.revenue');
+    // ----------------------------------------------------------------
+    // Player-Only Compat Routes (role:player)
+    // ----------------------------------------------------------------
+    Route::middleware('role:player')->group(function (): void {
+        Route::get('/player/clubs', [PlayerClubController::class, 'index'])->name('compat.player.clubs');
+        Route::get('/player/matches', [MatchController::class, 'playerIndex'])->name('compat.matches.mine');
+        Route::get('/player/profile', [PlayerProfileController::class, 'show'])->name('compat.player.profile.show');
+        Route::patch('/player/profile', [PlayerProfileController::class, 'update'])->name('compat.player.profile.update');
+        Route::patch('/player/location', [PlayerProfileController::class, 'updateLocation'])->name('compat.player.location');
+        Route::get('/player/home', [PlayerHomeController::class, 'show'])->name('compat.player.home');
 
-    Route::get('/open-play/{session}/queue', [OpenPlayQueueController::class, 'show'])->name('compat.open_play.queue');
-    Route::post('/open-play/{session}/queue/{command}', [OpenPlayQueueController::class, 'command'])->name('compat.open_play.queue.command');
-    Route::post('/open-play', [OpenPlayController::class, 'store'])->name('compat.open_play.store');
-    Route::patch('/open-play/{session}', [OpenPlayController::class, 'update'])->name('compat.open_play.update');
-    Route::delete('/open-play/{session}', [OpenPlayController::class, 'destroy'])->name('compat.open_play.destroy');
-    Route::post('/open-play/{session}/participants', [OpenPlayController::class, 'addParticipant'])->name('compat.open_play.add_participant');
-    Route::post('/open-play/{session}/participants/{participant}/payments', [OpenPlayController::class, 'participantPayment'])->name('compat.open_play.participant_payments');
-    Route::post('/open-play/{session}/participants/{participant}/payment/{decision}', [OpenPlayController::class, 'participantPaymentDecision'])->name('compat.open_play.participant_payment_decision');
-    Route::post('/open-play/{session}/participants/{participant}/refund', [OpenPlayController::class, 'participantRefund'])->name('compat.open_play.participant_refund');
-    Route::post('/open-play/{session}/participants/{participant}/{action}', [OpenPlayController::class, 'participantAction'])->name('compat.open_play.participant_action');
-    Route::post('/open-play/{session}/court-fee', [OpenPlayController::class, 'courtFee'])->name('compat.open_play.court_fee');
-    Route::post('/open-play/{session}/{action}', [OpenPlayController::class, 'act'])->name('compat.open_play.action');
+        Route::get('/player/bookings', [PlayerBookingController::class, 'index'])->name('compat.player.bookings.index');
+        Route::post('/bookings', [PlayerBookingController::class, 'store'])->name('compat.bookings.store');
+        Route::get('/bookings/{booking}', [PlayerBookingController::class, 'show'])->name('compat.bookings.show');
+        Route::post('/bookings/{booking}/receipt', [PlayerBookingController::class, 'receipt'])->name('compat.bookings.receipt');
+        Route::post('/bookings/{booking}/cancel', [PlayerBookingController::class, 'cancel'])->name('compat.bookings.cancel');
 
-    Route::get('/player/bookings', [PlayerBookingController::class, 'index'])->name('compat.player.bookings.index');
-    Route::post('/bookings', [PlayerBookingController::class, 'store'])->name('compat.bookings.store');
-    Route::get('/bookings/{booking}', [PlayerBookingController::class, 'show'])->name('compat.bookings.show');
-    Route::post('/bookings/{booking}/receipt', [PlayerBookingController::class, 'receipt'])->name('compat.bookings.receipt');
-    Route::post('/bookings/{booking}/cancel', [PlayerBookingController::class, 'cancel'])->name('compat.bookings.cancel');
+        Route::post('/organizers/{type}/{id}/join', [MembershipController::class, 'join'])->name('compat.membership.join');
+        Route::post('/organizers/community/{id}/membership/receipt', [MembershipController::class, 'receipt'])->name('compat.membership.receipt');
+        Route::post('/organizers/{type}/{id}/leave', [MembershipController::class, 'leave'])->name('compat.membership.leave');
 
-    Route::prefix('clubs/{club}')->group(function (): void {
+        Route::post('/tournaments/{tournament}/register', [TournamentController::class, 'register'])->name('compat.tournaments.register');
+        Route::post('/tournaments/{tournament}/withdraw', [TournamentController::class, 'withdraw'])->name('compat.tournaments.withdraw');
+
+        Route::post('/matches/{match}/confirm-result', [MatchController::class, 'confirm'])->name('compat.matches.confirm');
+        Route::post('/matches/{match}/dispute', [MatchController::class, 'dispute'])->name('compat.matches.dispute');
+    });
+
+    // ----------------------------------------------------------------
+    // Organizer-Only Compat Routes (role:organizer)
+    // ----------------------------------------------------------------
+    Route::middleware('role:organizer')->group(function (): void {
+        Route::get('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'index'])->name('compat.organizer.payment_methods.index');
+        Route::post('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'store'])->name('compat.organizer.payment_methods.store');
+        Route::patch('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'update'])->name('compat.organizer.payment_methods.update');
+        Route::delete('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'destroy'])->name('compat.organizer.payment_methods.destroy');
+        Route::get('/organizer/payment-reviews', [OrganizerReceiptController::class, 'index'])->name('compat.organizer.payment_reviews.index');
+
+        Route::post('/communities/media', [CommunityController::class, 'uploadMedia'])
+            ->middleware('throttle:resource-creation')
+            ->name('compat.community.media.upload');
+        Route::post('/communities', [CommunityController::class, 'store'])->name('compat.community.store');
+        Route::patch('/communities/{club}', [CommunityController::class, 'update'])->name('compat.community.update');
+        Route::delete('/communities/{club}', [CommunityController::class, 'destroy'])->name('compat.community.destroy');
+    });
+
+    // ----------------------------------------------------------------
+    // Organizer + Venue (Owner/Staff) Event Management Routes
+    // (Organizers for community/personal; Owners/Staff for venue-hosted)
+    // ----------------------------------------------------------------
+    Route::middleware('role:organizer,owner,staff')->group(function (): void {
+        Route::get('/tournaments/hosting-options', [TournamentController::class, 'hostingOptions'])->name('compat.tournaments.hosting_options');
+        Route::post('/tournaments', [TournamentController::class, 'store'])->name('compat.tournaments.store');
+        Route::post('/tournaments/{tournament}/entries/{participant}/payment/{decision}', [TournamentController::class, 'decideEntryPayment'])->name('compat.tournaments.entry_payment');
+        Route::post('/tournaments/{tournament}/start', [TournamentController::class, 'start'])->name('compat.tournaments.start');
+        Route::post('/tournaments/{tournament}/cancel', [TournamentController::class, 'cancel'])->name('compat.tournaments.cancel');
+        Route::patch('/tournaments/{tournament}', [TournamentController::class, 'update'])->name('compat.tournaments.update');
+        Route::delete('/tournaments/{tournament}', [TournamentController::class, 'destroy'])->name('compat.tournaments.destroy');
+
+        Route::get('/organizers/{type}/{id}/members', [MembershipController::class, 'members'])->name('compat.membership.members');
+        Route::get('/organizers/{type}/{id}/members/{member}', [MembershipController::class, 'member'])->name('compat.membership.member');
+        Route::post('/organizers/{type}/{id}/members/{member}/dues', [MembershipController::class, 'dues'])->name('compat.membership.dues');
+        Route::post('/organizers/{type}/{id}/members/{member}/{action}', [MembershipController::class, 'action'])->name('compat.membership.action');
+        Route::get('/organizers/{type}/{id}/plans', [MembershipController::class, 'plans'])->name('compat.membership.plans');
+        Route::post('/organizers/{type}/{id}/plans', [MembershipController::class, 'storePlan'])->name('compat.membership.plans.store');
+        Route::patch('/organizers/{type}/{id}/plans/{plan}', [MembershipController::class, 'updatePlan'])->name('compat.membership.plans.update');
+        Route::get('/organizers/{type}/{id}/payments', [OrganizerMoneyController::class, 'payments'])->name('compat.organizers.payments');
+        Route::get('/organizers/{type}/{id}/reports/revenue', [OrganizerMoneyController::class, 'revenue'])->name('compat.organizers.revenue');
+
+        Route::post('/open-play/{session}/queue/{command}', [OpenPlayQueueController::class, 'command'])->name('compat.open_play.queue.command');
+        Route::post('/open-play', [OpenPlayController::class, 'store'])->name('compat.open_play.store');
+        Route::patch('/open-play/{session}', [OpenPlayController::class, 'update'])->name('compat.open_play.update');
+        Route::delete('/open-play/{session}', [OpenPlayController::class, 'destroy'])->name('compat.open_play.destroy');
+        Route::post('/open-play/{session}/participants', [OpenPlayController::class, 'addParticipant'])->name('compat.open_play.add_participant');
+        Route::post('/open-play/{session}/participants/{participant}/payments', [OpenPlayController::class, 'participantPayment'])->name('compat.open_play.participant_payments');
+        Route::post('/open-play/{session}/participants/{participant}/payment/{decision}', [OpenPlayController::class, 'participantPaymentDecision'])->name('compat.open_play.participant_payment_decision');
+        Route::post('/open-play/{session}/participants/{participant}/refund', [OpenPlayController::class, 'participantRefund'])->name('compat.open_play.participant_refund');
+        Route::post('/open-play/{session}/participants/{participant}/{action}', [OpenPlayController::class, 'participantAction'])->name('compat.open_play.participant_action');
+        Route::post('/open-play/{session}/court-fee', [OpenPlayController::class, 'courtFee'])->name('compat.open_play.court_fee');
+
+        Route::post('/matches/{match}/verify', [MatchController::class, 'verify'])->name('compat.matches.verify');
+        Route::post('/matches/{match}/scorer', [MatchController::class, 'changeScorer'])->name('compat.matches.scorer');
+        Route::post('/matches/{match}/void', [MatchController::class, 'void'])->name('compat.matches.void');
+    });
+
+    // ----------------------------------------------------------------
+    // Mixed Player / Organizer / Venue Action Routes (per-action checks in controllers; admin & sysadmin blocked)
+    // ----------------------------------------------------------------
+    Route::middleware('role:player,organizer,owner,staff')->group(function (): void {
+        Route::get('/open-play/{session}/queue', [OpenPlayQueueController::class, 'show'])->name('compat.open_play.queue');
+        Route::post('/open-play/{session}/{action}', [OpenPlayController::class, 'act'])->name('compat.open_play.action');
+
+        Route::post('/matches', [MatchController::class, 'store'])->name('compat.matches.store');
+        Route::post('/matches/{match}/start', [MatchController::class, 'start'])->name('compat.matches.start');
+        Route::post('/matches/{match}/score-events', [MatchController::class, 'score'])->name('compat.matches.score');
+        Route::post('/matches/{match}/undo', [MatchController::class, 'undo'])->name('compat.matches.undo');
+        Route::post('/matches/{match}/submit-result', [MatchController::class, 'submit'])->name('compat.matches.submit');
+    });
+
+    // ----------------------------------------------------------------
+    // Venue Portal Routes (Owner-only mutations + Owner/Staff shared desk)
+    // ----------------------------------------------------------------
+    Route::prefix('clubs/{club}')->middleware('role:owner,staff')->group(function (): void {
         Route::get('/', [ClubController::class, 'show'])->name('compat.clubs.show');
         Route::patch('/', [ClubController::class, 'update'])->name('compat.clubs.update');
 

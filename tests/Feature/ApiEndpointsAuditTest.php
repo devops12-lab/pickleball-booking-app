@@ -28,7 +28,7 @@ beforeEach(function (): void {
     $this->ownerRole = Role::where('name', 'owner')->first();
     $this->staffRole = Role::where('name', 'staff')->first();
     $this->playerRole = Role::where('name', 'player')->first();
-    $this->clubManagerRole = Role::where('name', 'club_manager')->first();
+    $this->clubManagerRole = Role::where('name', 'organizer')->first();
 
     // 1. Tenant
     $this->tenant = Tenant::create([
@@ -212,7 +212,17 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
             'status' => 'scheduled',
         ]);
 
-        $token = $this->owner->createToken('organizer_token')->plainTextToken;
+        $organizer = User::create([
+            'name' => 'Tournament Organizer',
+            'email' => 'tourney-org@courtflex.test',
+            'password' => Hash::make('Password123!'),
+            'account_status' => 'active',
+            'organizer_status' => 'approved',
+            'organizer_approved_at' => now(),
+        ]);
+        $this->tournament->update(['organizer_id' => $organizer->id]);
+
+        $token = $organizer->createToken('organizer_token')->plainTextToken;
 
         // Attempt to submit score pointing to $this->tournament, but with match from $otherTournament
         $response = $this->withHeaders([
@@ -238,7 +248,17 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
             'status' => 'scheduled',
         ]);
 
-        $token = $this->owner->createToken('organizer_token')->plainTextToken;
+        $organizer = User::create([
+            'name' => 'Tournament Organizer',
+            'email' => 'tourney-org@courtflex.test',
+            'password' => Hash::make('Password123!'),
+            'account_status' => 'active',
+            'organizer_status' => 'approved',
+            'organizer_approved_at' => now(),
+        ]);
+        $this->tournament->update(['organizer_id' => $organizer->id]);
+
+        $token = $organizer->createToken('organizer_token')->plainTextToken;
 
         $response = $this->withHeaders([
             'Authorization' => "Bearer {$token}",
@@ -286,7 +306,17 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
             'status' => 'scheduled',
         ]);
 
-        $token = $this->owner->createToken('organizer_token')->plainTextToken;
+        $organizer = User::create([
+            'name' => 'Tournament Organizer',
+            'email' => 'tourney-org@courtflex.test',
+            'password' => Hash::make('Password123!'),
+            'account_status' => 'active',
+            'organizer_status' => 'approved',
+            'organizer_approved_at' => now(),
+        ]);
+        $this->tournament->update(['organizer_id' => $organizer->id]);
+
+        $token = $organizer->createToken('organizer_token')->plainTextToken;
 
         $this->withHeaders([
             'Authorization' => "Bearer {$token}",
@@ -325,7 +355,17 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
             'status' => 'registered',
         ]);
 
-        $token = $this->owner->createToken('organizer_token')->plainTextToken;
+        $organizer = User::create([
+            'name' => 'Tournament Organizer',
+            'email' => 'tourney-org@courtflex.test',
+            'password' => Hash::make('Password123!'),
+            'account_status' => 'active',
+            'organizer_status' => 'approved',
+            'organizer_approved_at' => now(),
+        ]);
+        $this->tournament->update(['organizer_id' => $organizer->id]);
+
+        $token = $organizer->createToken('organizer_token')->plainTextToken;
 
         $response = $this->withHeaders([
             'Authorization' => "Bearer {$token}",
@@ -371,7 +411,17 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
             ]);
         }
 
-        $token = $this->owner->createToken('organizer_token')->plainTextToken;
+        $organizer = User::create([
+            'name' => 'Tournament Organizer',
+            'email' => 'tourney-org@courtflex.test',
+            'password' => Hash::make('Password123!'),
+            'account_status' => 'active',
+            'organizer_status' => 'approved',
+            'organizer_approved_at' => now(),
+        ]);
+        $this->tournament->update(['organizer_id' => $organizer->id]);
+
+        $token = $organizer->createToken('organizer_token')->plainTextToken;
 
         $this->withHeaders([
             'Authorization' => "Bearer {$token}",
@@ -399,8 +449,7 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
 
         $this->withHeaders($headers)
             ->postJson("/api/v1/tournaments/{$this->tournament->id}/register")
-            ->assertStatus(409)
-            ->assertJsonPath('message', "You're organizing this tournament, so players register for it from their own account.");
+            ->assertStatus(403);
 
         $this->withHeaders($headers)
             ->patchJson("/api/v1/tournaments/{$this->tournament->id}", [
@@ -462,7 +511,7 @@ describe('Tournament Match Cross-Tenant & Integrity Audit', function (): void {
         $this->withHeaders(['Authorization' => "Bearer {$token}"])
             ->postJson("/api/v1/open-play/{$session->id}/join")
             ->assertStatus(403)
-            ->assertJsonPath('message', "You're running this session, so players register for it from their own account.");
+            ->assertJsonPath('message', 'Only players can join open play sessions.');
     });
 
     test('a finished knockout returns the champion and all three runner-up places', function (): void {

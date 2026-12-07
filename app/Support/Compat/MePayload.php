@@ -78,16 +78,16 @@ class MePayload
             ->get()
             ->filter(fn (TenantUser $row) => $row->tenant !== null && $row->role !== null);
 
-        $isSuperAdmin = $rows->contains(
-            fn (TenantUser $row): bool => $row->tenant->slug === 'platform-admin' && $row->role->name === 'system_admin'
+        $isAdmin = $rows->contains(
+            fn (TenantUser $row): bool => $row->tenant->slug === 'platform-admin' && $row->role->name === 'admin'
         );
         $isSysadmin = $rows->contains(
             fn (TenantUser $row): bool => $row->tenant->slug === 'platform-admin' && $row->role->name === 'sysadmin'
         );
 
         $globalRoles = [];
-        if ($isSuperAdmin) {
-            $globalRoles[] = 'super_admin';
+        if ($isAdmin) {
+            $globalRoles[] = 'admin';
         }
         if ($isSysadmin) {
             $globalRoles[] = 'sysadmin';
@@ -98,9 +98,8 @@ class MePayload
             ->map(function (TenantUser $row): ?array {
                 $roleKey = match ($row->role->name) {
                     'owner' => 'owner',
-                    'club_manager' => 'manager',
-                    // This backend has one staff role; the SPA's default desk role fits it.
-                    'staff' => 'front_desk',
+                    'organizer' => 'organizer',
+                    'staff' => 'staff',
                     default => null,
                 };
 
@@ -113,7 +112,8 @@ class MePayload
                     'club_slug' => $row->tenant->slug,
                     'club_name' => $row->tenant->name,
                     'role_key' => $roleKey,
-                    'permissions' => $roleKey === 'front_desk'
+                    'staff_role' => $roleKey === 'staff' ? ($row->staff_role ?: 'frontdesk') : null,
+                    'permissions' => $roleKey === 'staff'
                         ? self::STAFF_PERMISSIONS
                         : self::OWNER_PERMISSIONS,
                 ];
@@ -124,8 +124,6 @@ class MePayload
 
         $profile = PlayerProfile::query()->where('user_id', $user->id)->first();
         $hasProfile = $profile !== null;
-        // Organizer accounts (the club_manager role) are their own kind of account: they work in
-        // the organizer app at /organizer, not the player app or a venue portal.
         $isOrganizer = $user->isOrganizer();
 
         return [
@@ -136,10 +134,8 @@ class MePayload
             'avatar_url' => $user->avatar,
             'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,
-            // Starting a club is for organizers and admins only, not players, venue staff or venue owners.
             'can_start_club' => $user->canStartClub(),
-            // The organizer area is for organizers, admins, and anyone already running a community club.
-            'can_organize' => $isOrganizer || $user->canStartClub() || self::runsAClub($user),
+            'can_organize' => $isOrganizer || self::runsAClub($user),
             'has_player_profile' => $hasProfile,
             'email_verified' => $user->email_verified_at !== null,
             // Onboarding is for player accounts only: owners, staff, organizers and

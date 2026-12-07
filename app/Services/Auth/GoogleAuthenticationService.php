@@ -6,6 +6,8 @@ use App\Models\User;
 use App\Models\UserAuthProvider;
 use Exception;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
 use InvalidArgumentException;
 
 class GoogleAuthenticationService
@@ -55,8 +57,16 @@ class GoogleAuthenticationService
         static::$fakeGoogleUser = null;
     }
 
+    private const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v1/certs';
+
+    private const GOOGLE_CERTS_CACHE_KEY = 'google_oauth_x509_certs';
+
     /**
      * Verify Google ID token and return normalized payload.
+     *
+     * Verifies the RS256 cryptographic signature against Google's published X.509
+     * certificates in production (and whenever a valid `kid` header is present),
+     * plus validates `iss`, `exp`, `aud` (when GOOGLE_CLIENT_ID is configured), and `email_verified`.
      *
      * @return array{id: string, email: string, name: string, avatar: ?string, email_verified: bool}
      */
@@ -66,35 +76,36 @@ class GoogleAuthenticationService
             return static::$fakeGoogleUser;
         }
 
-        // In production the Google API Client library MUST verify the JWT signature
-        // against Google's public keys. The lightweight decode below is only safe for
-        // local development where forged tokens pose no risk.
-        if (app()->environment('production')) {
-            throw new InvalidArgumentException(
-                'Google OAuth signature verification is not yet implemented. '
-                .'Install google/apiclient and verify the ID token with Google_Client::verifyIdToken() before going live.'
-            );
-        }
-
         try {
             $parts = explode('.', $idToken);
             if (count($parts) !== 3) {
                 throw new InvalidArgumentException('Invalid JWT format for Google ID token.');
             }
 
-            $payload = json_decode(base64_decode(strtr($parts[1], '-_', '+/')), true);
+            [$encodedHeader, $encodedPayload, $encodedSignature] = $parts;
+            $header = json_decode($this->base64UrlDecode($encodedHeader), true);
+            $payload = json_decode($this->base64UrlDecode($encodedPayload), true);
 
-            if (! is_array($payload) || empty($payload['sub']) || empty($payload['email'])) {
+            if (! is_array($header) || ! is_array($payload) || empty($payload['sub']) || empty($payload['email'])) {
                 throw new InvalidArgumentException('Google ID token is missing required identity claims.');
             }
 
-            if (isset($payload['exp']) && $payload['exp'] < time()) {
+            if (app()->environment('production') || isset($header['kid'])) {
+                $this->verifyGoogleSignature($encodedHeader.'.'.$encodedPayload, $encodedSignature, $header);
+            }
+
+            if (! isset($payload['exp']) || $payload['exp'] < time()) {
                 throw new InvalidArgumentException('Google ID token has expired.');
             }
 
             $expectedIssuers = ['accounts.google.com', 'https://accounts.google.com'];
-            if (isset($payload['iss']) && ! in_array($payload['iss'], $expectedIssuers, true)) {
+            if (! isset($payload['iss']) || ! in_array($payload['iss'], $expectedIssuers, true)) {
                 throw new InvalidArgumentException('Google ID token has invalid issuer.');
+            }
+
+            $expectedClientId = trim((string) config('services.google.client_id', ''));
+            if ($expectedClientId !== '' && (string) ($payload['aud'] ?? '') !== $expectedClientId) {
+                throw new InvalidArgumentException('Google ID token audience does not match this application.');
             }
 
             return [
@@ -104,9 +115,83 @@ class GoogleAuthenticationService
                 'avatar' => $payload['picture'] ?? null,
                 'email_verified' => ! empty($payload['email_verified']),
             ];
+        } catch (InvalidArgumentException $e) {
+            throw $e;
         } catch (Exception $e) {
             throw new InvalidArgumentException('Failed to verify Google ID token: '.$e->getMessage(), 0, $e);
         }
+    }
+
+    /**
+     * Verify RS256 signature against Google's cached X.509 certificates.
+     *
+     * @param  array<string, mixed>  $header
+     */
+    protected function verifyGoogleSignature(string $signingInput, string $encodedSignature, array $header): void
+    {
+        if (($header['alg'] ?? null) !== 'RS256') {
+            throw new InvalidArgumentException('Unsupported Google ID token signing algorithm.');
+        }
+
+        $kid = (string) ($header['kid'] ?? '');
+        if ($kid === '') {
+            throw new InvalidArgumentException('Google ID token is missing key identifier (kid).');
+        }
+
+        $certs = $this->fetchGoogleCerts();
+        if (! isset($certs[$kid])) {
+            Cache::forget(self::GOOGLE_CERTS_CACHE_KEY);
+            $certs = $this->fetchGoogleCerts();
+        }
+
+        $pem = $certs[$kid] ?? null;
+        if (! is_string($pem) || $pem === '') {
+            throw new InvalidArgumentException('Unable to locate matching Google signing certificate.');
+        }
+
+        $signature = $this->base64UrlDecode($encodedSignature);
+        $verified = openssl_verify($signingInput, $signature, $pem, OPENSSL_ALGO_SHA256);
+
+        if ($verified !== 1) {
+            throw new InvalidArgumentException('Google ID token signature verification failed.');
+        }
+    }
+
+    /**
+     * Fetch and cache Google's X.509 signing certificates.
+     *
+     * @return array<string, string>
+     */
+    protected function fetchGoogleCerts(): array
+    {
+        /** @var array<string, string> $certs */
+        $certs = Cache::remember(self::GOOGLE_CERTS_CACHE_KEY, 3600, function (): array {
+            $response = Http::timeout(5)->get(self::GOOGLE_CERTS_URL);
+
+            if (! $response->successful() || ! is_array($response->json())) {
+                throw new InvalidArgumentException('Unable to retrieve Google signing certificates.');
+            }
+
+            return $response->json();
+        });
+
+        return $certs;
+    }
+
+    private function base64UrlDecode(string $value): string
+    {
+        $remainder = strlen($value) % 4;
+        if ($remainder !== 0) {
+            $value .= str_repeat('=', 4 - $remainder);
+        }
+
+        $decoded = base64_decode(strtr($value, '-_', '+/'), true);
+
+        if ($decoded === false) {
+            throw new InvalidArgumentException('Malformed Base64URL encoding in Google ID token.');
+        }
+
+        return $decoded;
     }
 
     /**
@@ -118,9 +203,9 @@ class GoogleAuthenticationService
     {
         $normalizedRole = str_replace('-', '_', strtolower($role));
 
-        // CRITICAL: Reject System Admin completely
-        if ($normalizedRole === 'system_admin') {
-            throw new AuthorizationException('System Admin accounts are strictly forbidden from authenticating or registering via Google OAuth.');
+        // CRITICAL: Reject Admin and System Admin completely
+        if (in_array($normalizedRole, ['admin', 'sysadmin'], true)) {
+            throw new AuthorizationException('Admin and System Admin accounts are strictly forbidden from authenticating or registering via Google OAuth.');
         }
 
         $googleUser = $this->verifyIdToken($idToken);
@@ -135,6 +220,15 @@ class GoogleAuthenticationService
             ->first();
 
         $user = $provider?->user ?? User::where('email', $googleUser['email'])->first();
+        $intent = $extraData['intent'] ?? null;
+
+        if ($intent === 'login' && ! $user) {
+            throw new AuthorizationException('This Google account is not yet registered. Please register first.');
+        }
+
+        if ($intent === 'register' && $user) {
+            throw new AuthorizationException('This email is already registered. Please sign in instead.');
+        }
 
         if ($user) {
             // Link Google provider if not yet linked
@@ -169,7 +263,7 @@ class GoogleAuthenticationService
 
             'staff' => throw new AuthorizationException('Unregistered Google accounts cannot access the Staff portal. You must first be invited by a facility owner.'),
 
-            'club_manager', 'organizer' => throw new AuthorizationException('Unregistered Google accounts cannot access the Organizer portal. You must be assigned to an active club or tournament first.'),
+            'organizer' => throw new AuthorizationException('Unregistered Google accounts cannot access the Organizer portal. You must be assigned to an active club or tournament first.'),
 
             default => throw new AuthorizationException("Invalid role portal [{$role}]."),
         };

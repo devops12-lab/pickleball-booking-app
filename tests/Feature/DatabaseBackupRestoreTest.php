@@ -59,7 +59,7 @@ test('a completed backup queues a restore when the confirmation matches', functi
     $backup = ($this->makeRestoreBackup)();
 
     $response = $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName));
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName));
 
     $response->assertAccepted()
         ->assertJsonPath('data.restore_status', 'pending')
@@ -79,7 +79,7 @@ test('a completed backup queues a restore when confirmed with the RESTORE keywor
     $backup = ($this->makeRestoreBackup)();
 
     $response = $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload('RESTORE'));
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload('RESTORE'));
 
     $response->assertAccepted()
         ->assertJsonPath('data.restore_status', 'pending')
@@ -108,7 +108,7 @@ test('a restore executes immediately when synchronous mode is enabled and preser
     ])->save();
 
     $response = $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload('RESTORE'));
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload('RESTORE'));
 
     $response->assertOk()
         ->assertJsonPath('success', true)
@@ -131,7 +131,7 @@ test('a restore is rejected when the typed database name does not match', functi
     $backup = ($this->makeRestoreBackup)();
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload('some-other-database'))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload('some-other-database'))
         ->assertUnprocessable()
         ->assertJsonPath('success', false);
 
@@ -143,7 +143,7 @@ test('a restore is rejected when the acknowledgement is missing', function (): v
     $backup = ($this->makeRestoreBackup)();
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', [
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', [
             'confirmation' => $this->targetName,
         ])
         ->assertUnprocessable()
@@ -154,7 +154,7 @@ test('a restore is rejected when the acknowledgement is not accepted', function 
     $backup = ($this->makeRestoreBackup)();
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName, false))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName, false))
         ->assertUnprocessable()
         ->assertJsonValidationErrors('acknowledge');
 });
@@ -163,7 +163,7 @@ test('a restore is rejected when the engine does not match the active database',
     $backup = ($this->makeRestoreBackup)(['database_driver' => 'mysql']);
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
         ->assertUnprocessable()
         ->assertJsonPath('success', false);
 
@@ -174,7 +174,7 @@ test('a restore is rejected when the checksum does not match', function (): void
     $backup = ($this->makeRestoreBackup)(['checksum_sha256' => str_repeat('a', 64)]);
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
         ->assertUnprocessable()
         ->assertJsonPath('message', fn (string $message) => str_contains($message, 'checksum'));
 
@@ -187,7 +187,7 @@ test('a restore is rejected when the backup file is missing', function (): void 
     Storage::disk('local')->delete($backup->storage_path);
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
         ->assertUnprocessable()
         ->assertJsonPath('message', fn (string $message) => str_contains($message, 'missing'));
 });
@@ -196,7 +196,7 @@ test('a restore is rejected when the backup is not completed', function (): void
     $backup = ($this->makeRestoreBackup)(['status' => 'failed']);
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
         ->assertUnprocessable()
         ->assertJsonPath('message', fn (string $message) => str_contains($message, 'completed'));
 });
@@ -214,7 +214,7 @@ test('a restore is rejected while another restore is pending', function (): void
     ]);
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
         ->assertUnprocessable()
         ->assertJsonPath('message', fn (string $message) => str_contains($message, 'already'));
 
@@ -227,7 +227,7 @@ test('a restore is rejected when restores are disabled', function (): void {
     $backup = ($this->makeRestoreBackup)();
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload($this->targetName))
         ->assertUnprocessable()
         ->assertJsonPath('message', fn (string $message) => str_contains($message, 'disabled'));
 });
@@ -238,7 +238,7 @@ test('a restore is rejected for in-memory sqlite databases', function (): void {
     $backup = ($this->makeRestoreBackup)();
 
     $this->actingAs($this->admin)
-        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload('in-memory'))
+        ->postJson('/api/v1/sysadmin/database-backups/'.$backup->id.'/restore', restorePayload('in-memory'))
         ->assertUnprocessable()
         ->assertJsonPath('message', fn (string $message) => str_contains($message, 'In-memory'));
 });
@@ -249,7 +249,7 @@ test('an uploaded dump can be restored in one explicit step', function (): void 
     $file = UploadedFile::fake()->createWithContent('external.sql', $content);
 
     $response = $this->actingAs($this->admin)
-        ->post('/api/v1/admin/database-backups/restore-upload', [
+        ->post('/api/v1/sysadmin/database-backups/restore-upload', [
             'file' => $file,
             'confirmation' => $this->targetName,
             'acknowledge' => true,

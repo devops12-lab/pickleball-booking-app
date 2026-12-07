@@ -58,7 +58,8 @@ test('the owner creates an active front desk account with the password they set'
         ])
         ->assertCreated()
         ->assertJsonPath('data.user.name', 'Ana Front Desk')
-        ->assertJsonPath('data.role_key', 'front_desk')
+        ->assertJsonPath('data.role_key', 'staff')
+        ->assertJsonPath('data.staff_role', 'frontdesk')
         ->assertJsonPath('data.status', 'active');
 
     $user = User::where('email', 'ana@metro.test')->firstOrFail();

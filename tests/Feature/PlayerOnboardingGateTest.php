@@ -145,8 +145,8 @@ test('non-player accounts never get onboarding, even with no profile', function 
 })->with([
     'venue owner' => ['owner', 'mauban-venue'],
     'venue staff' => ['staff', 'mauban-venue'],
-    'organizer' => ['club_manager', 'club-org'],
-    'system admin' => ['system_admin', 'platform-admin'],
+    'organizer' => ['organizer', 'club-org'],
+    'system admin' => ['admin', 'platform-admin'],
 ]);
 
 test('a plain player is the only account that gets onboarding', function (): void {

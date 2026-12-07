@@ -231,9 +231,17 @@ class OpenPlayController extends Controller
                 return ['error' => $this->fieldError('organizer_id', 'Choose a club to host as.')];
             }
 
-            if (! DB::table('tenant_users')->where('tenant_id', $tenant->id)->where('user_id', $viewer)->exists()) {
+            $canHostVenue = DB::table('tenant_users')
+                ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
+                ->where('tenant_users.tenant_id', $tenant->id)
+                ->where('tenant_users.user_id', $viewer)
+                ->where('tenant_users.status', 'active')
+                ->whereIn('roles.name', ['owner', 'staff'])
+                ->exists();
+
+            if (! $canHostVenue) {
                 return ['error' => $this->errorResponse(
-                    message: "Only the club's admins can host sessions for it.",
+                    message: "Only the venue's owner or staff can host sessions for it.",
                     code: Response::HTTP_FORBIDDEN,
                 )];
             }
@@ -577,6 +585,13 @@ class OpenPlayController extends Controller
         switch ($action) {
             case 'join':
             case 'waitlist':
+                if (! $request->user()->isPlayerOnly()) {
+                    return $this->errorResponse(
+                        message: 'Only players can join open play sessions.',
+                        code: Response::HTTP_FORBIDDEN,
+                    );
+                }
+
                 if (Contract::canManageOpenPlay($session, $viewer)) {
                     return $this->errorResponse(
                         message: "You're running this session, so players register for it from their own account.",

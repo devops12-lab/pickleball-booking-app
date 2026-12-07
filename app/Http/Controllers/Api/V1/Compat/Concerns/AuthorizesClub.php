@@ -8,22 +8,31 @@ use Illuminate\Http\JsonResponse;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
- * A compat "club" is a tenant. Only its own active members (or the platform
- * super admin) may read or change it; every other call is refused before the
- * controller does any work.
+ * A compat "club" is a venue tenant. Only its own active owner or staff may
+ * access shared venue desk routes (`denyUnlessMember`), and only its active
+ * owner may perform owner-only venue management (`denyUnlessOwner`).
  */
 trait AuthorizesClub
 {
     protected function denyUnlessMember(Tenant $club): ?JsonResponse
     {
+        return $this->denyUnlessVenueRoles($club, ['owner', 'staff'], 'You do not have access to this venue.');
+    }
+
+    protected function denyUnlessOwner(Tenant $club): ?JsonResponse
+    {
+        return $this->denyUnlessVenueRoles($club, ['owner'], 'Only the venue owner can perform this action.');
+    }
+
+    /**
+     * @param  list<string>  $allowedRoles
+     */
+    protected function denyUnlessVenueRoles(Tenant $club, array $allowedRoles, string $forbiddenMessage): ?JsonResponse
+    {
         $user = request()->user();
 
         if (! $user) {
             return $this->errorResponse('Unauthenticated.', code: Response::HTTP_UNAUTHORIZED);
-        }
-
-        if (in_array('super_admin', $user->getAvailableRoles(), true)) {
-            return null;
         }
 
         // A suspension or decline stops changes, but the owner can still read
@@ -44,15 +53,16 @@ trait AuthorizesClub
             }
         }
 
-        $isMember = TenantUser::query()
+        $isAuthorized = TenantUser::query()
             ->where('tenant_id', $club->id)
             ->where('user_id', $user->id)
             ->where('status', 'active')
+            ->whereHas('role', fn ($query) => $query->whereIn('name', $allowedRoles))
             ->exists();
 
-        if (! $isMember) {
+        if (! $isAuthorized) {
             return $this->errorResponse(
-                'You do not have access to this club.',
+                $forbiddenMessage,
                 code: Response::HTTP_FORBIDDEN
             );
         }

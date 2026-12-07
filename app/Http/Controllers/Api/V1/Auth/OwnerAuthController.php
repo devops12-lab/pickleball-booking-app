@@ -11,6 +11,7 @@ use App\Http\Requests\Auth\OwnerRegisterRequest;
 use App\Http\Requests\Auth\ResetPasswordRequest;
 use App\Http\Resources\UserResource;
 use App\Http\Traits\ApiResponse;
+use App\Models\EmailVerificationCode;
 use App\Services\Auth\AccountProvisioningService;
 use App\Services\Auth\AuthenticationService;
 use App\Services\Auth\GoogleAuthenticationService;
@@ -224,17 +225,50 @@ class OwnerAuthController extends Controller
     }
 
     /**
-     * Verify email.
+     * Verify email using a valid 6-digit verification code.
      */
     public function verifyEmail(Request $request): JsonResponse
     {
+        $validated = $request->validate([
+            'code' => ['required', 'string', 'digits:6'],
+        ]);
+
         $user = $request->user();
-        if ($user && $user->email_verified_at === null) {
-            $user->update(['email_verified_at' => now()]);
+
+        if ($user->email_verified_at !== null) {
+            return $this->successResponse(
+                data: new UserResource($user),
+                message: 'Email address is already verified.'
+            );
         }
 
+        $record = EmailVerificationCode::query()
+            ->where('user_id', $user->id)
+            ->first();
+
+        if ($record === null || $record->expires_at?->isPast() || $record->attempts >= 5) {
+            return $this->errorResponse(
+                message: 'Verification code is invalid or has expired. Please request a new code.',
+                errors: ['code' => ['The verification code is invalid or expired.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
+
+        if (! Hash::check($validated['code'], $record->code_hash)) {
+            $record->increment('attempts');
+
+            return $this->errorResponse(
+                message: 'Invalid verification code.',
+                errors: ['code' => ['The verification code is incorrect.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
+
+        $user->update(['email_verified_at' => now()]);
+        $record->delete();
+
         return $this->successResponse(
-            data: $user ? new UserResource($user->fresh()) : null,
+            data: new UserResource($user->fresh()),
             message: 'Email verified successfully.'
         );
     }

@@ -4,13 +4,10 @@ namespace App\Support\Compat;
 
 use App\Models\GameMatch;
 use App\Models\MatchConfirmation;
-use App\Models\MatchEvent;
 use App\Models\MatchPlayer;
 use App\Models\MatchRatingChange;
-use App\Models\TournamentMatch;
 use App\Models\User;
 use Carbon\CarbonImmutable;
-use Illuminate\Support\Collection;
 
 /**
  * Contract shapes for matches and player statistics
@@ -285,8 +282,7 @@ class MatchView
             return false;
         }
 
-        return $user->isSystemAdmin()
-            || (MatchEngine::canManage($match, $viewerId) && ! self::onTeam($match, $viewerId));
+        return MatchEngine::canManage($match, $viewerId) && ! self::onTeam($match, $viewerId);
     }
 
     public static function onTeam(GameMatch $match, ?int $viewerId): bool

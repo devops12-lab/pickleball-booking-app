@@ -22,10 +22,10 @@ class CreateAdminCommand extends Command
      */
     public function handle(): int
     {
-        $adminRole = Role::where('name', 'system_admin')->first();
+        $adminRole = Role::where('name', 'admin')->first();
 
         if (! $adminRole) {
-            $this->error('The system_admin role does not exist. Run php artisan db:seed --class=RolesAndPermissionsSeeder first.');
+            $this->error('The admin role does not exist. Run php artisan db:seed --class=RolesAndPermissionsSeeder first.');
 
             return self::FAILURE;
         }

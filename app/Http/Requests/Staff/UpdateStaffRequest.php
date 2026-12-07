@@ -21,6 +21,7 @@ class UpdateStaffRequest extends FormRequest
             'name' => ['sometimes', 'string', 'max:255', new FullName],
             'phone' => ['sometimes', 'nullable', 'string', 'max:30'],
             'role' => ['sometimes', 'string', 'in:staff'],
+            'staff_role' => ['sometimes', 'string', 'in:manager,frontdesk,scorer'],
         ];
     }
 }

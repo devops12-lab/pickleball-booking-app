@@ -163,8 +163,12 @@ class AdminView
 
         $roles = [];
 
-        if ($user->isSystemAdmin()) {
-            $roles[] = 'super_admin';
+        if ($user->isAdmin()) {
+            $roles[] = 'admin';
+        }
+
+        if ($user->isSysadmin()) {
+            $roles[] = 'sysadmin';
         }
 
         $venueMemberships = $user->tenantUsers
@@ -173,17 +177,19 @@ class AdminView
                 && $row->tenant->slug !== 'platform-admin'
                 && $row->role !== null);
 
-        // A sign-up organizer is one from approval onwards, even before they
-        // belong to a venue; being given club_manager later doesn't change that.
         $isOrganizer = $user->organizer_status === 'approved'
-            || $venueMemberships->contains(fn ($row): bool => $row->role->name === 'club_manager');
+            || $venueMemberships->contains(fn ($row): bool => $row->role->name === 'organizer');
 
         if ($isOrganizer) {
             $roles[] = 'organizer';
         }
 
-        if ($venueMemberships->contains(fn ($row): bool => $row->role->name !== 'club_manager')) {
-            $roles[] = 'venue_staff';
+        if ($venueMemberships->contains(fn ($row): bool => $row->role->name === 'owner')) {
+            $roles[] = 'owner';
+        }
+
+        if ($venueMemberships->contains(fn ($row): bool => $row->role->name === 'staff')) {
+            $roles[] = 'staff';
         }
 
         $clubAdmin = $user->clubMemberships
@@ -465,13 +471,13 @@ class AdminView
     private static function roleLabel(string $role): string
     {
         return match (str_replace('-', '_', strtolower($role))) {
-            'system_admin' => 'Super Admin',
+            'admin' => 'Admin',
+            'sysadmin' => 'System Admin',
+            'organizer' => 'Organizer',
             'owner' => 'Owner',
-            'club_manager', 'organizer' => 'Organizer',
-            'manager' => 'Manager',
             'staff' => 'Staff',
-            'front_desk' => 'Front desk',
-            'court_attendant' => 'Court attendant',
+            'manager' => 'Manager',
+            'frontdesk' => 'Frontdesk',
             'scorer' => 'Scorer',
             'player' => 'Player',
             default => Str::headline(str_replace(['_', '-'], ' ', $role)),
@@ -751,8 +757,8 @@ class AdminView
     {
         return match ($role) {
             'owner' => 'owner',
-            'club_manager' => 'manager',
-            'staff' => 'front_desk',
+            'organizer' => 'organizer',
+            'staff' => 'staff',
             default => $role,
         };
     }

@@ -128,7 +128,7 @@ class StaffAuthController extends Controller
         $user = $request->user();
         $assignments = $user->tenantUsers()
             ->with(['tenant', 'role'])
-            ->whereHas('role', fn ($q) => $q->whereIn('name', ['staff', 'owner']))
+            ->whereHas('role', fn ($q) => $q->where('name', 'staff'))
             ->where('status', 'active')
             ->get();
 

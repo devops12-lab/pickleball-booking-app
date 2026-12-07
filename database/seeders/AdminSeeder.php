@@ -13,25 +13,26 @@ use Illuminate\Support\Facades\Hash;
 class AdminSeeder extends Seeder
 {
     /**
-     * Seed the two platform administrator (Super Admin / system_admin) accounts.
+     * Seed the platform Admin (`admin`) accounts.
      *
      * Runs in all environments (including production) and is safe to re-run:
-     * existing accounts are preserved without overwriting their passwords.
+     * existing accounts keep their passwords while always ensuring active
+     * membership with the canonical `admin` role.
      */
     public function run(): void
     {
-        $adminRole = Role::query()->where('name', 'system_admin')->first();
-
-        if ($adminRole === null) {
-            $adminRole = Role::firstOrCreate(
-                ['name' => 'system_admin'],
-                [
-                    'label' => 'System Administrator',
-                    'scope' => 'platform',
-                    'description' => 'Platform-wide administrator with full control.',
-                ]
-            );
+        if (Role::query()->count() === 0) {
+            $this->call(RolesAndPermissionsSeeder::class);
         }
+
+        $adminRole = Role::firstOrCreate(
+            ['name' => 'admin'],
+            [
+                'label' => 'Admin',
+                'scope' => 'platform',
+                'description' => 'Platform business administrator managing venues, users, billing, and moderation.',
+            ]
+        );
 
         $systemTenant = Tenant::firstOrCreate(
             ['slug' => 'platform-admin'],
@@ -78,13 +79,14 @@ class AdminSeeder extends Seeder
                 ['current_rating' => 1500.00]
             );
 
-            TenantUser::firstOrCreate(
+            TenantUser::updateOrCreate(
                 [
                     'tenant_id' => $systemTenant->id,
                     'user_id' => $user->id,
                 ],
                 [
                     'role_id' => $adminRole->id,
+                    'staff_role' => null,
                     'status' => 'active',
                 ]
             );

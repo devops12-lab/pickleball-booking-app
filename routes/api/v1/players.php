@@ -22,12 +22,12 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
     Route::post('/google', [PlayerAuthController::class, 'google'])->middleware('throttle:login')->name('google');
     Route::post('/forgot-password', [PlayerAuthController::class, 'forgotPassword'])->middleware('throttle:forgot-password')->name('password.forgot');
     Route::post('/reset-password', [PlayerAuthController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.reset');
-    Route::post('/verify-email', [PlayerAuthController::class, 'verifyEmail'])->middleware('throttle:email-verification')->name('verify_email');
 
-    Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(function (): void {
+    Route::middleware(['auth:sanctum', 'account.active', 'role:player', 'throttle:api'])->group(function (): void {
         Route::get('/me', [PlayerAuthController::class, 'me'])->name('me');
         Route::post('/change-password', [PlayerAuthController::class, 'changePassword'])->middleware('throttle:sensitive')->name('password.change');
         Route::post('/email/verification-notification', [PlayerAuthController::class, 'sendVerificationNotification'])->middleware('throttle:email-verification')->name('email.notification');
+        Route::post('/verify-email', [PlayerAuthController::class, 'verifyEmail'])->middleware('throttle:email-verification')->name('verify_email');
         Route::post('/logout', [PlayerAuthController::class, 'logout'])->name('logout');
         Route::post('/tokens/revoke-all', [PlayerAuthController::class, 'revokeAll'])->name('tokens.revoke_all');
     });

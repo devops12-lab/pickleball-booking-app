@@ -84,12 +84,9 @@ class TournamentController extends Controller
 
         /** @var User $user */
         $user = $request->user();
-        $member = DB::table('tenant_users')
-            ->where('tenant_id', $tenant->id)
-            ->where('user_id', $user->id)
-            ->exists();
+        $member = CompetitionView::canManageVenue((int) $tenant->id, (int) $user->id);
 
-        if (! $member && ! $user->isSystemAdmin()) {
+        if (! $member) {
             return $this->errorResponse(message: 'Not allowed.', code: Response::HTTP_FORBIDDEN);
         }
 

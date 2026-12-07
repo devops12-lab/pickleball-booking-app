@@ -97,8 +97,8 @@ it('describes the booking endpoint from its route, form request and resource', f
         ->and(collect($endpoint['body']['fields'])->pluck('name')->all())->toBe(['court_id', 'starts_at', 'ends_at', 'notes'])
         ->and(collect($endpoint['body']['fields'])->firstWhere('name', 'court_id')['required'])->toBe('required')
         ->and(collect($endpoint['rate_limits'])->pluck('summary')->all())->toBe([
-            '120 requests / minute authenticated, 60 requests / minute guest',
-            '30 requests / minute authenticated, 10 requests / minute guest',
+            '240 requests / minute authenticated, 180 requests / minute guest',
+            '60 requests / minute authenticated, 30 requests / minute guest',
         ])
         ->and($endpoint['response']['status'])->toBe(201)
         ->and($endpoint['response']['example']['message'])->toBe('Booking created. Please submit payment.')

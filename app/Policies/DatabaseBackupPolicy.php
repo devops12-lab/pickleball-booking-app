@@ -15,22 +15,22 @@ class DatabaseBackupPolicy
 {
     public function viewAny(User $user): bool
     {
-        return $user->hasPermission('database_backups.view');
+        return $user->isSysadmin() && $user->hasPermission('database_backups.view');
     }
 
     public function view(User $user, DatabaseBackup $backup): bool
     {
-        return $user->hasPermission('database_backups.view');
+        return $user->isSysadmin() && $user->hasPermission('database_backups.view');
     }
 
     public function create(User $user): bool
     {
-        return $user->hasPermission('database_backups.create');
+        return $user->isSysadmin() && $user->hasPermission('database_backups.create');
     }
 
     public function delete(User $user, DatabaseBackup $backup): bool
     {
-        return $user->hasPermission('database_backups.delete');
+        return $user->isSysadmin() && $user->hasPermission('database_backups.delete');
     }
 
     /**
@@ -39,11 +39,11 @@ class DatabaseBackupPolicy
      */
     public function restore(User $user, ?DatabaseBackup $backup = null): bool
     {
-        return $user->hasPermission('database_backups.restore');
+        return $user->isSysadmin() && $user->hasPermission('database_backups.restore');
     }
 
     public function manageSchedule(User $user): bool
     {
-        return $user->hasPermission('database_backups.manage_schedule');
+        return $user->isSysadmin() && $user->hasPermission('database_backups.manage_schedule');
     }
 }

@@ -30,14 +30,8 @@ class StaffController extends Controller
         protected SubscriptionEntitlementService $entitlements
     ) {}
 
-    /** SPA role key => backend role names, in order of preference. */
-    private const ROLE_CANDIDATES = [
-        'owner' => ['owner'],
-        'manager' => ['club_manager', 'manager'],
-        'front_desk' => ['staff', 'front_desk'],
-        'court_attendant' => ['staff', 'court_attendant'],
-        'scorer' => ['staff', 'scorer'],
-    ];
+    /** Allowed staff sub-roles under the canonical `staff` role. */
+    private const STAFF_ROLES = TenantUser::STAFF_ROLES;
 
     public function index(Tenant $club): JsonResponse
     {
@@ -45,10 +39,10 @@ class StaffController extends Controller
             return $denied;
         }
 
-        // The owner runs the venue rather than working as one of its staff.
+        // Only venue staff (manager, frontdesk, scorer) belong in the staff list.
         $members = $club->tenantUsers()
             ->with(['user', 'role'])
-            ->whereHas('role', fn ($query) => $query->where('name', '!=', 'owner'))
+            ->whereHas('role', fn ($query) => $query->where('name', 'staff'))
             ->orderBy('id')
             ->get();
 
@@ -72,6 +66,7 @@ class StaffController extends Controller
             'name' => ['required', 'string', 'min:2', 'max:255'],
             'email' => ['required', 'email', 'max:255', 'unique:users,email'],
             'password' => ['required', 'string', 'min:8', 'regex:/^(?=.*[A-Za-z])(?=.*\d).*$/'],
+            'staff_role' => ['sometimes', 'string', 'in:'.implode(',', self::STAFF_ROLES)],
         ], [
             'name.required' => 'Enter their full name.',
             'name.min' => 'Enter their full name.',
@@ -81,19 +76,21 @@ class StaffController extends Controller
             'password.required' => 'Set a password they can sign in with.',
             'password.min' => 'Use at least 8 characters with a letter and a number.',
             'password.regex' => 'Use at least 8 characters with a letter and a number.',
+            'staff_role.in' => 'Choose manager, frontdesk, or scorer.',
         ]);
 
-        // Staff created from the owner portal always work the front desk.
-        $roleId = $this->roleIdFor('front_desk');
+        $staffRoleModel = Role::where('name', 'staff')->first();
 
-        if (! $roleId) {
+        if (! $staffRoleModel) {
             return $this->errorResponse(
-                'The Front desk role is not configured.',
+                'The staff role is not configured.',
                 code: Response::HTTP_UNPROCESSABLE_ENTITY
             );
         }
 
-        $member = DB::transaction(function () use ($club, $data, $roleId): TenantUser {
+        $staffSubRole = $data['staff_role'] ?? 'frontdesk';
+
+        $member = DB::transaction(function () use ($club, $data, $staffRoleModel, $staffSubRole): TenantUser {
             $user = User::create([
                 'name' => $data['name'],
                 'email' => $data['email'],
@@ -105,14 +102,15 @@ class StaffController extends Controller
             return TenantUser::create([
                 'tenant_id' => $club->id,
                 'user_id' => $user->id,
-                'role_id' => $roleId,
+                'role_id' => $staffRoleModel->id,
+                'staff_role' => $staffSubRole,
                 'status' => 'active',
             ]);
         });
 
         return $this->successResponse(
             data: $this->shape($member->load(['user', 'role'])),
-            message: 'Front desk account created.',
+            message: 'Staff account created.',
             code: Response::HTTP_CREATED
         );
     }
@@ -131,28 +129,36 @@ class StaffController extends Controller
             return $this->errorResponse('You cannot change your own role.', code: Response::HTTP_UNPROCESSABLE_ENTITY);
         }
 
+        $requestedSubRole = $request->input('staff_role', $request->input('role_key'));
+        $request->merge(['staff_role' => $requestedSubRole]);
+
         $data = $request->validate([
-            'role_key' => ['required', 'in:manager,front_desk,court_attendant,scorer'],
+            'staff_role' => ['required', 'string', 'in:'.implode(',', self::STAFF_ROLES)],
+        ], [
+            'staff_role.in' => 'Choose manager, frontdesk, or scorer.',
         ]);
 
-        $roleId = $this->roleIdFor($data['role_key']);
+        $staffRoleModel = Role::where('name', 'staff')->first();
 
-        if (! $roleId) {
+        if (! $staffRoleModel) {
             return $this->errorResponse(
-                "No backend role matches {$data['role_key']}.",
+                'The staff role is not configured.',
                 code: Response::HTTP_UNPROCESSABLE_ENTITY
             );
         }
 
-        $before = $this->roleKey($membership->role?->name);
-        $membership->update(['role_id' => $roleId]);
+        $before = $membership->staff_role ?: 'frontdesk';
+        $membership->update([
+            'role_id' => $staffRoleModel->id,
+            'staff_role' => $data['staff_role'],
+        ]);
         $membership->load(['user', 'role']);
-        $after = $this->roleKey($membership->role?->name);
+        $after = $membership->staff_role ?: 'frontdesk';
 
         if ($before !== $after) {
             AdminView::writeAudit(
                 action: 'user.role_changed',
-                summary: "Changed {$membership->user?->name}'s venue role from "
+                summary: "Changed {$membership->user?->name}'s staff role from "
                     .$this->roleLabel($before).' to '.$this->roleLabel($after),
                 type: 'user',
                 id: (int) $membership->user_id,
@@ -199,7 +205,8 @@ class StaffController extends Controller
                 'name' => (string) ($member->user?->name ?? ''),
                 'email' => (string) ($member->user?->email ?? ''),
             ],
-            'role_key' => $this->roleKey($member->role?->name),
+            'role_key' => $member->role?->name ?? 'staff',
+            'staff_role' => $member->staff_role ?: 'frontdesk',
             'status' => $member->status === 'invited' ? 'invited' : 'active',
             'invited_by' => null,
             'joined_at' => $member->created_at?->toIso8601String(),
@@ -207,59 +214,13 @@ class StaffController extends Controller
         ];
     }
 
-    private function denyUnlessOwner(Tenant $club): ?JsonResponse
-    {
-        if ($denied = $this->denyUnlessMember($club)) {
-            return $denied;
-        }
-
-        $user = request()->user();
-
-        if ($user === null
-            || (! in_array('super_admin', $user->getAvailableRoles(), true) && ! $user->isOwnerOf($club))) {
-            return $this->errorResponse(
-                'Only the venue owner can manage staff.',
-                code: Response::HTTP_FORBIDDEN
-            );
-        }
-
-        return null;
-    }
-
-    private function roleKey(?string $name): string
-    {
-        $normalized = strtolower(trim((string) $name));
-
-        foreach (self::ROLE_CANDIDATES as $key => $candidates) {
-            if (in_array($normalized, $candidates, true)) {
-                return $key;
-            }
-        }
-
-        return 'manager';
-    }
-
     private function roleLabel(string $key): string
     {
         return match ($key) {
             'manager' => 'Manager',
-            'front_desk' => 'Front desk',
-            'court_attendant' => 'Court attendant',
+            'frontdesk' => 'Frontdesk',
             'scorer' => 'Scorer',
             default => Str::headline($key),
         };
-    }
-
-    private function roleIdFor(string $roleKey): ?int
-    {
-        foreach (self::ROLE_CANDIDATES[$roleKey] ?? [] as $name) {
-            $role = Role::where('name', $name)->first();
-
-            if ($role) {
-                return (int) $role->id;
-            }
-        }
-
-        return null;
     }
 }

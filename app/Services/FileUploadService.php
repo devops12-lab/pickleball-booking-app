@@ -13,7 +13,7 @@ class FileUploadService
      */
     public function getDisk(?string $disk = null): string
     {
-        return $disk ?: (string) config('filesystems.upload_disk', env('UPLOADS_DISK', env('FILESYSTEM_DISK', 'public')));
+        return $disk ?: (string) config('filesystems.upload_disk', 'public');
     }
 
     /**

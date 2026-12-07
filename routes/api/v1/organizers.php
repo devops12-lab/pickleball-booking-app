@@ -18,7 +18,7 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
     Route::post('/forgot-password', [OrganizerAuthController::class, 'forgotPassword'])->middleware('throttle:forgot-password')->name('password.forgot');
     Route::post('/reset-password', [OrganizerAuthController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.reset');
 
-    Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(function (): void {
+    Route::middleware(['auth:sanctum', 'account.active', 'role:organizer', 'throttle:api'])->group(function (): void {
         Route::get('/me', [OrganizerAuthController::class, 'me'])->name('me');
         Route::post('/change-password', [OrganizerAuthController::class, 'changePassword'])->middleware('throttle:sensitive')->name('password.change');
         Route::post('/logout', [OrganizerAuthController::class, 'logout'])->name('logout');
@@ -32,7 +32,7 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
 | Club Organizer Business APIs (/api/v1/organizers/*)
 |--------------------------------------------------------------------------
 */
-Route::middleware(['auth:sanctum', 'account.active', 'role:club_manager,owner,system_admin', 'throttle:api'])->group(function (): void {
+Route::middleware(['auth:sanctum', 'account.active', 'role:organizer', 'throttle:api'])->group(function (): void {
     Route::get('/dashboard', [DashboardController::class, 'index'])->name('dashboard');
 
     Route::get('/clubs', [ClubController::class, 'index'])->name('clubs.index');

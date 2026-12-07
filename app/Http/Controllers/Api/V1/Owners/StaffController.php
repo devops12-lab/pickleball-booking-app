@@ -40,7 +40,7 @@ class StaffController extends Controller
         // The owner runs the venue rather than working as one of its staff.
         $staffMembers = TenantUser::with(['user', 'role'])
             ->where('tenant_id', $tenantId)
-            ->whereHas('role', fn ($q) => $q->where('name', '!=', 'owner'))
+            ->whereHas('role', fn ($q) => $q->where('name', 'staff'))
             ->get();
 
         return $this->successResponse(
@@ -86,16 +86,28 @@ class StaffController extends Controller
             );
         }
 
+        $staffSubRole = $validated['staff_role'] ?? 'frontdesk';
+
         $tenantUser = TenantUser::updateOrCreate(
             ['tenant_id' => $tenantId, 'user_id' => $user->id],
-            ['role_id' => $role->id, 'status' => $isNewUser ? 'invited' : 'active'],
+            [
+                'role_id' => $role->id,
+                'staff_role' => $staffSubRole,
+                'status' => $isNewUser ? 'invited' : 'active',
+            ],
         );
 
         $this->auditLog->log(
             action: 'staff.added',
             entity: $tenantUser,
             tenantId: $tenantId,
-            newValues: ['email' => $user->email, 'name' => $user->name, 'role' => 'staff', 'status' => $tenantUser->status],
+            newValues: [
+                'email' => $user->email,
+                'name' => $user->name,
+                'role' => 'staff',
+                'staff_role' => $staffSubRole,
+                'status' => $tenantUser->status,
+            ],
         );
 
         return $this->successResponse(
@@ -154,6 +166,12 @@ class StaffController extends Controller
                 $tenantUser->update(['role_id' => $newRole->id]);
                 $changes['role'] = ['from' => $oldRoleName, 'to' => $validated['role']];
             }
+        }
+
+        if (isset($validated['staff_role']) && $validated['staff_role'] !== $tenantUser->staff_role) {
+            $oldStaffRole = $tenantUser->staff_role;
+            $tenantUser->update(['staff_role' => $validated['staff_role']]);
+            $changes['staff_role'] = ['from' => $oldStaffRole, 'to' => $validated['staff_role']];
         }
 
         if ($changes !== []) {
@@ -240,6 +258,12 @@ class StaffController extends Controller
             $changes['password'] = 'changed';
         }
 
+        if (isset($validated['staff_role']) && $validated['staff_role'] !== $tenantUser->staff_role) {
+            $oldStaffRole = $tenantUser->staff_role;
+            $tenantUser->update(['staff_role' => $validated['staff_role']]);
+            $changes['staff_role'] = ['from' => $oldStaffRole, 'to' => $validated['staff_role']];
+        }
+
         if ($changes !== []) {
             $user->tokens()->delete();
 
@@ -313,6 +337,7 @@ class StaffController extends Controller
                 'phone' => $member->user?->phone,
             ],
             'role' => $member->role?->name,
+            'staff_role' => $member->staff_role ?: 'frontdesk',
             'status' => $member->status,
             'created_at' => $member->created_at?->toIso8601String(),
         ];

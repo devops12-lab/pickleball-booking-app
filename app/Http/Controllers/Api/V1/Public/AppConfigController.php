@@ -18,6 +18,12 @@ class AppConfigController extends Controller
             ->mapWithKeys(fn (PlatformSetting $s): array => [$s->key => $s->typed_value])
             ->toArray();
 
+        $googleClientId = trim((string) config('services.google.client_id', ''));
+        $googleEnabled = (bool) config('services.google.enabled', false) && $googleClientId !== '';
+
+        $settings['google_auth_enabled'] = $googleEnabled;
+        $settings['google_client_id'] = $googleEnabled ? $googleClientId : null;
+
         return $this->successResponse(
             data: $settings,
             message: 'Application configuration retrieved.',

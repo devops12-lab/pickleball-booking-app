@@ -38,6 +38,8 @@ beforeEach(function (): void {
         'email' => 'owen@harbor.test',
         'password' => Hash::make('Password123!'),
         'account_status' => 'active',
+        'organizer_status' => 'approved',
+        'organizer_approved_at' => now(),
     ]);
 
     TenantUser::create([
@@ -308,7 +310,7 @@ it('refuses to delete a super admin or your own account', function (): void {
         'account_status' => 'active',
     ]);
     $adminTenant = Tenant::where('slug', 'platform-admin')->first();
-    $adminRole = Role::where('name', 'system_admin')->first();
+    $adminRole = Role::where('name', 'admin')->first();
     TenantUser::create([
         'tenant_id' => $adminTenant->id,
         'user_id' => $other->id,

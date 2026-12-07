@@ -20,7 +20,6 @@ use App\Support\Compat\TournamentDraw;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -70,12 +69,9 @@ class MatchController extends Controller
 
         /** @var User $user */
         $user = $request->user();
-        $member = DB::table('tenant_users')
-            ->where('tenant_id', $tenant->id)
-            ->where('user_id', $user->id)
-            ->exists();
+        $member = CompetitionView::canManageVenue((int) $tenant->id, (int) $user->id);
 
-        if (! $member && ! $user->isSystemAdmin()) {
+        if (! $member) {
             return $this->errorResponse('Not allowed.', code: Response::HTTP_FORBIDDEN);
         }
 
@@ -182,7 +178,7 @@ class MatchController extends Controller
             $errors['session_id'] = ["That open play session doesn't exist."];
         }
 
-        if ($session !== null && ! Contract::canManageOpenPlay($session, $uid) && ! $user->isSystemAdmin()) {
+        if ($session !== null && ! Contract::canManageOpenPlay($session, $uid)) {
             $errors['session_id'] = ["Only the session's host and the venue's staff can start matches for it."];
         }
 
@@ -196,13 +192,11 @@ class MatchController extends Controller
         }
 
         if ($court !== null && $session === null
-            && ! $user->isSystemAdmin()
             && ! CompetitionView::canManageVenue((int) $court->tenant_id, $uid)) {
             $errors['court_id'] = ["Only the venue's staff can put a match on its court."];
         }
 
         if ($court === null && $session === null
-            && ! $user->isSystemAdmin()
             && ! in_array($uid, $everyone, true)) {
             $errors['teams'] = ['Add yourself to one of the sides, or ask an organizer to set up the match.'];
         }

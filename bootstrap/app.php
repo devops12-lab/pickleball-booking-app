@@ -40,6 +40,7 @@ return Application::configure(basePath: dirname(__DIR__))
         // state-changing endpoints still enforce full CSRF verification.
         $middleware->validateCsrfTokens(except: [
             'api/v1/auth/login',
+            'api/v1/auth/google',
             'api/v1/auth/register',
             'api/v1/auth/register/*',
             'api/v1/auth/forgot-password',

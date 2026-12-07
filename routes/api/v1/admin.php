@@ -4,9 +4,6 @@ use App\Http\Controllers\Api\V1\Admin\AdminSettingsController;
 use App\Http\Controllers\Api\V1\Admin\AnalyticsController;
 use App\Http\Controllers\Api\V1\Admin\CeoAnalyticsController;
 use App\Http\Controllers\Api\V1\Admin\ClubController as AdminClubController;
-use App\Http\Controllers\Api\V1\Admin\DatabaseBackupController;
-use App\Http\Controllers\Api\V1\Admin\DatabaseBackupLogController;
-use App\Http\Controllers\Api\V1\Admin\DatabaseBackupScheduleController;
 use App\Http\Controllers\Api\V1\Admin\PlatformPaymentMethodController;
 use App\Http\Controllers\Api\V1\Admin\SubscriptionController;
 use App\Http\Controllers\Api\V1\Admin\TenantController;
@@ -35,7 +32,7 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
     Route::post('/forgot-password', [AdminAuthController::class, 'forgotPassword'])->middleware('throttle:forgot-password')->name('password.forgot');
     Route::post('/reset-password', [AdminAuthController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.reset');
 
-    Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throttle:api'])->group(function (): void {
+    Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api'])->group(function (): void {
         Route::get('/me', [AdminAuthController::class, 'me'])->name('me');
         Route::post('/change-password', [AdminAuthController::class, 'changePassword'])->middleware('throttle:sensitive')->name('password.change');
         Route::post('/logout', [AdminAuthController::class, 'logout'])->name('logout');
@@ -45,10 +42,10 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
 
 /*
 |--------------------------------------------------------------------------
-| System Admin Business APIs (/api/v1/admin/*)
+| Admin Business APIs (/api/v1/admin/*)
 |--------------------------------------------------------------------------
 */
-Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throttle:api'])->group(function (): void {
+Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api'])->group(function (): void {
     Route::get('/dashboard', [CompatAdminDashboardController::class, 'index'])->name('dashboard');
 
     // The Super Admin's own notification inbox, behind their bell.
@@ -185,81 +182,5 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:system-admin', 'throt
         Route::post('/socials', [AdminSettingsController::class, 'addSocial'])->name('socials.store');
         Route::put('/socials/{index}', [AdminSettingsController::class, 'updateSocial'])->whereNumber('index')->name('socials.update');
         Route::delete('/socials/{index}', [AdminSettingsController::class, 'removeSocial'])->whereNumber('index')->name('socials.destroy');
-    });
-
-    /*
-    |--------------------------------------------------------------------------
-    | Database Backup & Restore (/api/v1/admin/database-backups)
-    |--------------------------------------------------------------------------
-    */
-    Route::prefix('database-backups')->name('database_backups.')->group(function (): void {
-        Route::get('/', [DatabaseBackupController::class, 'index'])
-            ->middleware('permission:database_backups.view')
-            ->name('index');
-
-        Route::post('/', [DatabaseBackupController::class, 'store'])
-            ->middleware(['permission:database_backups.create', 'throttle:resource-creation'])
-            ->name('store');
-
-        Route::post('/upload', [DatabaseBackupController::class, 'upload'])
-            ->middleware(['permission:database_backups.create', 'throttle:resource-creation'])
-            ->name('upload');
-
-        Route::post('/restore-upload', [DatabaseBackupController::class, 'restoreUploaded'])
-            ->middleware(['permission:database_backups.create', 'permission:database_backups.restore', 'throttle:sensitive'])
-            ->name('restore_upload');
-
-        Route::get('/monitoring', [DatabaseBackupController::class, 'monitoring'])
-            ->middleware('permission:database_backups.view')
-            ->name('monitoring');
-
-        Route::get('/operations', [DatabaseBackupLogController::class, 'restores'])
-            ->middleware('permission:database_backups.view')
-            ->name('operations.index');
-
-        Route::get('/operations/{restoreLog}', [DatabaseBackupLogController::class, 'showRestore'])
-            ->middleware('permission:database_backups.view')
-            ->whereNumber('restoreLog')
-            ->name('operations.show');
-
-        Route::get('/audit-logs', [DatabaseBackupLogController::class, 'auditLogs'])
-            ->middleware('permission:database_backups.view')
-            ->name('audit_logs');
-
-        Route::get('/{backup}', [DatabaseBackupController::class, 'show'])
-            ->middleware('permission:database_backups.view')
-            ->whereNumber('backup')
-            ->name('show');
-
-        Route::get('/{backup}/download', [DatabaseBackupController::class, 'download'])
-            ->middleware(['permission:database_backups.view', 'throttle:sensitive'])
-            ->whereNumber('backup')
-            ->name('download');
-
-        Route::post('/{backup}/restore', [DatabaseBackupController::class, 'restore'])
-            ->middleware(['permission:database_backups.restore', 'throttle:sensitive'])
-            ->whereNumber('backup')
-            ->name('restore');
-
-        Route::delete('/{backup}', [DatabaseBackupController::class, 'destroy'])
-            ->middleware('permission:database_backups.delete')
-            ->whereNumber('backup')
-            ->name('destroy');
-    });
-
-    Route::prefix('backup-schedules')->name('database_backups.schedules.')->group(function (): void {
-        Route::get('/', [DatabaseBackupScheduleController::class, 'index'])
-            ->middleware('permission:database_backups.manage_schedule')
-            ->name('index');
-
-        Route::patch('/{schedule}', [DatabaseBackupScheduleController::class, 'update'])
-            ->middleware('permission:database_backups.manage_schedule')
-            ->whereNumber('schedule')
-            ->name('update');
-
-        Route::post('/{schedule}/run', [DatabaseBackupScheduleController::class, 'run'])
-            ->middleware(['permission:database_backups.create', 'throttle:resource-creation'])
-            ->whereNumber('schedule')
-            ->name('run');
     });
 });

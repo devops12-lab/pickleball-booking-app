@@ -13,7 +13,7 @@ return [
     |
     */
 
-    'enabled' => (bool) env('DATA_MODEL_DOCS_ENABLED', true),
+    'enabled' => (bool) env('DATA_MODEL_DOCS_ENABLED', env('APP_ENV', 'production') !== 'production'),
 
     'path' => 'docs-data-model',
 

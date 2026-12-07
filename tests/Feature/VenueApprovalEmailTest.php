@@ -72,7 +72,7 @@ beforeEach(function (): void {
     TenantUser::create([
         'tenant_id' => $this->venue->id,
         'user_id' => $this->admin->id,
-        'role_id' => Role::where('name', 'system_admin')->firstOrFail()->id,
+        'role_id' => Role::where('name', 'admin')->firstOrFail()->id,
         'status' => 'active',
     ]);
 });

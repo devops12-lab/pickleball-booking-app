@@ -104,7 +104,7 @@ function useTemporaryFileDatabase(): string
 }
 
 /**
- * Create a system administrator with platform-admin tenant link.
+ * Create a platform Admin (`admin`) with platform-admin tenant link.
  *
  * Requires RolesAndPermissionsSeeder and PlatformAdminSeeder to be run first.
  */
@@ -125,7 +125,7 @@ function createSystemAdmin(string $email = 'admin@courtflex.test', string $name 
         ['current_rating' => 1500.00]
     );
 
-    $adminRole = Role::where('name', 'system_admin')->firstOrFail();
+    $adminRole = Role::where('name', 'admin')->firstOrFail();
     $systemTenant = Tenant::where('slug', 'platform-admin')->firstOrFail();
 
     TenantUser::firstOrCreate(
@@ -143,10 +143,42 @@ function createSystemAdmin(string $email = 'admin@courtflex.test', string $name 
 }
 
 /**
- * Resolve or create the system administrator for database backup tests.
+ * Create a System Admin (`sysadmin`) with platform-admin tenant link.
+ */
+function createSysadmin(string $email = 'sysadmin@courtflex.test', string $name = 'CourtFlex System Admin'): User
+{
+    $sysadmin = User::firstOrCreate(
+        ['email' => $email],
+        [
+            'name' => $name,
+            'password' => Hash::make('Password123!'),
+            'account_status' => 'active',
+            'email_verified_at' => now(),
+        ]
+    );
+
+    $sysadminRole = Role::where('name', 'sysadmin')->firstOrFail();
+    $systemTenant = Tenant::where('slug', 'platform-admin')->firstOrFail();
+
+    TenantUser::firstOrCreate(
+        [
+            'tenant_id' => $systemTenant->id,
+            'user_id' => $sysadmin->id,
+        ],
+        [
+            'role_id' => $sysadminRole->id,
+            'status' => 'active',
+        ]
+    );
+
+    return $sysadmin;
+}
+
+/**
+ * Resolve or create the System Admin (`sysadmin`) for database backup tests.
  */
 function databaseBackupAdmin(): User
 {
-    return User::query()->where('email', 'admin@courtflex.test')->first()
-        ?? createSystemAdmin();
+    return User::query()->where('email', 'sysadmin@courtflex.test')->first()
+        ?? createSysadmin();
 }

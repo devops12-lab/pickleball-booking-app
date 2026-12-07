@@ -180,7 +180,7 @@ test('changing a schedule timezone moves its next run', function (): void {
     $daily = DatabaseBackupSchedule::query()->where('frequency', 'daily')->firstOrFail();
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$daily->id, [
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$daily->id, [
             'execution_time' => '09:00',
             'timezone' => 'Asia/Manila',
         ])
@@ -232,7 +232,7 @@ test('an administrator can update a schedule', function (): void {
     $schedule = DatabaseBackupSchedule::query()->where('frequency', 'weekly')->firstOrFail();
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$schedule->id, [
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$schedule->id, [
             'execution_time' => '05:45',
             'day_of_week' => 'Friday',
             'is_enabled' => false,
@@ -253,24 +253,24 @@ test('an invalid schedule update is rejected', function (): void {
     $schedule = DatabaseBackupSchedule::query()->where('frequency', 'weekly')->firstOrFail();
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$schedule->id, ['execution_time' => '25:99'])
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$schedule->id, ['execution_time' => '25:99'])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('execution_time');
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$schedule->id, ['day_of_week' => 9])
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$schedule->id, ['day_of_week' => 9])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('day_of_week');
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$schedule->id, ['retention_count' => 0])
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$schedule->id, ['retention_count' => 0])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('retention_count');
 
     $yearly = DatabaseBackupSchedule::query()->where('frequency', 'yearly')->firstOrFail();
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$yearly->id, ['month_of_year' => 13])
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$yearly->id, ['month_of_year' => 13])
         ->assertUnprocessable()
         ->assertJsonValidationErrors('month_of_year');
 });
@@ -281,7 +281,7 @@ test('an administrator can update the yearly schedule month and day', function (
     $yearly = DatabaseBackupSchedule::query()->where('frequency', 'yearly')->firstOrFail();
 
     $this->actingAs($this->admin)
-        ->patchJson('/api/v1/admin/backup-schedules/'.$yearly->id, [
+        ->patchJson('/api/v1/sysadmin/backup-schedules/'.$yearly->id, [
             'month_of_year' => 'June',
             'day_of_month' => 15,
             'execution_time' => '02:00',

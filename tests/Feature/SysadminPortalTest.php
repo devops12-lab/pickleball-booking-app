@@ -51,7 +51,7 @@ describe('System Operations Administrator (sysadmin) Portal', function (): void 
 
         expect($sysadminMe['global_roles'])->toBe(['sysadmin'])
             ->and($sysadminMe['needs_onboarding'])->toBeFalse()
-            ->and($superAdminMe['global_roles'])->toBe(['super_admin']);
+            ->and($superAdminMe['global_roles'])->toBe(['admin']);
     });
 
     test('sysadmin health and logs endpoints return structured observability data', function (): void {

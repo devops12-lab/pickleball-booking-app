@@ -19,10 +19,11 @@ class TokenManagementService
      * @var array<string, list<string>>
      */
     private const ROLE_ABILITIES = [
-        'system_admin' => ['*'],
-        'owner' => ['owner:*', 'staff:*', 'bookings:*', 'payments:*', 'courts:*', 'reports:*'],
+        'admin' => ['admin:*'],
+        'sysadmin' => ['sysadmin:*'],
+        'owner' => ['owner:*', 'bookings:*', 'payments:*', 'courts:*', 'reports:*'],
         'staff' => ['staff:*', 'bookings:*', 'payments:verify', 'courts:read'],
-        'club_manager' => ['clubs:*', 'tournaments:*', 'matches:*'],
+        'organizer' => ['clubs:*', 'tournaments:*', 'matches:*'],
         'player' => ['player:*', 'bookings:create', 'bookings:read', 'clubs:join'],
     ];
 

@@ -26,7 +26,8 @@ class UserResource extends JsonResource
             'avatar' => $this->avatar,
             'account_status' => $this->account_status,
             'email_verified' => $this->email_verified_at !== null,
-            'is_system_admin' => $this->isSystemAdmin(),
+            'is_admin' => $this->isAdmin(),
+            'is_sysadmin' => $this->isSysadmin(),
             'tenant_memberships' => $tenantUsers->map(function ($tu) {
                 return [
                     'tenant_id' => $tu->tenant_id,
@@ -34,6 +35,7 @@ class UserResource extends JsonResource
                     'tenant_slug' => $tu->tenant?->slug,
                     'role' => $tu->role?->name,
                     'role_label' => $tu->role?->label,
+                    'staff_role' => $tu->staff_role,
                     'status' => $tu->status,
                 ];
             }),

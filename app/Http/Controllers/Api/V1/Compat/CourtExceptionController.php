@@ -40,7 +40,7 @@ class CourtExceptionController extends Controller
 
     public function store(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
@@ -75,7 +75,7 @@ class CourtExceptionController extends Controller
 
     public function destroy(Tenant $club, CourtBlockedSchedule $exception): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 

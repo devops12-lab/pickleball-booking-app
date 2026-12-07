@@ -40,13 +40,13 @@ class OrganizerAuthController extends Controller
         $user = $this->authService->attempt(
             email: $validated['email'],
             password: $validated['password'],
-            role: 'club_manager',
+            role: 'organizer',
             tenantId: $tenantId
         );
 
         $authResponse = $this->authService->buildAuthResponse(
             user: $user,
-            activeRole: 'club_manager',
+            activeRole: 'organizer',
             tenantId: $tenantId,
             message: 'Organizer authentication successful.'
         );
@@ -66,13 +66,13 @@ class OrganizerAuthController extends Controller
 
         $user = $this->googleAuthService->authenticate(
             idToken: $validated['id_token'],
-            role: 'club_manager',
+            role: 'organizer',
             extraData: $validated
         );
 
         $authResponse = $this->authService->buildAuthResponse(
             user: $user,
-            activeRole: 'club_manager',
+            activeRole: 'organizer',
             tenantId: $validated['tenant_id'] ?? null,
             message: 'Organizer Google authentication successful.'
         );
@@ -118,7 +118,7 @@ class OrganizerAuthController extends Controller
                     'email' => $user->email,
                     'avatar' => $user->avatar,
                     'available_roles' => $user->getAvailableRoles(),
-                    'active_role' => 'club_manager',
+                    'active_role' => 'organizer',
                 ],
                 'managed_clubs' => $user->clubMemberships()->with('club')->whereIn('role', ['manager', 'organizer'])->get(),
             ],

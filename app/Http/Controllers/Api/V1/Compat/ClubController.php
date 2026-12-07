@@ -32,7 +32,7 @@ class ClubController extends Controller
 
     public function update(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 

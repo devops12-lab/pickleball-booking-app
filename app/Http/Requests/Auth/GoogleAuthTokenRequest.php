@@ -26,6 +26,8 @@ class GoogleAuthTokenRequest extends FormRequest
         return [
             'id_token' => ['required_without:credential', 'string'],
             'credential' => ['required_without:id_token', 'string'],
+            'intent' => ['nullable', 'string', 'in:login,register'],
+            'role' => ['nullable', 'string', 'in:player,owner,organizer'],
             'business_name' => ['nullable', 'string', 'max:255'],
             'business_phone' => ['nullable', 'string', 'max:30'],
             'address' => ['nullable', 'string', 'max:255'],

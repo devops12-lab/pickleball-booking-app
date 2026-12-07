@@ -485,7 +485,7 @@ class CompetitionView
             return false;
         }
 
-        if ($user->isSystemAdmin() || (int) $tournament->organizer_id === $viewerId) {
+        if ((int) $tournament->organizer_id === $viewerId) {
             return true;
         }
 
@@ -508,7 +508,7 @@ class CompetitionView
             ->where('tenant_users.tenant_id', $tenantId)
             ->where('tenant_users.user_id', $viewerId)
             ->where('tenant_users.status', 'active')
-            ->whereIn('roles.name', ['owner', 'club_manager', 'staff'])
+            ->whereIn('roles.name', ['owner', 'staff'])
             ->exists();
     }
 
@@ -521,19 +521,17 @@ class CompetitionView
      */
     public static function hostOptions(User $user): array
     {
-        $all = $user->isSystemAdmin();
-
         $venues = Tenant::query()
             ->with(['venueProfile', 'subscription'])
             ->where('slug', '!=', 'platform-admin')
             ->where('status', 'active')
             ->get()
-            ->filter(function (Tenant $tenant) use ($all, $user): bool {
+            ->filter(function (Tenant $tenant) use ($user): bool {
                 $club = Contract::club($tenant);
 
                 return $club['status'] === 'active'
                     && ! $club['read_only']
-                    && ($all || self::canManageVenue((int) $tenant->id, (int) $user->id));
+                    && self::canManageVenue((int) $tenant->id, (int) $user->id);
             })
             ->map(fn (Tenant $tenant): array => [
                 'type' => 'venue',
@@ -545,7 +543,7 @@ class CompetitionView
         $communities = Club::query()
             ->where('status', 'active')
             ->get()
-            ->filter(fn (Club $club): bool => $all || CommunityView::canManageCommunity($club, (int) $user->id))
+            ->filter(fn (Club $club): bool => $user->isOrganizer() && CommunityView::canManageCommunity($club, (int) $user->id))
             ->map(fn (Club $club): array => [
                 'type' => 'community',
                 'id' => (string) $club->id,

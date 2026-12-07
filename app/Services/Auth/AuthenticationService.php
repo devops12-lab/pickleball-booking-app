@@ -112,18 +112,6 @@ class AuthenticationService
      */
     protected function getEffectivePermissions(User $user, string $activeRole, ?int $tenantId = null): array
     {
-        if ($user->isSystemAdmin()) {
-            return ['*'];
-        }
-
-        return $user->tenantUsers()
-            ->when($tenantId !== null, fn ($q) => $q->where('tenant_id', $tenantId))
-            ->with('role.permissions')
-            ->get()
-            ->flatMap(fn ($tu) => $tu->role?->permissions ?? collect())
-            ->pluck('name')
-            ->unique()
-            ->values()
-            ->all();
+        return $user->getPermissions($tenantId);
     }
 }

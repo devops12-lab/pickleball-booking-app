@@ -125,20 +125,17 @@ class OrganizerMoneyController extends Controller
             return false;
         }
 
-        if (in_array('super_admin', $user->getAvailableRoles(), true)) {
-            return true;
-        }
-
         if ($type === 'community') {
             $club = Club::query()->find($id);
 
-            return $club !== null && CommunityView::canManageCommunity($club, (int) $user->id);
+            return $club !== null && $user->isOrganizer() && CommunityView::canManageCommunity($club, (int) $user->id);
         }
 
         return TenantUser::query()
             ->where('tenant_id', $id)
             ->where('user_id', $user->id)
             ->where('status', 'active')
+            ->whereHas('role', fn ($query) => $query->where('name', 'owner'))
             ->exists();
     }
 

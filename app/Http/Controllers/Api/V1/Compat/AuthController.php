@@ -3,17 +3,27 @@
 namespace App\Http\Controllers\Api\V1\Compat;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Auth\GoogleAuthTokenRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\OrganizerApplication;
 use App\Models\User;
+use App\Models\UserAuthProvider;
 use App\Models\UserSuspension;
 use App\Services\AuditLogService;
+use App\Services\Auth\AccountProvisioningService;
+use App\Services\Auth\GoogleAuthenticationService;
 use App\Support\Compat\MePayload;
 use App\Support\Compat\PlatformView;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
+use Laravel\Socialite\Facades\Socialite;
 use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 /**
  * Session-based auth shaped like the contract the CourtFlex SPA already speaks
@@ -25,7 +35,11 @@ class AuthController extends Controller
 {
     use ApiResponse;
 
-    public function __construct(private readonly AuditLogService $auditLogs) {}
+    public function __construct(
+        private readonly AuditLogService $auditLogs,
+        private readonly GoogleAuthenticationService $googleAuth,
+        private readonly AccountProvisioningService $provisioning,
+    ) {}
 
     public function login(Request $request): JsonResponse
     {
@@ -149,8 +163,8 @@ class AuthController extends Controller
      */
     private function sessionRole(array $me): string
     {
-        if (in_array('super_admin', $me['global_roles'] ?? [], true)) {
-            return 'system_admin';
+        if (in_array('admin', $me['global_roles'] ?? [], true)) {
+            return 'admin';
         }
 
         if (in_array('sysadmin', $me['global_roles'] ?? [], true)) {
@@ -158,7 +172,7 @@ class AuthController extends Controller
         }
 
         if (($me['is_organizer'] ?? false) === true) {
-            return 'club_manager';
+            return 'organizer';
         }
 
         $memberships = is_array($me['memberships'] ?? null) ? $me['memberships'] : [];
@@ -171,11 +185,371 @@ class AuthController extends Controller
             return 'owner';
         }
 
-        if (in_array('manager', $roles, true)) {
-            return 'club_manager';
+        if (in_array('organizer', $roles, true)) {
+            return 'organizer';
         }
 
         return $roles === [] ? 'player' : 'staff';
+    }
+
+    /**
+     * Authenticate or register via Google Identity Services ID token (SPA session).
+     */
+    public function google(GoogleAuthTokenRequest $request): JsonResponse
+    {
+        if (! config('services.google.enabled', false)) {
+            return $this->errorResponse(
+                message: 'Google sign-in is currently disabled.',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        try {
+            $googleUser = $this->googleAuth->verifyIdToken((string) $request->validated('id_token'));
+        } catch (InvalidArgumentException $e) {
+            return $this->errorResponse(
+                message: $e->getMessage(),
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $role = $this->normalizeGoogleRole($request->input('role'));
+        $intent = $this->normalizeGoogleIntent($request->input('intent'));
+
+        return $this->completeGoogleLogin($request, $googleUser, $role, $intent);
+    }
+
+    /**
+     * Redirect (or return the redirect URL) to Google's OAuth 2.0 consent screen via Socialite.
+     */
+    public function googleRedirect(Request $request): JsonResponse|RedirectResponse
+    {
+        if (! config('services.google.enabled', false)) {
+            return $this->errorResponse(
+                message: 'Google sign-in is currently disabled.',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $role = $this->normalizeGoogleRole($request->query('role'));
+        $intent = $request->query('intent') === 'register' ? 'register' : 'login';
+        $state = base64_encode((string) json_encode(['role' => $role, 'intent' => $intent]));
+
+        $redirect = Socialite::driver('google')
+            ->stateless()
+            ->scopes(['openid', 'profile', 'email'])
+            ->with(['state' => $state])
+            ->redirect();
+
+        if ($request->expectsJson()) {
+            return $this->successResponse(
+                data: ['redirect_url' => $redirect->getTargetUrl()],
+                message: 'Google OAuth redirect URL generated.',
+            );
+        }
+
+        return $redirect;
+    }
+
+    /**
+     * Handle Google OAuth 2.0 callback via Socialite.
+     */
+    public function googleCallback(Request $request): JsonResponse|RedirectResponse
+    {
+        $frontendUrl = rtrim((string) config('app.frontend_url', config('app.url', '')), '/');
+
+        if (! config('services.google.enabled', false)) {
+            if ($request->expectsJson()) {
+                return $this->errorResponse(
+                    message: 'Google sign-in is currently disabled.',
+                    code: Response::HTTP_FORBIDDEN,
+                );
+            }
+
+            return redirect()->away($frontendUrl.'/login?error=google_disabled');
+        }
+
+        $stateRaw = $request->query('state');
+        $state = is_string($stateRaw) ? json_decode((string) base64_decode($stateRaw, true), true) : null;
+        $role = $this->normalizeGoogleRole(is_array($state) ? ($state['role'] ?? null) : null);
+        $intent = $this->normalizeGoogleIntent(is_array($state) ? ($state['intent'] ?? null) : null);
+        $originPath = $this->googleOriginPath($intent, $role);
+
+        if ($request->filled('error')) {
+            if ($request->expectsJson()) {
+                return $this->errorResponse(
+                    message: 'Google sign-in was cancelled or denied.',
+                    code: Response::HTTP_FORBIDDEN,
+                );
+            }
+
+            return redirect()->away($frontendUrl.$originPath.'?error=google_denied');
+        }
+
+        try {
+            $socialiteUser = Socialite::driver('google')->stateless()->user();
+        } catch (Throwable) {
+            if ($request->expectsJson()) {
+                return $this->errorResponse(
+                    message: 'Unable to authenticate with Google. Please try again.',
+                    code: Response::HTTP_UNAUTHORIZED,
+                );
+            }
+
+            return redirect()->away($frontendUrl.$originPath.'?error=google_failed');
+        }
+
+        $email = strtolower(trim((string) $socialiteUser->getEmail()));
+        $raw = is_array($socialiteUser->user ?? null) ? $socialiteUser->user : [];
+        $emailVerified = ! array_key_exists('email_verified', $raw) || (bool) $raw['email_verified'];
+
+        $googleUser = [
+            'id' => (string) $socialiteUser->getId(),
+            'email' => $email,
+            'name' => (string) ($socialiteUser->getName() ?: $socialiteUser->getNickname() ?: 'Google User'),
+            'avatar' => $socialiteUser->getAvatar(),
+            'email_verified' => $emailVerified,
+        ];
+
+        $response = $this->completeGoogleLogin($request, $googleUser, $role, $intent);
+
+        if (! $request->expectsJson()) {
+            if ($response->getStatusCode() === Response::HTTP_ACCEPTED && $role === 'organizer') {
+                return redirect()->away($frontendUrl.'/join/organizer?google_status=pending');
+            }
+
+            if ($response->getStatusCode() >= 400) {
+                $payload = $response->getData(true);
+                $errorCode = is_array($payload) && is_string($payload['errors']['code'][0] ?? null)
+                    ? $payload['errors']['code'][0]
+                    : 'google_unauthorized';
+
+                return redirect()->away($frontendUrl.$originPath.'?error='.$errorCode);
+            }
+
+            if ($role === 'owner' && ($request->user()?->tenantUsers()->count() ?? 0) === 0) {
+                return redirect()->away($frontendUrl.'/join/owner?google=1');
+            }
+
+            return redirect()->away($frontendUrl.'/login');
+        }
+
+        return $response;
+    }
+
+    private function normalizeGoogleRole(mixed $role): string
+    {
+        return in_array($role, ['player', 'owner', 'organizer'], true) ? (string) $role : 'player';
+    }
+
+    private function normalizeGoogleIntent(mixed $intent): string
+    {
+        return $intent === 'register' ? 'register' : 'login';
+    }
+
+    private function googleOriginPath(string $intent, string $role): string
+    {
+        if ($intent !== 'register') {
+            return '/login';
+        }
+
+        return match ($role) {
+            'owner' => '/join/owner',
+            'organizer' => '/join/organizer',
+            default => '/register',
+        };
+    }
+
+    /**
+     * Resolve or provision the account from verified Google identity claims,
+     * enforce login/register existence rules and account/role restrictions,
+     * and start a Sanctum SPA web session.
+     *
+     * @param  array{id: string, email: string, name: string, avatar: ?string, email_verified: bool}  $googleUser
+     */
+    private function completeGoogleLogin(Request $request, array $googleUser, string $role = 'player', string $intent = 'login'): JsonResponse
+    {
+        if ($googleUser['email'] === '' || ! $googleUser['email_verified']) {
+            return $this->errorResponse(
+                message: 'Your Google account email must be verified to sign in.',
+                errors: ['code' => ['google_unverified_email']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $provider = UserAuthProvider::query()
+            ->where('provider', 'google')
+            ->where('provider_user_id', $googleUser['id'])
+            ->first();
+
+        $user = $provider?->user ?? User::query()->where('email', $googleUser['email'])->first();
+
+        // Strict existence checks by intent:
+        // - Login requires an already-registered account.
+        // - Register rejects an email / Google account that already exists.
+        if ($intent === 'login' && $user === null) {
+            $this->auditLogs->log(
+                action: 'auth.google_not_registered',
+                oldValues: ['email' => $googleUser['email']],
+            );
+
+            return $this->errorResponse(
+                message: 'This Google account is not yet registered. Please register first.',
+                errors: ['code' => ['google_not_registered']],
+                code: Response::HTTP_NOT_FOUND,
+            );
+        }
+
+        if ($intent === 'register' && $user !== null) {
+            $this->auditLogs->log(
+                action: 'auth.google_already_exists',
+                user: $user,
+                oldValues: ['email' => $googleUser['email']],
+            );
+
+            return $this->errorResponse(
+                message: 'This email is already registered. Please sign in instead.',
+                errors: ['code' => ['google_already_exists']],
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        if ($user !== null) {
+            // Admin and System Admin accounts are strictly email & password only.
+            if ($user->isAdmin() || $user->isSysadmin()) {
+                $this->auditLogs->log(
+                    action: 'auth.google_denied_admin',
+                    user: $user,
+                );
+
+                return $this->errorResponse(
+                    message: 'Admin and System Admin accounts must sign in with email and password.',
+                    errors: ['code' => ['google_admin_blocked']],
+                    code: Response::HTTP_FORBIDDEN,
+                );
+            }
+
+            if ($user->organizer_status !== null && $user->organizer_status !== 'approved') {
+                return $this->errorResponse(
+                    message: 'Your organizer account is waiting for approval. '.PlatformView::supportLine(),
+                    errors: ['code' => ['google_pending_approval']],
+                    code: Response::HTTP_FORBIDDEN,
+                );
+            }
+
+            if (! $user->isActive()) {
+                $suspension = UserSuspension::query()
+                    ->where('user_id', $user->id)
+                    ->whereNull('lifted_at')
+                    ->latest('id')
+                    ->first();
+
+                $message = 'This account is suspended.';
+                if ($suspension !== null) {
+                    $message .= ' Reason: '.$suspension->reason;
+                }
+
+                return $this->errorResponse(
+                    message: $message.' '.PlatformView::supportLine(),
+                    errors: ['code' => ['google_suspended']],
+                    code: Response::HTTP_FORBIDDEN,
+                );
+            }
+
+            if ($provider === null) {
+                UserAuthProvider::create([
+                    'user_id' => $user->id,
+                    'provider' => 'google',
+                    'provider_user_id' => $googleUser['id'],
+                    'provider_email' => $googleUser['email'],
+                    'avatar' => $googleUser['avatar'],
+                ]);
+            }
+
+            if ($user->email_verified_at === null) {
+                $user->update(['email_verified_at' => now()]);
+            }
+        } else {
+            if ($role === 'organizer') {
+                $user = User::create([
+                    'name' => $googleUser['name'],
+                    'email' => $googleUser['email'],
+                    'avatar' => $googleUser['avatar'],
+                    'password' => Hash::make(Str::random(32)),
+                    'account_status' => 'active',
+                    'email_verified_at' => now(),
+                    'organizer_status' => 'pending',
+                ]);
+
+                UserAuthProvider::create([
+                    'user_id' => $user->id,
+                    'provider' => 'google',
+                    'provider_user_id' => $googleUser['id'],
+                    'provider_email' => $googleUser['email'],
+                    'avatar' => $googleUser['avatar'],
+                ]);
+
+                OrganizerApplication::create([
+                    'user_id' => $user->id,
+                    'community_name' => $googleUser['name']."'s Club",
+                    'community_type' => 'club',
+                    'city' => 'Pending',
+                    'province' => 'Pending',
+                    'about' => 'Registered via Google.',
+                    'status' => 'pending',
+                ]);
+
+                return $this->successResponse(
+                    data: ['status' => 'pending', 'email' => $user->email],
+                    message: 'Organizer application submitted. Waiting for Admin approval.',
+                    code: Response::HTTP_ACCEPTED,
+                );
+            }
+
+            if ($role === 'owner') {
+                $user = User::create([
+                    'name' => $googleUser['name'],
+                    'email' => $googleUser['email'],
+                    'avatar' => $googleUser['avatar'],
+                    'password' => Hash::make(Str::random(32)),
+                    'account_status' => 'active',
+                    'email_verified_at' => now(),
+                ]);
+
+                UserAuthProvider::create([
+                    'user_id' => $user->id,
+                    'provider' => 'google',
+                    'provider_user_id' => $googleUser['id'],
+                    'provider_email' => $googleUser['email'],
+                    'avatar' => $googleUser['avatar'],
+                ]);
+            } else {
+                $user = $this->provisioning->provisionPlayer([
+                    'name' => $googleUser['name'],
+                    'email' => $googleUser['email'],
+                    'avatar' => $googleUser['avatar'],
+                ], $googleUser);
+            }
+        }
+
+        Auth::guard('web')->login($user);
+
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+        }
+
+        $me = MePayload::for($user);
+
+        $this->auditLogs->log(
+            action: 'auth.google.success',
+            user: $user,
+            newValues: ['role' => $this->sessionRole($me)],
+        );
+
+        return $this->successResponse(
+            data: $me,
+            message: 'Signed in with Google.',
+        );
     }
 
     public function logout(Request $request): JsonResponse

@@ -22,8 +22,8 @@ test('login rate limit blocks after exceeding allowed attempts and returns stand
         'account_status' => 'active',
     ]);
 
-    // Attempt login 5 times with wrong password
-    for ($i = 0; $i < 5; $i++) {
+    // Attempt login 10 times with wrong password
+    for ($i = 0; $i < 10; $i++) {
         $response = $this->postJson('/api/v1/players/auth/login', [
             'email' => 'throttled@courtflex.test',
             'password' => 'WrongPassword!',
@@ -31,7 +31,7 @@ test('login rate limit blocks after exceeding allowed attempts and returns stand
         expect($response->status())->toBe(401);
     }
 
-    // 6th attempt should be blocked by rate limiter with 429
+    // 11th attempt should be blocked by rate limiter with 429
     $blockedResponse = $this->postJson('/api/v1/players/auth/login', [
         'email' => 'throttled@courtflex.test',
         'password' => 'WrongPassword!',

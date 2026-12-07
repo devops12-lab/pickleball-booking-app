@@ -41,7 +41,7 @@ class PaymentMethodController extends Controller
 
     public function store(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
@@ -73,7 +73,7 @@ class PaymentMethodController extends Controller
 
     public function update(Request $request, Tenant $club, TenantPaymentMethod $paymentMethod): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 
@@ -109,7 +109,7 @@ class PaymentMethodController extends Controller
 
     public function destroy(Tenant $club, TenantPaymentMethod $paymentMethod): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessOwner($club)) {
             return $denied;
         }
 

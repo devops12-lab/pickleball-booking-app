@@ -8,15 +8,6 @@ use App\Models\User;
 
 class ClubPolicy
 {
-    public function before(User $user, string $ability): ?bool
-    {
-        if ($user->isSystemAdmin()) {
-            return true;
-        }
-
-        return null;
-    }
-
     public function view(User $user, Club $club): bool
     {
         if ($club->privacy === 'public') {
@@ -35,11 +26,7 @@ class ClubPolicy
 
     public function create(User $user): bool
     {
-        if (! $user->isActive()) {
-            return false;
-        }
-
-        return $user->isSystemAdmin() || $user->hasRole('club_manager');
+        return $user->isActive() && $user->isOrganizer();
     }
 
     public function update(User $user, Club $club): bool

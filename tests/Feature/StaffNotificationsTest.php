@@ -55,7 +55,7 @@ beforeEach(function (): void {
         'status' => 'active',
     ]);
 
-    $this->admin = databaseBackupAdmin();
+    $this->admin = createSystemAdmin();
 });
 
 test('venue staff receive an inbox row without a player profile', function (): void {

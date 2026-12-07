@@ -150,7 +150,7 @@ class NotificationService
         return User::query()
             ->whereHas('tenantUsers', function ($query): void {
                 $query->where('status', 'active')
-                    ->whereHas('role', fn ($role) => $role->where('name', 'system_admin'));
+                    ->whereHas('role', fn ($role) => $role->where('name', 'admin'));
             })
             ->when($exceptUserId !== null, fn ($query) => $query->whereKeyNot($exceptUserId))
             ->pluck('id')

@@ -26,7 +26,7 @@ beforeEach(function (): void {
     $this->ownerRole = Role::where('name', 'owner')->first();
     $this->staffRole = Role::where('name', 'staff')->first();
     $this->playerRole = Role::where('name', 'player')->first();
-    $this->clubManagerRole = Role::where('name', 'club_manager')->first();
+    $this->clubManagerRole = Role::where('name', 'organizer')->first();
 
     // Default tenant for tests
     $this->tenant = Tenant::create([
@@ -55,7 +55,7 @@ describe('System Admin Authentication', function (): void {
 
         $response->assertOk()
             ->assertJsonPath('success', true)
-            ->assertJsonPath('data.user.active_role', 'system_admin')
+            ->assertJsonPath('data.user.active_role', 'admin')
             ->assertJsonStructure([
                 'data' => [
                     'user' => ['id', 'name', 'email', 'active_role', 'available_roles'],
@@ -99,7 +99,7 @@ describe('System Admin Authentication', function (): void {
 
         $googleService = app(GoogleAuthenticationService::class);
 
-        expect(fn () => $googleService->authenticate('mock-id-token', 'system_admin'))
+        expect(fn () => $googleService->authenticate('mock-id-token', 'admin'))
             ->toThrow(AuthorizationException::class);
     });
 
@@ -116,7 +116,7 @@ describe('System Admin Authentication', function (): void {
 
         $meResponse->assertOk()
             ->assertJsonPath('data.user.email', 'admin@courtflex.test')
-            ->assertJsonPath('data.user.active_role', 'system_admin');
+            ->assertJsonPath('data.user.active_role', 'admin');
 
         $logoutResponse = $this->withHeader('Authorization', "Bearer {$token}")
             ->postJson('/api/v1/admin/auth/logout');
@@ -399,7 +399,7 @@ describe('Club Organizer Authentication', function (): void {
         ]);
 
         $response->assertOk()
-            ->assertJsonPath('data.user.active_role', 'club_manager');
+            ->assertJsonPath('data.user.active_role', 'organizer');
     });
 
     test('unassigned user cannot login via organizer Google endpoint', function (): void {

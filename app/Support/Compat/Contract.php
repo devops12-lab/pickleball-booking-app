@@ -955,14 +955,21 @@ class Contract
             return DB::table('club_members')
                 ->where('club_id', $session->organizer_id)
                 ->where('user_id', $viewerId)
-                ->whereIn('role', ['owner', 'admin'])
+                ->whereIn('role', ['owner', 'admin', 'manager', 'organizer'])
                 ->where('status', 'active')
                 ->exists();
         }
 
+        if ($session->organizer_type === 'personal') {
+            return false;
+        }
+
         return DB::table('tenant_users')
-            ->where('tenant_id', $session->tenant_id)
-            ->where('user_id', $viewerId)
+            ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
+            ->where('tenant_users.tenant_id', $session->tenant_id)
+            ->where('tenant_users.user_id', $viewerId)
+            ->where('tenant_users.status', 'active')
+            ->whereIn('roles.name', ['owner', 'staff'])
             ->exists();
     }
 

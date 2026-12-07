@@ -94,28 +94,38 @@ class RolesAndPermissionsSeeder extends Seeder
         }
 
         // Roles
-        $systemAdmin = Role::firstOrCreate(
-            ['name' => 'system_admin'],
-            ['label' => 'System Administrator', 'scope' => 'platform', 'description' => 'Platform-wide administrator with full control.']
-        );
-        $systemAdmin->permissions()->sync(collect($permissionModels)->pluck('id'));
-
-        $sysadmin = Role::firstOrCreate(
-            ['name' => 'sysadmin'],
-            ['label' => 'System Operations Administrator', 'scope' => 'platform', 'description' => 'Infrastructure administrator for system health, backups, logs, and runtime configuration.']
-        );
-        $sysadminPermissions = [
+        $sysadminExclusivePermissions = [
             'system_health.view',
             'system_logs.view',
             'system_config.view',
             'system_config.manage',
             'system_ops.manage',
-            'audit_logs.view',
             'database_backups.view',
             'database_backups.create',
             'database_backups.delete',
             'database_backups.restore',
             'database_backups.manage_schedule',
+        ];
+
+        $admin = Role::firstOrCreate(
+            ['name' => 'admin'],
+            ['label' => 'Admin', 'scope' => 'platform', 'description' => 'Platform business administrator managing venues, users, billing, and moderation.']
+        );
+        $admin->update(['label' => 'Admin']);
+        $admin->permissions()->sync(
+            collect($permissionModels)
+                ->except($sysadminExclusivePermissions)
+                ->pluck('id')
+        );
+
+        $sysadmin = Role::firstOrCreate(
+            ['name' => 'sysadmin'],
+            ['label' => 'System Admin', 'scope' => 'platform', 'description' => 'System administrator for infrastructure health, backups, logs, and runtime configuration.']
+        );
+        $sysadmin->update(['label' => 'System Admin']);
+        $sysadminPermissions = [
+            ...$sysadminExclusivePermissions,
+            'audit_logs.view',
         ];
         $sysadmin->permissions()->sync(
             collect($sysadminPermissions)->map(fn (string $slug) => $permissionModels[$slug]->id ?? null)->filter()
@@ -123,14 +133,14 @@ class RolesAndPermissionsSeeder extends Seeder
 
         $owner = Role::firstOrCreate(
             ['name' => 'owner'],
-            ['label' => 'Facility Owner', 'scope' => 'tenant', 'description' => 'Facility administrator managing courts, staff, and operations.']
+            ['label' => 'Owner', 'scope' => 'tenant', 'description' => 'Facility owner managing courts, staff, pricing, and venue operations.']
         );
+        $owner->update(['label' => 'Owner']);
         $ownerPermissions = [
             'tenants.view', 'tenants.update', 'staff.manage', 'staff.view',
             'facilities.manage', 'facilities.view', 'courts.create', 'courts.update', 'courts.delete', 'courts.view',
             'bookings.create', 'bookings.view', 'bookings.manage', 'bookings.cancel',
             'payments.view', 'payments.verify', 'payments.refund',
-            'clubs.create', 'clubs.manage', 'clubs.view',
             'open_play.create', 'open_play.manage',
             'tournaments.create', 'tournaments.manage',
             'scores.submit', 'scores.verify',
@@ -143,8 +153,9 @@ class RolesAndPermissionsSeeder extends Seeder
 
         $staff = Role::firstOrCreate(
             ['name' => 'staff'],
-            ['label' => 'Facility Staff', 'scope' => 'tenant', 'description' => 'Operations staff managing bookings, check-ins, and court facilitation.']
+            ['label' => 'Staff', 'scope' => 'tenant', 'description' => 'Venue staff (manager, frontdesk, scorer) handling day-to-day bookings, check-ins, and scoring.']
         );
+        $staff->update(['label' => 'Staff']);
         $staffPermissions = [
             'courts.view', 'bookings.view', 'bookings.manage',
             'payments.view', 'payments.verify',
@@ -156,8 +167,9 @@ class RolesAndPermissionsSeeder extends Seeder
 
         $player = Role::firstOrCreate(
             ['name' => 'player'],
-            ['label' => 'Player', 'scope' => 'platform', 'description' => 'Global user who can book courts, join clubs, and play tournaments.']
+            ['label' => 'Player', 'scope' => 'platform', 'description' => 'Global player who can book courts, join clubs, and participate in events.']
         );
+        $player->update(['label' => 'Player']);
         $playerPermissions = [
             'facilities.view', 'courts.view',
             'bookings.create', 'bookings.view', 'bookings.cancel',
@@ -168,15 +180,19 @@ class RolesAndPermissionsSeeder extends Seeder
             collect($playerPermissions)->map(fn ($slug) => $permissionModels[$slug]->id ?? null)->filter()
         );
 
-        $clubManager = Role::firstOrCreate(
-            ['name' => 'club_manager'],
-            ['label' => 'Club Manager / Organizer', 'scope' => 'tenant', 'description' => 'Delegated organizer managing club activities and matches.']
+        $organizer = Role::firstOrCreate(
+            ['name' => 'organizer'],
+            ['label' => 'Organizer', 'scope' => 'tenant', 'description' => 'Community and event organizer managing clubs, open play, and tournaments.']
         );
-        $clubManagerPermissions = [
-            'clubs.manage', 'tournaments.create', 'tournaments.manage', 'scores.submit',
+        $organizer->update(['label' => 'Organizer']);
+        $organizerPermissions = [
+            'clubs.create', 'clubs.manage', 'clubs.view',
+            'open_play.create', 'open_play.manage',
+            'tournaments.create', 'tournaments.manage',
+            'scores.submit', 'scores.verify',
         ];
-        $clubManager->permissions()->sync(
-            collect($clubManagerPermissions)->map(fn ($slug) => $permissionModels[$slug]->id ?? null)->filter()
+        $organizer->permissions()->sync(
+            collect($organizerPermissions)->map(fn ($slug) => $permissionModels[$slug]->id ?? null)->filter()
         );
     }
 }

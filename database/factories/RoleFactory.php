@@ -18,7 +18,7 @@ class RoleFactory extends Factory
     public function definition(): array
     {
         return [
-            'name' => fake()->unique()->randomElement(['owner', 'staff', 'player', 'club_manager']),
+            'name' => fake()->unique()->randomElement(['owner', 'staff', 'player', 'organizer']),
             'label' => fn (array $attributes) => str($attributes['name'])->replace('_', ' ')->title()->toString(),
             'scope' => 'tenant',
         ];

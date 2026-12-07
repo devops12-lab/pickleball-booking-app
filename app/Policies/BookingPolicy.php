@@ -7,15 +7,6 @@ use App\Models\User;
 
 class BookingPolicy
 {
-    public function before(User $user, string $ability): ?bool
-    {
-        if ($user->isSystemAdmin()) {
-            return true;
-        }
-
-        return null;
-    }
-
     public function view(User $user, Booking $booking): bool
     {
         if ($booking->user_id === $user->id) {

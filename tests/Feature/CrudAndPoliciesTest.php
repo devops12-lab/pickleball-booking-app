@@ -21,7 +21,7 @@ beforeEach(function (): void {
     $this->seed(PlatformAdminSeeder::class);
 
     $this->ownerRole = Role::where('name', 'owner')->first();
-    $this->clubManagerRole = Role::where('name', 'club_manager')->first();
+    $this->clubManagerRole = Role::where('name', 'organizer')->first();
 
     $this->tenant = Tenant::create([
         'name' => 'CRUD Tenant',
@@ -60,9 +60,24 @@ beforeEach(function (): void {
         'is_active' => true,
     ]);
 
+    $this->organizer = User::create([
+        'name' => 'Organizer Oscar',
+        'email' => 'oscar@metro.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'active',
+        'organizer_status' => 'approved',
+        'organizer_approved_at' => now(),
+    ]);
+    TenantUser::create([
+        'tenant_id' => $this->tenant->id,
+        'user_id' => $this->organizer->id,
+        'role_id' => $this->clubManagerRole->id,
+        'status' => 'active',
+    ]);
+
     $this->club = Club::create([
         'tenant_id' => $this->tenant->id,
-        'creator_id' => $this->owner->id,
+        'creator_id' => $this->organizer->id,
         'name' => 'Smashers Club',
         'slug' => 'smashers-club',
         'privacy' => 'public',
@@ -70,14 +85,14 @@ beforeEach(function (): void {
     ]);
     ClubMember::create([
         'club_id' => $this->club->id,
-        'user_id' => $this->owner->id,
+        'user_id' => $this->organizer->id,
         'role' => 'manager',
         'status' => 'active',
     ]);
 
     $this->tournament = Tournament::create([
         'tenant_id' => $this->tenant->id,
-        'organizer_id' => $this->owner->id,
+        'organizer_id' => $this->organizer->id,
         'name' => 'Spring Smash Open',
         'slug' => 'spring-smash-open',
         'format' => 'single_elimination',
@@ -116,7 +131,7 @@ test('owner can delete facility under own tenant', function (): void {
 });
 
 test('organizer can update club details', function (): void {
-    $token = $this->owner->createToken('organizer_token')->plainTextToken;
+    $token = $this->organizer->createToken('organizer_token')->plainTextToken;
 
     $response = $this->withHeaders([
         'Authorization' => "Bearer {$token}",
@@ -133,7 +148,7 @@ test('organizer can update club details', function (): void {
 });
 
 test('organizer can delete club they created', function (): void {
-    $token = $this->owner->createToken('organizer_token')->plainTextToken;
+    $token = $this->organizer->createToken('organizer_token')->plainTextToken;
 
     $response = $this->withHeaders([
         'Authorization' => "Bearer {$token}",
@@ -146,7 +161,7 @@ test('organizer can delete club they created', function (): void {
 });
 
 test('organizer can delete tournament they created', function (): void {
-    $token = $this->owner->createToken('organizer_token')->plainTextToken;
+    $token = $this->organizer->createToken('organizer_token')->plainTextToken;
 
     $response = $this->withHeaders([
         'Authorization' => "Bearer {$token}",

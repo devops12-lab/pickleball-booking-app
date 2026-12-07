@@ -3,13 +3,15 @@
 namespace App\Models;
 
 use App\Models\Traits\BelongsToTenant;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\MassPrunable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 class AuditLog extends Model
 {
-    use BelongsToTenant, HasFactory;
+    use BelongsToTenant, HasFactory, MassPrunable;
 
     protected $fillable = [
         'tenant_id',
@@ -35,5 +37,17 @@ class AuditLog extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /**
+     * Get the prunable model query for audit logs older than the retention window.
+     *
+     * @return Builder<self>
+     */
+    public function prunable(): Builder
+    {
+        $days = max(1, (int) config('audit.retention_days', 90));
+
+        return static::query()->where('created_at', '<=', now()->subDays($days));
     }
 }

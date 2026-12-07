@@ -203,6 +203,7 @@
                                 </tbody>
                             </table>
                         </div>
+                        <div class="pager" data-backups-pager hidden></div>
                     </div>
 
                     <div class="card mt-lg">
@@ -258,11 +259,7 @@
                             <span class="muted small" data-log-meta></span>
                         </div>
                         <div data-log-container class="table-wrap"></div>
-                        <div class="pager" data-log-pager hidden>
-                            <button type="button" class="btn btn-ghost btn-sm" data-log-prev>Previous</button>
-                            <span class="muted small mono" data-log-page-info></span>
-                            <button type="button" class="btn btn-ghost btn-sm" data-log-next>Next</button>
-                        </div>
+                        <div class="pager" data-log-pager hidden></div>
                     </div>
                 </section>
 
@@ -549,7 +546,10 @@
 
                     <div class="card mt-lg">
                         <div class="card-head">
-                            <h3>Failed Queue Jobs</h3>
+                            <div>
+                                <h3>Failed Queue Jobs</h3>
+                                <span class="muted small" data-failed-jobs-count></span>
+                            </div>
                             <div class="btn-row">
                                 <button type="button" class="btn btn-ghost btn-sm" data-action="retry-all-jobs">Retry All</button>
                                 <button type="button" class="btn btn-danger btn-sm" data-action="flush-jobs">Flush All</button>
@@ -571,6 +571,7 @@
                                 </tbody>
                             </table>
                         </div>
+                        <div class="pager" data-failed-jobs-pager hidden></div>
                     </div>
                 </section>
             </main>

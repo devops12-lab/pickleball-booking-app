@@ -7,6 +7,12 @@ const CSRF = document.querySelector('meta[name="csrf-token"]')?.getAttribute('co
 const VALID_TABS = ['health', 'logs', 'backups', 'config', 'ops'];
 const VALID_LOG_TYPES = ['audit', 'email', 'backups', 'application'];
 const VALID_CFG_SECTIONS = ['general', 'cors_session', 'backups', 'telegram', 'mail', 'storage_audit', 'infra'];
+const VALID_PER_PAGES = [10, 25, 50, 100];
+
+const getStoredPerPage = (key, fallback = 25) => {
+    const parsed = Number(localStorage.getItem(key));
+    return VALID_PER_PAGES.includes(parsed) ? parsed : fallback;
+};
 
 const initialHash = window.location.hash.replace('#', '');
 const storedTab = localStorage.getItem('sysadmin-active-tab');
@@ -19,6 +25,11 @@ let activeTab = VALID_TABS.includes(initialHash)
 let activeLogType = VALID_LOG_TYPES.includes(storedLogType) ? storedLogType : 'audit';
 let activeCfgSection = VALID_CFG_SECTIONS.includes(storedCfgSection) ? storedCfgSection : 'general';
 let activeLogPage = 1;
+let logPerPage = getStoredPerPage('sysadmin-log-per-page', 25);
+let backupPage = 1;
+let backupPerPage = getStoredPerPage('sysadmin-backup-per-page', 25);
+let failedJobsPage = 1;
+let failedJobsPerPage = getStoredPerPage('sysadmin-jobs-per-page', 25);
 let pendingRestoreId = null;
 let liveEnabled = true;
 let liveIntervalMs = 10000;
@@ -192,13 +203,25 @@ async function loadHealth() {
 
 async function loadBackups() {
     const [backupsRes, schedulesRes] = await Promise.all([
-        api('/database-backups?per_page=25'),
+        api(`/database-backups?page=${backupPage}&per_page=${backupPerPage}`),
         api('/backup-schedules'),
     ]);
 
     const rows = backupsRes.data || [];
+    const meta = backupsRes.meta || {
+        current_page: backupPage,
+        per_page: backupPerPage,
+        total: rows.length,
+        last_page: 1,
+    };
+
+    if (meta.last_page >= 1 && backupPage > meta.last_page) {
+        backupPage = meta.last_page;
+        return loadBackups();
+    }
+
     const countEl = document.querySelector('[data-backup-count]');
-    if (countEl) countEl.textContent = `${rows.length} snapshots`;
+    if (countEl) countEl.textContent = `${meta.total} snapshot${meta.total === 1 ? '' : 's'}`;
 
     const body = document.querySelector('[data-backups-body]');
     if (body) {
@@ -223,6 +246,20 @@ async function loadBackups() {
             `).join('');
     }
 
+    renderPaginationBar(document.querySelector('[data-backups-pager]'), meta, {
+        perPage: backupPerPage,
+        onPageChange: (page) => {
+            backupPage = page;
+            loadBackups().catch((e) => toast(e.message, 'error'));
+        },
+        onPerPageChange: (nextPerPage) => {
+            backupPerPage = nextPerPage;
+            backupPage = 1;
+            localStorage.setItem('sysadmin-backup-per-page', String(nextPerPage));
+            loadBackups().catch((e) => toast(e.message, 'error'));
+        },
+    });
+
     const schedBody = document.querySelector('[data-schedules-body]');
     const schedRows = schedulesRes.data || [];
     if (schedBody) {
@@ -245,19 +282,94 @@ async function loadBackups() {
     }
 }
 
-function renderPager(pagination) {
-    const pager = document.querySelector('[data-log-pager]');
-    const info = document.querySelector('[data-log-page-info]');
-    const prev = document.querySelector('[data-log-prev]');
-    const next = document.querySelector('[data-log-next]');
-    if (!pager || !pagination || pagination.last_page <= 1) {
-        if (pager) pager.hidden = true;
+function buildPageRange(current, last) {
+    if (last <= 7) {
+        return Array.from({ length: last }, (_, idx) => idx + 1);
+    }
+
+    const pages = [1];
+    const start = Math.max(2, current - 1);
+    const end = Math.min(last - 1, current + 1);
+
+    if (start > 2) pages.push('…');
+    for (let p = start; p <= end; p++) pages.push(p);
+    if (end < last - 1) pages.push('…');
+    pages.push(last);
+
+    return pages;
+}
+
+function renderPaginationBar(container, pagination, { perPage, onPageChange, onPerPageChange }) {
+    if (!container) return;
+    const total = Number(pagination?.total ?? 0);
+    const current = Math.max(1, Number(pagination?.current_page ?? 1));
+    const last = Math.max(1, Number(pagination?.last_page ?? 1));
+    const pageSize = Math.max(1, Number(pagination?.per_page ?? perPage ?? 25));
+
+    if (!pagination || total === 0) {
+        container.hidden = true;
+        container.innerHTML = '';
         return;
     }
-    pager.hidden = false;
-    if (info) info.textContent = `Page ${pagination.current_page} of ${pagination.last_page}`;
-    if (prev) prev.disabled = pagination.current_page <= 1;
-    if (next) next.disabled = pagination.current_page >= pagination.last_page;
+
+    const from = ((current - 1) * pageSize) + 1;
+    const to = Math.min(total, current * pageSize);
+    const range = buildPageRange(current, last);
+
+    container.hidden = false;
+    container.innerHTML = `
+        <div class="pager-summary mono">Showing <strong>${from}–${to}</strong> of <strong>${total}</strong></div>
+        <div class="pager-controls">
+            <label class="pager-per-page">
+                <span>Rows</span>
+                <select data-pager-size aria-label="Rows per page">
+                    ${VALID_PER_PAGES.map((n) => `<option value="${n}" ${n === pageSize ? 'selected' : ''}>${n}</option>`).join('')}
+                </select>
+            </label>
+            <nav class="pager-nav" aria-label="Pagination">
+                <button type="button" class="pager-btn" data-pager-go="1" ${current <= 1 ? 'disabled' : ''} title="First page" aria-label="First page">&laquo;</button>
+                <button type="button" class="pager-btn" data-pager-go="${current - 1}" ${current <= 1 ? 'disabled' : ''} title="Previous page" aria-label="Previous page">&lsaquo;</button>
+                ${range.map((item) => item === '…'
+                    ? '<span class="pager-ellipsis" aria-hidden="true">&hellip;</span>'
+                    : `<button type="button" class="pager-btn mono${item === current ? ' is-active' : ''}" data-pager-go="${item}" ${item === current ? 'aria-current="page" disabled' : ''}>${item}</button>`
+                ).join('')}
+                <button type="button" class="pager-btn" data-pager-go="${current + 1}" ${current >= last ? 'disabled' : ''} title="Next page" aria-label="Next page">&rsaquo;</button>
+                <button type="button" class="pager-btn" data-pager-go="${last}" ${current >= last ? 'disabled' : ''} title="Last page" aria-label="Last page">&raquo;</button>
+            </nav>
+        </div>
+    `;
+
+    container.querySelectorAll('[data-pager-go]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+            const target = Number(btn.dataset.pagerGo);
+            if (!Number.isNaN(target) && target >= 1 && target <= last && target !== current) {
+                onPageChange(target);
+            }
+        });
+    });
+
+    container.querySelector('[data-pager-size]')?.addEventListener('change', (e) => {
+        const nextSize = Number(e.currentTarget.value);
+        if (VALID_PER_PAGES.includes(nextSize) && nextSize !== pageSize) {
+            onPerPageChange(nextSize);
+        }
+    });
+}
+
+function renderPager(pagination) {
+    renderPaginationBar(document.querySelector('[data-log-pager]'), pagination, {
+        perPage: logPerPage,
+        onPageChange: (page) => {
+            activeLogPage = page;
+            loadLogs().catch((e) => toast(e.message, 'error'));
+        },
+        onPerPageChange: (nextPerPage) => {
+            logPerPage = nextPerPage;
+            activeLogPage = 1;
+            localStorage.setItem('sysadmin-log-per-page', String(nextPerPage));
+            loadLogs().catch((e) => toast(e.message, 'error'));
+        },
+    });
 }
 
 async function loadLogs() {
@@ -267,7 +379,10 @@ async function loadLogs() {
     if (levelSelect) levelSelect.hidden = activeLogType !== 'application';
 
     const params = new URLSearchParams();
-    if (activeLogType !== 'application') params.set('page', String(activeLogPage));
+    if (activeLogType !== 'application') {
+        params.set('page', String(activeLogPage));
+        params.set('per_page', String(logPerPage));
+    }
     if (activeLogType === 'audit' && search) params.set('search', search);
     if (activeLogType === 'email' && search) params.set('recipient', search);
     if (activeLogType === 'application' && level) params.set('level', level);
@@ -285,6 +400,15 @@ async function loadLogs() {
             ? `<p class="muted small">${esc(res.message || 'No log entries.')}</p>`
             : `<pre class="code-block mono">${esc(entries.join('\n'))}</pre>`;
         return;
+    }
+
+    const activePagination = activeLogType === 'backups'
+        ? res.data.audit_logs?.pagination
+        : res.data.pagination;
+
+    if (activePagination && activePagination.last_page >= 1 && activeLogPage > activePagination.last_page) {
+        activeLogPage = activePagination.last_page;
+        return loadLogs();
     }
 
     if (activeLogType === 'audit') {
@@ -399,8 +523,23 @@ async function loadConfig() {
 }
 
 async function loadFailedJobs() {
-    const res = await api('/ops/failed-jobs');
+    const res = await api(`/ops/failed-jobs?page=${failedJobsPage}&per_page=${failedJobsPerPage}`);
     const items = res.data.items || [];
+    const pagination = res.data.pagination || {
+        current_page: failedJobsPage,
+        per_page: failedJobsPerPage,
+        total: Number(res.data.total ?? items.length),
+        last_page: 1,
+    };
+
+    if (pagination.last_page >= 1 && failedJobsPage > pagination.last_page) {
+        failedJobsPage = pagination.last_page;
+        return loadFailedJobs();
+    }
+
+    const countEl = document.querySelector('[data-failed-jobs-count]');
+    if (countEl) countEl.textContent = `${pagination.total} failed job${pagination.total === 1 ? '' : 's'}`;
+
     const body = document.querySelector('[data-failed-jobs-body]');
     if (!body) return;
     body.innerHTML = items.length === 0
@@ -419,6 +558,20 @@ async function loadFailedJobs() {
                 </td>
             </tr>
         `).join('');
+
+    renderPaginationBar(document.querySelector('[data-failed-jobs-pager]'), pagination, {
+        perPage: failedJobsPerPage,
+        onPageChange: (page) => {
+            failedJobsPage = page;
+            loadFailedJobs().catch((e) => toast(e.message, 'error'));
+        },
+        onPerPageChange: (nextPerPage) => {
+            failedJobsPerPage = nextPerPage;
+            failedJobsPage = 1;
+            localStorage.setItem('sysadmin-jobs-per-page', String(nextPerPage));
+            loadFailedJobs().catch((e) => toast(e.message, 'error'));
+        },
+    });
 }
 
 function setDrawer(open) {
@@ -542,8 +695,6 @@ document.querySelector('[data-log-search]')?.addEventListener('input', () => {
     clearTimeout(searchDebounce);
     searchDebounce = setTimeout(() => { activeLogPage = 1; loadLogs().catch((e) => toast(e.message, 'error')); }, 300);
 });
-document.querySelector('[data-log-prev]')?.addEventListener('click', () => { if (activeLogPage > 1) { activeLogPage--; loadLogs(); } });
-document.querySelector('[data-log-next]')?.addEventListener('click', () => { activeLogPage++; loadLogs(); });
 
 // Config sub-tabs & section forms
 document.querySelectorAll('[data-cfg-section]').forEach((btn) => btn.addEventListener('click', () => switchCfgSection(btn.dataset.cfgSection)));

@@ -7,6 +7,7 @@ use App\Services\Mail\MailProviderConfigValidator;
 use App\Services\Mail\MailProviderHealthMonitor;
 use App\Services\Mail\ResilientFailoverTransport;
 use App\Services\Mail\SmtpErrorClassifier;
+use App\Services\Sysadmin\SystemConfigService;
 use App\Services\TenantContextService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Database\Eloquent\Model;
@@ -36,6 +37,8 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Model::shouldBeStrict(! $this->app->isProduction());
+
+        $this->app->make(SystemConfigService::class)->applyRuntimeOverrides();
 
         $this->configureProductionUrl();
         $this->configureRateLimiting();

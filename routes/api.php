@@ -36,11 +36,18 @@ Route::prefix('v1')->group(function (): void {
         ->name('webhooks.telegram.backup_bot');
 
     // --------------------------------------------------------------------
-    // System Admin API
+    // System Admin API (Business Platform Admin: system_admin / super_admin)
     // --------------------------------------------------------------------
     Route::prefix('admin')
         ->name('admin.')
         ->group(base_path('routes/api/v1/admin.php'));
+
+    // --------------------------------------------------------------------
+    // System Operations Administrator API (Infrastructure: sysadmin)
+    // --------------------------------------------------------------------
+    Route::prefix('sysadmin')
+        ->name('sysadmin.')
+        ->group(base_path('routes/api/v1/sysadmin.php'));
 
     // --------------------------------------------------------------------
     // Facility Owner API

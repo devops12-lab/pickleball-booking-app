@@ -1,13 +1,19 @@
 <?php
 
 use App\Models\AuditLog;
+use App\Services\Sysadmin\SystemHealthService;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Schedule;
 
 Artisan::command('inspire', function () {
     $this->comment(Inspiring::quote());
 })->purpose('Display an inspiring quote');
+
+Schedule::call(static function (): void {
+    Cache::put(SystemHealthService::SCHEDULER_HEARTBEAT_KEY, now()->toIso8601String(), 600);
+})->everyMinute()->name('sysadmin-scheduler-heartbeat');
 
 Schedule::command('sanctum:prune-expired --hours=24')->daily();
 

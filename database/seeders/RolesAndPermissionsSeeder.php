@@ -76,6 +76,13 @@ class RolesAndPermissionsSeeder extends Seeder
             // Facility payment methods & court front
             ['name' => 'payment_methods.manage', 'label' => 'Manage Facility Payment Methods', 'group' => 'payment_methods'],
             ['name' => 'court_front.manage', 'label' => 'Manage Court Front', 'group' => 'court_front'],
+
+            // System Operations Administrator (sysadmin)
+            ['name' => 'system_health.view', 'label' => 'View System Health & Metrics', 'group' => 'sysadmin'],
+            ['name' => 'system_logs.view', 'label' => 'View System, Email & Audit Logs', 'group' => 'sysadmin'],
+            ['name' => 'system_config.view', 'label' => 'View Masked Runtime & Environment Configuration', 'group' => 'sysadmin'],
+            ['name' => 'system_config.manage', 'label' => 'Manage Safe Runtime System Configuration', 'group' => 'sysadmin'],
+            ['name' => 'system_ops.manage', 'label' => 'Run System Operations Actions', 'group' => 'sysadmin'],
         ];
 
         $permissionModels = [];
@@ -92,6 +99,27 @@ class RolesAndPermissionsSeeder extends Seeder
             ['label' => 'System Administrator', 'scope' => 'platform', 'description' => 'Platform-wide administrator with full control.']
         );
         $systemAdmin->permissions()->sync(collect($permissionModels)->pluck('id'));
+
+        $sysadmin = Role::firstOrCreate(
+            ['name' => 'sysadmin'],
+            ['label' => 'System Operations Administrator', 'scope' => 'platform', 'description' => 'Infrastructure administrator for system health, backups, logs, and runtime configuration.']
+        );
+        $sysadminPermissions = [
+            'system_health.view',
+            'system_logs.view',
+            'system_config.view',
+            'system_config.manage',
+            'system_ops.manage',
+            'audit_logs.view',
+            'database_backups.view',
+            'database_backups.create',
+            'database_backups.delete',
+            'database_backups.restore',
+            'database_backups.manage_schedule',
+        ];
+        $sysadmin->permissions()->sync(
+            collect($sysadminPermissions)->map(fn (string $slug) => $permissionModels[$slug]->id ?? null)->filter()
+        );
 
         $owner = Role::firstOrCreate(
             ['name' => 'owner'],

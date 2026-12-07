@@ -78,7 +78,20 @@ class MePayload
             ->get()
             ->filter(fn (TenantUser $row) => $row->tenant !== null && $row->role !== null);
 
-        $isPlatformAdmin = $rows->contains(fn (TenantUser $row) => $row->tenant->slug === 'platform-admin');
+        $isSuperAdmin = $rows->contains(
+            fn (TenantUser $row): bool => $row->tenant->slug === 'platform-admin' && $row->role->name === 'system_admin'
+        );
+        $isSysadmin = $rows->contains(
+            fn (TenantUser $row): bool => $row->tenant->slug === 'platform-admin' && $row->role->name === 'sysadmin'
+        );
+
+        $globalRoles = [];
+        if ($isSuperAdmin) {
+            $globalRoles[] = 'super_admin';
+        }
+        if ($isSysadmin) {
+            $globalRoles[] = 'sysadmin';
+        }
 
         $memberships = $rows
             ->filter(fn (TenantUser $row) => $row->tenant->slug !== 'platform-admin')
@@ -121,7 +134,7 @@ class MePayload
             'email' => $user->email,
             'phone' => $user->phone,
             'avatar_url' => $user->avatar,
-            'global_roles' => $isPlatformAdmin ? ['super_admin'] : [],
+            'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,
             // Starting a club is for organizers and admins only, not players, venue staff or venue owners.
             'can_start_club' => $user->canStartClub(),

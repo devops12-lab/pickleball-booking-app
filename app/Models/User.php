@@ -214,6 +214,11 @@ class User extends Authenticatable
         return $this->hasRole('system_admin');
     }
 
+    public function isSysadmin(): bool
+    {
+        return $this->hasRole('sysadmin');
+    }
+
     /**
      * An organizer: either approved through organizer sign-up, or given the
      * club_manager role by a venue.
@@ -230,13 +235,13 @@ class User extends Authenticatable
      */
     public function isPlayerOnly(): bool
     {
-        if (! $this->isActive() || $this->isOrganizer() || $this->isSystemAdmin()) {
+        if (! $this->isActive() || $this->isOrganizer() || $this->isSystemAdmin() || $this->isSysadmin()) {
             return false;
         }
 
         return ! $this->tenantUsers()
             ->where('status', 'active')
-            ->whereHas('role', fn ($query) => $query->whereIn('name', ['owner', 'staff', 'club_manager', 'system_admin']))
+            ->whereHas('role', fn ($query) => $query->whereIn('name', ['owner', 'staff', 'club_manager', 'system_admin', 'sysadmin']))
             ->exists();
     }
 

@@ -15,6 +15,8 @@ export default defineConfig({
                 'resources/js/workflow-docs.js',
                 'resources/css/data-model-docs.css',
                 'resources/js/data-model-docs.js',
+                'resources/css/sysadmin-panel.css',
+                'resources/js/sysadmin-panel.js',
             ],
             refresh: true,
             fonts: [

@@ -153,6 +153,10 @@ class AuthController extends Controller
             return 'system_admin';
         }
 
+        if (in_array('sysadmin', $me['global_roles'] ?? [], true)) {
+            return 'sysadmin';
+        }
+
         if (($me['is_organizer'] ?? false) === true) {
             return 'club_manager';
         }

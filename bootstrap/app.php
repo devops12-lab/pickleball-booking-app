@@ -37,10 +37,12 @@ return Application::configure(basePath: dirname(__DIR__))
         // responses, and clear legacy host-only cookies that shadow shared ones.
         $middleware->append(EnsureFreshApiSessionResponses::class);
 
-        // API clients should receive a JSON 401, not a redirect to a web login
-        // route that does not exist in this API-only application.
+        // API clients should receive a JSON 401; browser requests to /sysadmin/*
+        // redirect to the dedicated sysadmin login page.
         $middleware->redirectGuestsTo(
-            fn (Request $request) => $request->is('api/*') ? null : '/login',
+            fn (Request $request) => $request->is('api/*')
+                ? null
+                : ($request->is('sysadmin*') ? route('sysadmin.panel.login') : '/login'),
         );
 
         $middleware->alias([

@@ -1,7 +1,14 @@
 <?php
 
+use App\Http\Controllers\Api\V1\Admin\DatabaseBackupController;
+use App\Http\Controllers\Api\V1\Admin\DatabaseBackupScheduleController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemConfigController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemHealthController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemLogController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemOperationsController;
 use App\Http\Controllers\ApiDocumentationController;
 use App\Http\Controllers\DataModelDocumentationController;
+use App\Http\Controllers\SysadminPanelController;
 use App\Http\Controllers\WorkflowDocumentationController;
 use Illuminate\Support\Facades\Route;
 
@@ -26,3 +33,60 @@ Route::prefix(config('workflow-docs.path', 'docs-work-flow'))
             ->where('document', '[a-z0-9]+(?:[-\/][a-z0-9]+)*')
             ->name('workflow-docs.document');
     });
+
+/*
+|--------------------------------------------------------------------------
+| System Operations Administrator Panel (/sysadmin/panel)
+|--------------------------------------------------------------------------
+*/
+Route::prefix('sysadmin')->group(function (): void {
+    Route::get('/login', [SysadminPanelController::class, 'showLogin'])->name('sysadmin.panel.login');
+    Route::post('/login', [SysadminPanelController::class, 'login'])
+        ->middleware('throttle:login')
+        ->name('sysadmin.panel.login.submit');
+    Route::post('/logout', [SysadminPanelController::class, 'logout'])
+        ->middleware('auth:web')
+        ->name('sysadmin.panel.logout');
+    Route::get('/panel', [SysadminPanelController::class, 'index'])
+        ->middleware(['auth:web', 'account.active', 'role:sysadmin'])
+        ->name('sysadmin.panel');
+
+    // Same-origin web-session JSON endpoints used by the Blade panel (works on
+    // Herd *.test, localhost, and production without SANCTUM_STATEFUL_DOMAINS).
+    Route::prefix('panel/api')
+        ->middleware(['auth:web', 'account.active', 'role:sysadmin', 'throttle:api'])
+        ->name('sysadmin.panel.api.')
+        ->group(function (): void {
+            Route::get('/dashboard', [SystemHealthController::class, 'dashboard'])->name('dashboard');
+            Route::get('/health', [SystemHealthController::class, 'index'])->name('health');
+
+            Route::get('/logs/audit', [SystemLogController::class, 'audit'])->name('logs.audit');
+            Route::get('/logs/email', [SystemLogController::class, 'email'])->name('logs.email');
+            Route::get('/logs/backups', [SystemLogController::class, 'backups'])->name('logs.backups');
+            Route::get('/logs/application', [SystemLogController::class, 'application'])->name('logs.application');
+
+            Route::get('/config', [SystemConfigController::class, 'show'])->name('config.show');
+            Route::patch('/config', [SystemConfigController::class, 'update'])->middleware('throttle:sensitive')->name('config.update');
+            Route::post('/config/reset', [SystemConfigController::class, 'reset'])->middleware('throttle:sensitive')->name('config.reset');
+            Route::post('/config/test-email', [SystemConfigController::class, 'sendTestEmail'])->middleware('throttle:sensitive')->name('config.test_email');
+            Route::get('/config/env-docker-template', [SystemConfigController::class, 'envDockerTemplate'])->name('config.env_template');
+
+            Route::post('/ops/cache-clear', [SystemOperationsController::class, 'clearCache'])->middleware('throttle:sensitive')->name('ops.cache_clear');
+            Route::get('/ops/failed-jobs', [SystemOperationsController::class, 'failedJobs'])->name('ops.failed_jobs.index');
+            Route::post('/ops/failed-jobs/{id}/retry', [SystemOperationsController::class, 'retryFailedJob'])->middleware('throttle:sensitive')->name('ops.failed_jobs.retry');
+            Route::delete('/ops/failed-jobs/{id}', [SystemOperationsController::class, 'forgetFailedJob'])->middleware('throttle:sensitive')->name('ops.failed_jobs.forget');
+            Route::post('/ops/audit-logs/prune', [SystemOperationsController::class, 'pruneAuditLogs'])->middleware('throttle:sensitive')->name('ops.audit_logs.prune');
+            Route::post('/ops/backups/weekly-report', [SystemOperationsController::class, 'sendWeeklyBackupReport'])->middleware('throttle:sensitive')->name('ops.backups.weekly_report');
+            Route::post('/ops/backups/sweep', [SystemOperationsController::class, 'sweepOrphanedBackups'])->middleware('throttle:sensitive')->name('ops.backups.sweep');
+
+            Route::get('/database-backups', [DatabaseBackupController::class, 'index'])->name('database_backups.index');
+            Route::post('/database-backups', [DatabaseBackupController::class, 'store'])->middleware('throttle:resource-creation')->name('database_backups.store');
+            Route::get('/database-backups/{backup}/download', [DatabaseBackupController::class, 'download'])->middleware('throttle:sensitive')->whereNumber('backup')->name('database_backups.download');
+            Route::post('/database-backups/{backup}/restore', [DatabaseBackupController::class, 'restore'])->middleware('throttle:sensitive')->whereNumber('backup')->name('database_backups.restore');
+            Route::delete('/database-backups/{backup}', [DatabaseBackupController::class, 'destroy'])->whereNumber('backup')->name('database_backups.destroy');
+
+            Route::get('/backup-schedules', [DatabaseBackupScheduleController::class, 'index'])->name('backup_schedules.index');
+            Route::patch('/backup-schedules/{schedule}', [DatabaseBackupScheduleController::class, 'update'])->whereNumber('schedule')->name('backup_schedules.update');
+            Route::post('/backup-schedules/{schedule}/run', [DatabaseBackupScheduleController::class, 'run'])->middleware('throttle:resource-creation')->whereNumber('schedule')->name('backup_schedules.run');
+        });
+});

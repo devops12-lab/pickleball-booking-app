@@ -12,6 +12,7 @@ use App\Models\PlayerProfile;
 use App\Models\Tenant;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
+use App\Services\FileUploadService;
 use App\Services\Mail\BookingMailService;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
@@ -254,9 +255,21 @@ class PlayerBookingController extends Controller
             );
         }
 
+        // The screenshot arrives inline; the row keeps the stored link instead,
+        // which also keeps it inside the column and out of every booking response.
+        $upload = app(FileUploadService::class);
+        $path = $upload->uploadDataUrl($image, 'receipts/bookings');
+
+        if ($path === null) {
+            return $this->errorResponse(
+                message: 'That screenshot could not be read. Try a different image.',
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
         BookingReceipt::create([
             'booking_id' => $booking->id,
-            'image_url' => $image,
+            'image_url' => $upload->url($path),
             'reference_number' => $reference,
             'status' => 'in_review',
         ]);

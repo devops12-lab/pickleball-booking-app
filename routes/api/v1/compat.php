@@ -158,6 +158,8 @@ Route::middleware(['auth:sanctum', 'compat.active'])->group(function (): void {
     Route::get('/player/home', [PlayerHomeController::class, 'show'])->name('compat.player.home');
 
     Route::get('/discovery/clubs', [CommunityController::class, 'index'])->name('compat.community.index');
+    // Logo and cover images are uploaded before the club exists, so this sits
+    // outside the /communities/{club} routes.
     Route::post('/communities/media', [CommunityController::class, 'uploadMedia'])
         ->middleware('throttle:resource-creation')
         ->name('compat.community.media.upload');

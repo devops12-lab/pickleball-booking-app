@@ -29,6 +29,45 @@ class FileUploadService
     }
 
     /**
+     * Store an inline `data:image/...;base64,` payload as a file and return its path.
+     *
+     * Some clients post a picture straight in the JSON body. Keeping it in the
+     * database would bloat every response that carries the row, so it is written
+     * to the disk instead. Null when the payload is not a supported image.
+     */
+    public function uploadDataUrl(string $dataUrl, string $directory = 'uploads', ?string $disk = null): ?string
+    {
+        if (preg_match('#^data:image/(png|jpe?g|webp);base64,#', $dataUrl, $matches) !== 1) {
+            return null;
+        }
+
+        $binary = base64_decode(substr($dataUrl, strlen($matches[0])), true);
+
+        if ($binary === false || $binary === '') {
+            return null;
+        }
+
+        $extension = $matches[1] === 'jpeg' ? 'jpg' : $matches[1];
+        $temporary = tempnam(sys_get_temp_dir(), 'courtflex-upload');
+
+        if ($temporary === false) {
+            return null;
+        }
+
+        file_put_contents($temporary, $binary);
+
+        try {
+            $file = new UploadedFile($temporary, 'upload.'.$extension, 'image/'.$extension, null, true);
+
+            return $this->upload($file, $directory, $disk);
+        } finally {
+            if (is_file($temporary)) {
+                @unlink($temporary);
+            }
+        }
+    }
+
+    /**
      * Retrieve the public URL for a stored file path on the configured disk.
      */
     public function url(string $path, ?string $disk = null): string

@@ -12,6 +12,7 @@ use App\Models\Tenant;
 use App\Models\TenantSubscription;
 use App\Services\Mail\VenueMailService;
 use App\Support\Compat\AdminView;
+use App\Support\Compat\NotificationService;
 use App\Support\Compat\CommunityRemoval;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -287,11 +288,56 @@ class AdminOrgController extends Controller
             $this->mail->sendVenueApproved($fresh);
         }
 
+        // A club's creator waits in the player app, so the verdict goes to their bell.
+        if ($kind === 'club' && $fresh instanceof Club && in_array($action, ['approve', 'reject'], true)) {
+            $this->notifyClubCreator($fresh, $action, $note);
+        }
+
         return $this->successResponse(
             data: $fresh instanceof Tenant
                 ? AdminView::venueRow($fresh->load(['venueProfile', 'subscription.plan', 'subscriptionPlan', 'courts', 'tenantUsers.role', 'tenantUsers.user']))
                 : AdminView::clubRow($fresh->load(['creator', 'members', 'homeVenue'])),
             message: self::VERB[$action].' '.$org->name.'.',
+        );
+    }
+
+    /**
+     * Tells a club's creator what the review decided: approved, or turned down
+     * with the reason the Super Admin gave.
+     */
+    private function notifyClubCreator(Club $club, string $action, ?string $reason): void
+    {
+        if ($club->creator_id === null) {
+            return;
+        }
+
+        $link = "/organizer/clubs/community/{$club->slug}/manage";
+
+        if ($action === 'approve') {
+            NotificationService::send(
+                (int) $club->creator_id,
+                'clubs',
+                'club_approved',
+                'Your club is approved',
+                "{$club->name} passed review. It's in the directory, so you can add plans and host sessions.",
+                $link,
+            );
+
+            return;
+        }
+
+        // The reason is a sentence of its own; drop its full stop so the two join up.
+        $why = $reason === null ? '' : rtrim(trim($reason), ". \t\n\r");
+
+        NotificationService::send(
+            (int) $club->creator_id,
+            'clubs',
+            'club_rejected',
+            'Your club needs changes',
+            $why === ''
+                ? "{$club->name} wasn't approved. Fix it and send it again."
+                : "{$club->name} wasn't approved: {$why}. Fix it and send it again.",
+            $link,
         );
     }
 

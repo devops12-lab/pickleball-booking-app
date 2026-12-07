@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesClub;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Tenant;
+use App\Services\FileUploadService;
 use App\Support\Compat\Contract;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -40,15 +41,26 @@ class ClubController extends Controller
             'tagline' => ['sometimes', 'string', 'max:255'],
             'description' => ['sometimes', 'string'],
             'rules' => ['sometimes', 'string'],
-            'logo_url' => ['sometimes', 'nullable', 'string', 'max:2048'],
-            'cover_url' => ['sometimes', 'nullable', 'string', 'max:2048'],
+            // A stored link is short; a newly picked picture travels inline and is
+            // written to the disk below, so this only caps the encoded payload.
+            'logo_url' => ['sometimes', 'nullable', 'string', 'max:7000000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
+            'cover_url' => ['sometimes', 'nullable', 'string', 'max:7000000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
             'contact_phone' => ['sometimes', 'string', 'max:50'],
             'contact_email' => ['sometimes', 'email', 'max:255'],
             'address' => ['sometimes', 'string', 'max:255'],
             'city' => ['sometimes', 'string', 'max:255'],
             'province' => ['sometimes', 'string', 'max:255'],
             'settings' => ['sometimes', 'array'],
+        ], [
+            'logo_url.max' => 'That image is over 5 MB. Use a smaller one.',
+            'cover_url.max' => 'That image is over 5 MB. Use a smaller one.',
+            'logo_url.regex' => 'Upload a PNG, JPG or WebP image.',
+            'cover_url.regex' => 'Upload a PNG, JPG or WebP image.',
         ]);
+
+        $coverUrl = array_key_exists('cover_url', $data)
+            ? $this->storeMedia($data['cover_url'], 'clubs/cover')
+            : null;
 
         $profile = $club->venueProfile()->firstOrCreate(['tenant_id' => $club->id]);
         // Eloquent does not reload column defaults after an insert, so a brand-new
@@ -59,7 +71,7 @@ class ClubController extends Controller
             'tagline' => $data['tagline'] ?? $profile->tagline ?? '',
             'description' => $data['description'] ?? $profile->description ?? '',
             'rules' => $data['rules'] ?? $profile->rules ?? '',
-            'cover_url' => array_key_exists('cover_url', $data) ? $data['cover_url'] : $profile->cover_url,
+            'cover_url' => array_key_exists('cover_url', $data) ? $coverUrl : $profile->cover_url,
             'contact_phone' => $data['contact_phone'] ?? $profile->contact_phone ?? '',
             'contact_email' => $data['contact_email'] ?? $profile->contact_email ?? '',
             'address' => $data['address'] ?? $profile->address ?? '',
@@ -78,7 +90,7 @@ class ClubController extends Controller
             $clubFields['name'] = $data['name'];
         }
         if (array_key_exists('logo_url', $data)) {
-            $clubFields['logo'] = $data['logo_url'];
+            $clubFields['logo'] = $this->storeMedia($data['logo_url'], 'clubs/logo');
         }
         if ($clubFields !== []) {
             $club->update($clubFields);
@@ -87,5 +99,21 @@ class ClubController extends Controller
         $club->load(['venueProfile', 'subscription']);
 
         return $this->successResponse(data: Contract::club($club), message: 'Club updated.');
+    }
+
+    /**
+     * A picked picture arrives as a data URL; it is written to the disk and the
+     * stored value becomes its public link. Links and nulls pass straight through.
+     */
+    private function storeMedia(?string $value, string $directory): ?string
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+
+        $upload = app(FileUploadService::class);
+        $path = $upload->uploadDataUrl($value, $directory);
+
+        return $path === null ? $value : $upload->url($path);
     }
 }

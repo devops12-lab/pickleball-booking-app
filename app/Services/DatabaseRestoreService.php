@@ -72,8 +72,12 @@ class DatabaseRestoreService
             throw new BackupException('The restore acknowledgement must be accepted.');
         }
 
-        if (! hash_equals($target->database, $confirmation)) {
-            throw new BackupException('The typed database name does not match the target database.');
+        $trimmedConfirmation = trim($confirmation);
+        $matchesDatabase = hash_equals($target->database, $trimmedConfirmation);
+        $matchesKeyword = hash_equals('RESTORE', $trimmedConfirmation);
+
+        if (! $matchesDatabase && ! $matchesKeyword) {
+            throw new BackupException('Type RESTORE or the target database name to confirm.');
         }
 
         if (! $this->storage->exists($backup->storage_path)) {

@@ -7,6 +7,7 @@
         'config' => $initialConfig,
         'apiBase' => url('/sysadmin/panel/api'),
         'envFilename' => $envFilename,
+        'loginUrl' => route('sysadmin.panel.login'),
     ];
 @endphp
 <!DOCTYPE html>

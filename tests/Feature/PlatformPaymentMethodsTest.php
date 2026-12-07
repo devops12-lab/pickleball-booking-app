@@ -18,7 +18,7 @@ beforeEach(function (): void {
 
     Storage::fake(config('filesystems.upload_disk'));
 
-    $adminRole = Role::where('name', 'system_admin')->firstOrFail();
+    $adminRole = Role::where('name', 'admin')->firstOrFail();
     $adminTenant = Tenant::create([
         'name' => 'Platform Admin',
         'slug' => 'platform-admin',

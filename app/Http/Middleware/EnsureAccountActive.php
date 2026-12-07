@@ -19,6 +19,14 @@ class EnsureAccountActive
         $user = $request->user();
 
         if ($user && ! $user->isActive()) {
+            if ($request->is('sysadmin', 'sysadmin/*')
+                && ! $request->is('sysadmin/panel/api', 'sysadmin/panel/api/*')
+                && ! $request->expectsJson()) {
+                return redirect()
+                    ->route('sysadmin.panel.login')
+                    ->withErrors(['email' => 'Your account has been suspended or is not active. Please contact support.']);
+            }
+
             return $this->errorResponse(
                 message: 'Your account has been suspended or is not active. Please contact support.',
                 code: Response::HTTP_FORBIDDEN

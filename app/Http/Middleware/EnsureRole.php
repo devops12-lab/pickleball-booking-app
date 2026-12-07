@@ -24,6 +24,10 @@ class EnsureRole
         $user = $request->user();
 
         if (! $user) {
+            if ($this->isSysadminPanelPageRequest($request)) {
+                return redirect()->guest(route('sysadmin.panel.login'));
+            }
+
             return $this->errorResponse(
                 message: 'Unauthenticated.',
                 code: Response::HTTP_UNAUTHORIZED
@@ -41,6 +45,12 @@ class EnsureRole
         }
 
         if (! $hasRequiredRole) {
+            if ($this->isSysadminPanelPageRequest($request)) {
+                return redirect()
+                    ->route('sysadmin.panel.login')
+                    ->withErrors(['email' => 'Please sign in with a System Operations Administrator (sysadmin) account.']);
+            }
+
             $roleList = implode(', ', $roles);
 
             return $this->errorResponse(
@@ -50,5 +60,16 @@ class EnsureRole
         }
 
         return $next($request);
+    }
+
+    /**
+     * Browser (non-JSON) page requests to the Blade sysadmin panel should be
+     * redirected to /sysadmin/login instead of receiving a JSON error payload.
+     */
+    private function isSysadminPanelPageRequest(Request $request): bool
+    {
+        return $request->is('sysadmin', 'sysadmin/*')
+            && ! $request->is('sysadmin/panel/api', 'sysadmin/panel/api/*')
+            && ! $request->expectsJson();
     }
 }

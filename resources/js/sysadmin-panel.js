@@ -2,6 +2,7 @@ const bootstrapEl = document.getElementById('sysadmin-bootstrap');
 const bootstrap = bootstrapEl ? JSON.parse(bootstrapEl.textContent || '{}') : {};
 const API = bootstrap.apiBase || '/sysadmin/panel/api';
 const ENV_FILENAME = bootstrap.envFilename || '.env';
+const LOGIN_URL = bootstrap.loginUrl || '/sysadmin/login';
 const CSRF = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
 
 const VALID_TABS = ['health', 'logs', 'backups', 'config', 'ops'];
@@ -88,6 +89,10 @@ async function api(path, options = {}) {
         headers,
     });
     const json = await res.json().catch(() => ({}));
+    if ([401, 403, 419].includes(res.status)) {
+        window.location.assign(LOGIN_URL);
+        throw new Error(json.message || 'Session expired. Redirecting to sign in…');
+    }
     if (!res.ok) {
         throw new Error(json.message || `Request failed (${res.status})`);
     }

@@ -197,7 +197,7 @@ test('admin can view a plan by slug', function (): void {
         'password' => Hash::make('Password123!'),
         'account_status' => 'active',
     ]);
-    $adminRole = Role::where('name', 'system_admin')->first();
+    $adminRole = Role::where('name', 'admin')->first();
     TenantUser::create([
         'tenant_id' => $this->tenant->id,
         'user_id' => $admin->id,
@@ -223,7 +223,7 @@ test('admin cannot delete plan with active subscribers', function (): void {
         'password' => Hash::make('Password123!'),
         'account_status' => 'active',
     ]);
-    $adminRole = Role::where('name', 'system_admin')->first();
+    $adminRole = Role::where('name', 'admin')->first();
     TenantUser::create([
         'tenant_id' => $this->tenant->id,
         'user_id' => $admin->id,
@@ -257,7 +257,7 @@ test('admin can disable plan without active subscribers', function (): void {
         'password' => Hash::make('Password123!'),
         'account_status' => 'active',
     ]);
-    $adminRole = Role::where('name', 'system_admin')->first();
+    $adminRole = Role::where('name', 'admin')->first();
     TenantUser::create([
         'tenant_id' => $this->tenant->id,
         'user_id' => $admin->id,

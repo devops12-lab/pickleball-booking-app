@@ -18,8 +18,8 @@ uses(RefreshDatabase::class);
 beforeEach(function (): void {
     $this->seed(RolesAndPermissionsSeeder::class);
 
-    $this->adminRole = Role::where('name', 'system_admin')->first();
-    $this->clubManagerRole = Role::where('name', 'club_manager')->first();
+    $this->adminRole = Role::where('name', 'admin')->first();
+    $this->clubManagerRole = Role::where('name', 'organizer')->first();
 
     $this->tenant = Tenant::create([
         'name' => 'Phase2 Tenant',
@@ -193,7 +193,15 @@ test('club creator cannot leave their own club', function (): void {
         'Authorization' => "Bearer {$token}",
     ])->deleteJson("/api/v1/players/clubs/{$this->club->id}/leave");
 
-    $response->assertStatus(422);
+    // Strict role isolation: the organizer (club creator) cannot use player
+    // endpoints, so they can never leave their own club through them.
+    $response->assertForbidden();
+
+    $this->assertDatabaseHas('club_members', [
+        'club_id' => $this->club->id,
+        'user_id' => $this->organizer->id,
+        'status' => 'active',
+    ]);
 });
 
 test('player can list available clubs', function (): void {

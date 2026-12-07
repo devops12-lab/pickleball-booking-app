@@ -62,7 +62,7 @@ beforeEach(function (): void {
     TenantUser::create([
         'tenant_id' => $platform->id,
         'user_id' => $this->admin->id,
-        'role_id' => Role::where('name', 'system_admin')->firstOrFail()->id,
+        'role_id' => Role::where('name', 'admin')->firstOrFail()->id,
         'status' => 'active',
     ]);
 });
@@ -179,7 +179,7 @@ test('changing a staff role is written to the audit log', function (): void {
         ->assertJsonPath('data.entries.0.action', 'user.role_changed')
         ->assertJsonPath(
             'data.entries.0.summary',
-            "Changed Sam Staff's venue role from Front desk to Manager",
+            "Changed Sam Staff's staff role from Frontdesk to Manager",
         )
         ->assertJsonPath('data.entries.0.actor.role', 'Owner');
 });

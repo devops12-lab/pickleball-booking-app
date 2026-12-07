@@ -30,7 +30,7 @@ beforeEach(function (): void {
     TenantUser::create([
         'tenant_id' => $this->tenant->id,
         'user_id' => $this->admin->id,
-        'role_id' => Role::where('name', 'system_admin')->first()->id,
+        'role_id' => Role::where('name', 'admin')->first()->id,
         'status' => 'active',
     ]);
 

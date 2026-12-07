@@ -49,11 +49,28 @@ describe('SysAdmin Web Panel (/sysadmin/panel)', function (): void {
 
         $this->actingAs($this->superAdmin, 'web')
             ->get('/sysadmin/panel')
-            ->assertForbidden();
+            ->assertRedirect(route('sysadmin.panel.login'))
+            ->assertSessionHasErrors('email');
 
         $this->actingAs($this->player, 'web')
             ->get('/sysadmin/panel')
+            ->assertRedirect(route('sysadmin.panel.login'));
+
+        // Login page renders for non-sysadmin sessions (no redirect loop).
+        $this->actingAs($this->player, 'web')
+            ->get('/sysadmin/login')
+            ->assertOk();
+
+        // JSON panel API keeps returning a JSON 403 for the panel script.
+        $this->actingAs($this->player, 'web')
+            ->getJson('/sysadmin/panel/api/health')
             ->assertForbidden();
+    });
+
+    test('unauthenticated /sysadmin root and panel API respond appropriately', function (): void {
+        $this->get('/sysadmin')->assertRedirect('/sysadmin/panel');
+
+        $this->getJson('/sysadmin/panel/api/health')->assertUnauthorized();
     });
 
     test('sysadmin can sign in, view /sysadmin/panel, and sign out', function (): void {

@@ -40,6 +40,7 @@ Route::prefix(config('workflow-docs.path', 'docs-work-flow'))
 |--------------------------------------------------------------------------
 */
 Route::prefix('sysadmin')->group(function (): void {
+    Route::redirect('/', '/sysadmin/panel')->name('sysadmin.home');
     Route::get('/login', [SysadminPanelController::class, 'showLogin'])->name('sysadmin.panel.login');
     Route::post('/login', [SysadminPanelController::class, 'login'])
         ->middleware('throttle:login')

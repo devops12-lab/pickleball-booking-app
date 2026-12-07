@@ -135,6 +135,27 @@ class SystemLogController extends Controller
         $logPath = $this->resolveApplicationLogPath();
 
         if ($logPath === null || ! is_readable($logPath)) {
+            $defaultChannel = (string) config('logging.default', 'stack');
+            $activeChannels = $defaultChannel === 'stack'
+                ? array_values(array_filter(array_map('trim', (array) config('logging.channels.stack.channels', []))))
+                : [$defaultChannel];
+            $fileLoggingEnabled = array_intersect($activeChannels, ['single', 'daily', 'monthly']) !== [];
+            $logLevel = (string) (config('logging.channels.daily.level')
+                ?? config('logging.channels.single.level')
+                ?? 'warning');
+
+            $message = $fileLoggingEnabled
+                ? sprintf(
+                    'No application log entries recorded yet (clean). Logging to [%s] at level "%s" — file is created on the first %s/error event.',
+                    implode(', ', $activeChannels),
+                    $logLevel,
+                    $logLevel,
+                )
+                : sprintf(
+                    'No application log file found. Active log channel is "%s" (file logging disabled — set LOG_CHANNEL=stack and LOG_STACK=stderr,daily to persist logs).',
+                    $defaultChannel,
+                );
+
             return $this->successResponse(
                 data: [
                     'file' => 'storage/logs/laravel.log',
@@ -142,7 +163,7 @@ class SystemLogController extends Controller
                     'size_bytes' => 0,
                     'entries' => [],
                 ],
-                message: 'No application log file written yet. Ensure LOG_CHANNEL=stack and LOG_STACK=stderr,daily in production.'
+                message: $message
             );
         }
 

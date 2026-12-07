@@ -8,6 +8,7 @@ use App\Models\Facility;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Models\OrganizerApplication;
 use App\Models\Role;
 use App\Models\Tenant;
 use App\Models\TenantUser;
@@ -248,6 +249,49 @@ it('shows an approved organizer as an organizer before they have a venue', funct
         ->getJson("/api/v1/admin/users/{$pending->id}")
         ->assertOk()
         ->assertJsonPath('data.roles', []);
+});
+
+it('drops an organizer application from the queue when the account is deleted', function (): void {
+    $headers = tokenFor($this->admin, 'organizer-queue-deleted-account');
+
+    $applicant = User::create([
+        'name' => 'Solo Organizer',
+        'email' => 'solo@organizer.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'active',
+        'organizer_status' => 'approved',
+    ]);
+
+    OrganizerApplication::create([
+        'user_id' => $applicant->id,
+        'community_name' => 'Solo Dinkers',
+        'community_type' => 'club',
+        'city' => 'Manila',
+        'province' => 'Metro Manila',
+        'about' => 'Nightly open play in Manila.',
+        'status' => 'approved',
+        'reviewed_by' => $this->admin->id,
+        'reviewed_at' => now(),
+    ]);
+
+    $this->withHeaders($headers)
+        ->getJson('/api/v1/admin/organizer-applications?status=approved')
+        ->assertOk()
+        ->assertJsonCount(1, 'data.applications')
+        ->assertJsonPath('data.counts.approved', 1);
+
+    $this->withHeaders($headers)
+        ->deleteJson("/api/v1/admin/users/{$applicant->id}")
+        ->assertOk();
+
+    $this->withHeaders($headers)
+        ->getJson('/api/v1/admin/organizer-applications?status=approved')
+        ->assertOk()
+        ->assertJsonCount(0, 'data.applications')
+        ->assertJsonPath('data.counts.approved', 0);
+
+    // The history is kept: the row still exists, it just leaves the queue.
+    expect(OrganizerApplication::query()->where('user_id', $applicant->id)->exists())->toBeTrue();
 });
 
 it('refuses to delete a super admin or your own account', function (): void {

@@ -3,10 +3,11 @@
 namespace App\Notifications;
 
 use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
-class WeeklyDailyBackupReportNotification extends Notification
+class WeeklyDailyBackupReportNotification extends Notification implements ShouldQueue
 {
     use Queueable;
 
@@ -30,7 +31,10 @@ class WeeklyDailyBackupReportNotification extends Notification
      *     }>
      * }  $report
      */
-    public function __construct(public array $report) {}
+    public function __construct(public array $report)
+    {
+        $this->onQueue((string) config('mail.queue', 'default'));
+    }
 
     /**
      * Get the notification's delivery channels.

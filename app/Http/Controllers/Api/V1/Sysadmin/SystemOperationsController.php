@@ -11,6 +11,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 class SystemOperationsController extends Controller
 {
@@ -154,8 +156,22 @@ class SystemOperationsController extends Controller
             $params['--email'] = $validated['email'];
         }
 
-        Artisan::call('database:backup-weekly-report', $params);
-        $output = trim(Artisan::output());
+        try {
+            $exitCode = Artisan::call('database:backup-weekly-report', $params);
+            $output = trim(Artisan::output());
+        } catch (Throwable $exception) {
+            return $this->errorResponse(
+                message: 'Failed to trigger weekly backup report: '.$exception->getMessage(),
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        if ($exitCode !== 0) {
+            return $this->errorResponse(
+                message: $output !== '' ? $output : 'Weekly backup report command failed.',
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
 
         $this->auditLogs->log(
             action: 'sysadmin.ops.weekly_backup_report_sent',

@@ -9,6 +9,7 @@ use App\Notifications\WeeklyDailyBackupReportNotification;
 use Carbon\CarbonImmutable;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Notification;
+use Throwable;
 
 class SendWeeklyDailyBackupReportCommand extends Command
 {
@@ -90,11 +91,17 @@ class SendWeeklyDailyBackupReportCommand extends Command
             'entries' => $entries,
         ];
 
-        Notification::route('mail', $recipient)->notify(
-            new WeeklyDailyBackupReportNotification($report)
-        );
+        try {
+            Notification::route('mail', $recipient)->notify(
+                new WeeklyDailyBackupReportNotification($report)
+            );
+        } catch (Throwable $exception) {
+            $this->error('Failed to queue weekly daily-backup report: '.$exception->getMessage());
 
-        $this->info("Weekly daily-backup report sent to {$recipient} ({$backups->count()} daily backups summarized).");
+            return self::FAILURE;
+        }
+
+        $this->info("Weekly daily-backup report queued for {$recipient} ({$backups->count()} daily backups summarized).");
 
         return self::SUCCESS;
     }

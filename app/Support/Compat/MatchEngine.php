@@ -472,6 +472,7 @@ class MatchEngine
                 'skill' => (string) ($profile->skill_level ?: 'intermediate'),
                 'avatar_url' => $profile->user->avatar,
                 'avatar_style' => $profile->avatar_style,
+                'avatar_frame' => $profile->avatar_frame,
             ],
             'ratings' => [
                 'singles' => $ratingSummary('singles'),

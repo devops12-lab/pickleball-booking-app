@@ -31,6 +31,8 @@ class PlayerProfileController extends Controller
 
     private const AVATAR_STYLES = ['male', 'female'];
 
+    private const AVATAR_FRAMES = ['classic', 'champion', 'emerald', 'cobalt', 'prism'];
+
     public function show(Request $request): JsonResponse
     {
         $profile = PlayerProfile::query()->where('user_id', $request->user()->id)->first();
@@ -53,6 +55,8 @@ class PlayerProfileController extends Controller
         $bio = trim((string) $request->input('bio', ''));
         $avatarStyle = $request->input('avatar_style');
         $hasAvatarStyle = $request->exists('avatar_style');
+        $avatarFrame = $request->input('avatar_frame');
+        $hasAvatarFrame = $request->exists('avatar_frame');
         $formats = $request->input('play_formats');
         $times = $request->input('preferred_times', []);
 
@@ -82,6 +86,10 @@ class PlayerProfileController extends Controller
             $errors['avatar_style'][] = 'Choose a male, female or initials avatar.';
         }
 
+        if ($avatarFrame !== null && $avatarFrame !== '' && ! in_array($avatarFrame, self::AVATAR_FRAMES, true)) {
+            $errors['avatar_frame'][] = 'Choose one of the available avatar frames.';
+        }
+
         if ($errors !== []) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',
@@ -101,6 +109,10 @@ class PlayerProfileController extends Controller
 
         if ($hasAvatarStyle) {
             $attributes['avatar_style'] = $avatarStyle === '' ? null : $avatarStyle;
+        }
+
+        if ($hasAvatarFrame) {
+            $attributes['avatar_frame'] = $avatarFrame === '' ? null : $avatarFrame;
         }
 
         $profile = PlayerProfile::updateOrCreate(
@@ -165,6 +177,7 @@ class PlayerProfileController extends Controller
             'display_name' => $profile->display_name,
             'avatar_url' => $profile->user?->avatar,
             'avatar_style' => $profile->avatar_style,
+            'avatar_frame' => $profile->avatar_frame,
             'skill_level' => $profile->skill_level,
             'bio' => $profile->bio ?? '',
             'play_formats' => $profile->play_formats ?? [],

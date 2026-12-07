@@ -778,6 +778,7 @@ class CompetitionView
                         'city' => $chain === null ? null : $chain['city']->name,
                         'avatar_url' => $profile->user->avatar,
                         'avatar_style' => $profile->avatar_style,
+                        'avatar_frame' => $profile->avatar_frame,
                     ],
                     'rating' => (int) round((float) $rating),
                     'games' => (int) $stat->matches_played,

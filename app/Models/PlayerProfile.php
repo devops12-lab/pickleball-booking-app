@@ -25,6 +25,7 @@ class PlayerProfile extends Model
         'preferred_times',
         'visibility',
         'avatar_style',
+        'avatar_frame',
         'location_verified',
         'barangay_id',
         'onboarded_at',

@@ -9,6 +9,7 @@ use App\Models\Tournament;
 use App\Models\TournamentMatch;
 use App\Models\TournamentParticipant;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Builds the bracket/draw rows for a tournament using the same seed order and
@@ -230,41 +231,45 @@ class TournamentDraw
             return null;
         }
 
-        $teamA = array_values(array_filter([$one->user_id, $one->partner_id]));
-        $teamB = array_values(array_filter([$two->user_id, $two->partner_id]));
+        $teamA = array_values(array_unique(array_filter([$one->user_id, $one->partner_id])));
+        $teamB = array_values(array_unique(array_filter([$two->user_id, $two->partner_id])));
         $size = CompetitionView::matchType($tournament->match_type) === 'singles' ? 1 : 2;
 
-        if (count($teamA) !== $size || count($teamB) !== $size) {
+        if (count($teamA) !== $size || count($teamB) !== $size || array_intersect($teamA, $teamB) !== []) {
             return null;
         }
 
-        $game = GameMatch::query()->create([
-            'match_type' => CompetitionView::matchType($tournament->match_type),
-            'category' => 'tournament',
-            'format' => CompetitionView::game($tournament->game),
-            'status' => 'scheduled',
-            'venue_id' => $tournament->venue_id ?? $tournament->tenant_id,
-            'court_id' => $slot->court_id,
-            'tournament_id' => $tournament->id,
-            'first_serving' => 0,
-            'scorer_id' => $tournament->organizer_id,
-            'created_by' => $tournament->organizer_id,
-            'score' => '',
-        ]);
+        $game = DB::transaction(function () use ($slot, $teamA, $teamB, $tournament): GameMatch {
+            $game = GameMatch::query()->create([
+                'match_type' => CompetitionView::matchType($tournament->match_type),
+                'category' => 'tournament',
+                'format' => CompetitionView::game($tournament->game),
+                'status' => 'scheduled',
+                'venue_id' => $tournament->venue_id ?? $tournament->tenant_id,
+                'court_id' => $slot->court_id,
+                'tournament_id' => $tournament->id,
+                'first_serving' => 0,
+                'scorer_id' => $tournament->organizer_id,
+                'created_by' => $tournament->organizer_id,
+                'score' => '',
+            ]);
 
-        foreach ([$teamA, $teamB] as $side => $players) {
-            foreach ($players as $position => $playerId) {
-                MatchPlayer::query()->create([
-                    'match_id' => $game->id,
-                    'user_id' => $playerId,
-                    'side' => $side,
-                    'position' => $position,
-                ]);
+            foreach ([$teamA, $teamB] as $side => $players) {
+                foreach ($players as $position => $playerId) {
+                    MatchPlayer::query()->create([
+                        'match_id' => $game->id,
+                        'user_id' => $playerId,
+                        'side' => $side,
+                        'position' => $position,
+                    ]);
+                }
             }
-        }
 
-        $slot->match_id = $game->id;
-        $slot->save();
+            $slot->match_id = $game->id;
+            $slot->save();
+
+            return $game;
+        });
 
         if (! self::$drawing && $tournament->status === 'in_progress') {
             $court = $slot->court_id === null ? null : Court::query()->find($slot->court_id);
@@ -294,7 +299,7 @@ class TournamentDraw
     {
         $slot = TournamentMatch::query()->where('match_id', $game->id)->first();
 
-        if ($slot === null || $slot->winner_id !== null) {
+        if ($slot === null) {
             return;
         }
 
@@ -310,8 +315,31 @@ class TournamentDraw
             return;
         }
 
+        self::recordWinner($slot, (int) $winnerId, (string) ($game->score ?? ''));
+    }
+
+    /**
+     * Records a draw result and moves the bracket on. Kept separate from
+     * applyResult for the older organizer score endpoint and for retries.
+     */
+    public static function recordWinner(TournamentMatch $slot, int $winnerId, string $score): void
+    {
+        if (! in_array($winnerId, [(int) $slot->participant1_id, (int) $slot->participant2_id], true)) {
+            return;
+        }
+
+        if ($slot->winner_id !== null && (int) $slot->winner_id !== $winnerId) {
+            return;
+        }
+
+        $tournament = Tournament::query()->find($slot->tournament_id);
+
+        if ($tournament === null) {
+            return;
+        }
+
         $slot->winner_id = $winnerId;
-        $slot->score = (string) ($game->score ?? '');
+        $slot->score = $score;
         $slot->status = 'completed';
         $slot->save();
 

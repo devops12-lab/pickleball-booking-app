@@ -4,7 +4,6 @@ namespace App\Http\Controllers\Api\V1\Compat;
 
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
-use App\Models\Club;
 use App\Models\Court;
 use App\Models\GameMatch;
 use App\Models\PlayerProfile;
@@ -43,6 +42,8 @@ class TournamentController extends Controller
         }
 
         $viewer = $this->viewer($request);
+        // `hosted=1`: only the tournaments this account runs, for the organizer area.
+        $hosted = filter_var($request->query('hosted', false), FILTER_VALIDATE_BOOLEAN);
         $rank = ['in_progress' => 0, 'registration' => 1, 'completed' => 2, 'cancelled' => 3];
 
         $tournaments = Tournament::query()
@@ -51,6 +52,8 @@ class TournamentController extends Controller
             ->filter(fn (Tournament $tournament): bool => $status === ''
                 ? CompetitionView::status($tournament->status) !== 'cancelled'
                 : CompetitionView::status($tournament->status) === $status)
+            ->filter(fn (Tournament $tournament): bool => ! $hosted
+                || CompetitionView::canManage($tournament, $viewer))
             ->sort(fn (Tournament $a, Tournament $b): int => ($rank[CompetitionView::status($a->status)] ?? 9)
                 <=> ($rank[CompetitionView::status($b->status)] ?? 9)
                 ?: (($a->starts_at?->timestamp ?? 0) <=> ($b->starts_at?->timestamp ?? 0)))
@@ -278,6 +281,122 @@ class TournamentController extends Controller
         );
     }
 
+    public function update(Request $request, Tournament $tournament): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        if (! CompetitionView::canManage($tournament, (int) $user->id)) {
+            return $this->errorResponse(
+                message: "Only the tournament's organizers can edit it.",
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        if (CompetitionView::status($tournament->status) !== 'registration') {
+            return $this->errorResponse(
+                message: 'This tournament has started, so its details can no longer change. Cancel it instead.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $errors = [];
+        $name = trim((string) $request->input('name', $tournament->name));
+        $description = trim((string) $request->input('description', $tournament->description ?? ''));
+        $capacity = filter_var(
+            $request->input('capacity', CompetitionView::capacity($tournament)),
+            FILTER_VALIDATE_INT,
+        );
+        $rawFee = $request->input('entry_fee', $tournament->entry_fee ?? 0);
+        $fee = is_numeric($rawFee) ? (float) $rawFee : null;
+        $entries = CompetitionView::activeEntries($tournament)->count();
+
+        if (mb_strlen($name) < 3 || mb_strlen($name) > 80) {
+            $errors['name'][] = 'Use 3 to 80 characters.';
+        }
+
+        if ($capacity === false || $capacity === null || $capacity < 4 || $capacity > 32) {
+            $errors['capacity'][] = 'Choose 4 to 32 entries.';
+        } elseif ($capacity < $entries) {
+            $errors['capacity'][] = "There are already {$entries} entries, so the field can't be smaller.";
+        }
+
+        if ($fee === null || $fee < 0 || $fee > 5000) {
+            $errors['entry_fee'][] = 'Enter ₱0 to ₱5,000.';
+        }
+
+        $starts = null;
+        $closes = null;
+
+        try {
+            $starts = CarbonImmutable::parse((string) ($request->input('starts_at') ?: $tournament->starts_at))->utc();
+        } catch (Throwable) {
+            $errors['starts_at'][] = 'Choose a valid start time.';
+        }
+
+        try {
+            $closes = CarbonImmutable::parse((string) ($request->input('registration_closes_at') ?: $tournament->registration_deadline))->utc();
+        } catch (Throwable) {
+            $errors['registration_closes_at'][] = 'Choose a valid registration deadline.';
+        }
+
+        if ($closes !== null && $starts !== null && $closes->greaterThan($starts)) {
+            $errors['registration_closes_at'][] = 'Close registration before the tournament starts.';
+        }
+
+        if ($errors !== []) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $errors,
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        /** @var CarbonImmutable $starts */
+        /** @var CarbonImmutable $closes */
+        $tournament->update([
+            'name' => $name,
+            'description' => $description,
+            'starts_at' => $starts,
+            'ends_at' => $starts->addHours(8),
+            'registration_deadline' => $closes,
+            'capacity' => $capacity,
+            'max_teams' => $capacity,
+            'entry_fee' => $fee,
+        ]);
+
+        $tournament->load(['tenant.venueProfile', 'venue.venueProfile', 'participants.user', 'participants.partner', 'matches']);
+
+        return $this->successResponse(
+            data: CompetitionView::detail($tournament, (int) $user->id),
+            message: 'Tournament updated.',
+        );
+    }
+
+    public function destroy(Request $request, Tournament $tournament): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        if (! CompetitionView::canManage($tournament, (int) $user->id)) {
+            return $this->errorResponse(
+                message: "Only the tournament's organizers can delete it.",
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        if (CompetitionView::status($tournament->status) !== 'registration') {
+            return $this->errorResponse(
+                message: 'Only a tournament that has not started can be deleted. Cancel it instead.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $tournament->delete();
+
+        return $this->successResponse(message: 'Tournament deleted.');
+    }
+
     public function register(Request $request, Tournament $tournament): JsonResponse
     {
         /** @var User $user */
@@ -317,19 +436,154 @@ class TournamentController extends Controller
             }
         }
 
+        $fee = (float) $tournament->entry_fee;
+        $method = trim((string) $request->input('payment_method', ''));
+        $reference = trim((string) $request->input('reference', ''));
+        $receipt = (string) $request->input('receipt', '');
+        $pending = false;
+
+        if ($fee > 0) {
+            $accepted = collect(Contract::hostPaymentChannels(
+                (int) $tournament->organizer_id,
+                $tournament->venue ?? $tournament->tenant,
+            ))
+                ->pluck('type')
+                ->unique()
+                ->values()
+                ->all();
+
+            if ($method === '') {
+                return $this->errorResponse(
+                    message: 'The given data was invalid.',
+                    errors: ['payment_method' => ['Choose how you will pay the entry fee.']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
+
+            if ($method !== 'cash' && ! in_array($method, $accepted, true)) {
+                return $this->errorResponse(
+                    message: 'The given data was invalid.',
+                    errors: ['payment_method' => ['Choose a payment channel the host accepts.']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
+
+            if ($method !== 'cash' && mb_strlen($reference) < 4) {
+                return $this->errorResponse(
+                    message: 'The given data was invalid.',
+                    errors: ['reference' => ['Enter the reference number from your receipt.']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
+
+            if ($method !== 'cash' && preg_match('#^data:image/(png|jpeg|webp);base64,#', $receipt) !== 1) {
+                return $this->errorResponse(
+                    message: 'The given data was invalid.',
+                    errors: ['receipt' => ['Upload a screenshot of your receipt (PNG, JPG or WebP).']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
+
+            if ($method !== 'cash' && strlen($receipt) > 7_000_000) {
+                return $this->errorResponse(
+                    message: 'The given data was invalid.',
+                    errors: ['receipt' => ['That image is over 5 MB. Use a smaller screenshot.']],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
+
+            $pending = $method !== 'cash';
+        }
+
         $entry = TournamentParticipant::query()->create([
             'tournament_id' => $tournament->id,
             'user_id' => $user->id,
             'partner_id' => $partnerId,
-            'status' => 'registered',
+            'status' => $pending ? 'pending_payment' : 'registered',
+            'payment_method' => $fee > 0 ? $method : null,
+            'payment_reference' => $fee > 0 && $method !== 'cash' ? $reference : null,
+            'payment_receipt_url' => $fee > 0 && $method !== 'cash' ? $receipt : null,
+            'payment_status' => $fee <= 0 ? 'none' : ($pending ? 'pending' : 'cash'),
+        ]);
+
+        if ($pending) {
+            // The organizer confirms channel payments by hand: put the receipt in
+            // their inbox so it doesn't sit unseen until someone opens the entries.
+            NotificationService::notify(
+                $tournament->organizer_id === null ? null : (int) $tournament->organizer_id,
+                'tournaments',
+                'tournament_payment_received',
+                "Payment sent for {$tournament->name}",
+                sprintf(
+                    '%s sent ₱%s by %s · ref %s. Check the receipt, then confirm their entry.',
+                    (string) $user->name,
+                    number_format($fee, 2),
+                    $method === 'gcash' ? 'GCash' : 'Maya',
+                    $reference,
+                ),
+                "/tournaments/{$tournament->slug}",
+            );
+        }
+
+        $tournament->load(['tenant.venueProfile', 'venue.venueProfile', 'participants.user', 'participants.partner', 'matches']);
+
+        return $this->successResponse(
+            data: CompetitionView::detail($tournament, (int) $user->id),
+            message: $pending
+                ? 'Registered. Your entry is held until the organizer confirms your payment.'
+                : 'Registered.',
+            code: Response::HTTP_CREATED,
+        );
+    }
+
+    /** Confirm or turn down the channel payment on an entry. */
+    public function decideEntryPayment(
+        Request $request,
+        Tournament $tournament,
+        int $participant,
+        string $decision,
+    ): JsonResponse {
+        /** @var User $user */
+        $user = $request->user();
+
+        if (! CompetitionView::canManage($tournament, (int) $user->id)) {
+            return $this->errorResponse(
+                message: "Only the tournament's organizers can confirm payments.",
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        if (! in_array($decision, ['confirm', 'reject'], true)) {
+            return $this->errorResponse(message: 'Choose confirm or reject.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $entry = TournamentParticipant::query()
+            ->where('tournament_id', $tournament->id)
+            ->find($participant);
+
+        if ($entry === null) {
+            return $this->errorResponse(message: 'Entry not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if ($entry->payment_status !== 'pending' || $entry->status !== 'pending_payment') {
+            return $this->errorResponse(
+                message: 'No channel payment is waiting for a decision.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $entry->update([
+            'status' => $decision === 'confirm' ? 'registered' : 'withdrawn',
+            'payment_status' => $decision === 'confirm' ? 'paid' : 'rejected',
         ]);
 
         $tournament->load(['tenant.venueProfile', 'venue.venueProfile', 'participants.user', 'participants.partner', 'matches']);
 
         return $this->successResponse(
             data: CompetitionView::detail($tournament, (int) $user->id),
-            message: 'Registered.',
-            code: Response::HTTP_CREATED,
+            message: $decision === 'confirm'
+                ? 'Payment confirmed. The entry is in the draw.'
+                : 'Payment turned down. The entry was withdrawn.',
         );
     }
 
@@ -378,7 +632,9 @@ class TournamentController extends Controller
             );
         }
 
+        // Entries whose fee is still unconfirmed don't go into the draw.
         $entries = CompetitionView::activeEntries($tournament)
+            ->reject(fn (TournamentParticipant $entry): bool => $entry->status === 'pending_payment')
             ->sort(function (TournamentParticipant $a, TournamentParticipant $b) use ($tournament): int {
                 return CompetitionView::entryRating($b, CompetitionView::matchType($tournament->match_type))
                     <=> CompetitionView::entryRating($a, CompetitionView::matchType($tournament->match_type))
@@ -398,18 +654,37 @@ class TournamentController extends Controller
             );
         }
 
-        GameMatch::query()->where('tournament_id', $tournament->id)->delete();
-        TournamentMatch::query()->where('tournament_id', $tournament->id)->delete();
+        $duplicates = $entries
+            ->flatMap(fn (TournamentParticipant $entry): array => array_filter([$entry->user_id, $entry->partner_id]))
+            ->countBy()
+            ->filter(fn (int $count): bool => $count > 1);
 
-        foreach ($entries as $index => $entry) {
-            $entry->update([
-                'seed' => $index + 1,
-                'rating' => CompetitionView::entryRating($entry, CompetitionView::matchType($tournament->match_type)),
-            ]);
+        if ($duplicates->isNotEmpty()) {
+            $names = User::query()
+                ->whereIn('id', $duplicates->keys()->all())
+                ->pluck('name')
+                ->all();
+
+            return $this->errorResponse(
+                message: 'Each player can only be on one team. Remove the duplicate entry for '.implode(', ', $names).' before starting.',
+                code: Response::HTTP_CONFLICT,
+            );
         }
 
-        $tournament->update(['status' => 'in_progress']);
-        TournamentDraw::build($tournament, $entries);
+        DB::transaction(function () use ($entries, $tournament): void {
+            GameMatch::query()->where('tournament_id', $tournament->id)->delete();
+            TournamentMatch::query()->where('tournament_id', $tournament->id)->delete();
+
+            foreach ($entries as $index => $entry) {
+                $entry->update([
+                    'seed' => $index + 1,
+                    'rating' => CompetitionView::entryRating($entry, CompetitionView::matchType($tournament->match_type)),
+                ]);
+            }
+
+            TournamentDraw::build($tournament, $entries);
+            $tournament->update(['status' => 'in_progress']);
+        });
 
         $total = $entries->count();
 

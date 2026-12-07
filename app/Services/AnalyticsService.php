@@ -2,7 +2,6 @@
 
 namespace App\Services;
 
-use App\Models\Advertisement;
 use App\Models\Booking;
 use App\Models\Club;
 use App\Models\Facility;
@@ -55,13 +54,7 @@ class AnalyticsService
             ],
             'tournaments' => [
                 'total' => Tournament::count(),
-            ],
-            'advertisements' => [
-                'active' => Advertisement::active()->count(),
-                'total_impressions' => (int) Advertisement::sum('impressions_count'),
-                'total_clicks' => (int) Advertisement::sum('clicks_count'),
-            ],
-        ]);
+            ],        ]);
     }
 
     /**
@@ -254,39 +247,6 @@ class AnalyticsService
                 'total_registrations' => DB::table('tournament_participants')->count(),
                 'in_period' => Tournament::whereBetween('created_at', [$start, $end])->count(),
                 'trend' => $this->timeSeries(Tournament::query(), 'created_at', $start, $end, $period),
-            ];
-        });
-    }
-
-    /**
-     * @return array<string, mixed>
-     */
-    public function advertisementAnalytics(?Carbon $startDate = null, ?Carbon $endDate = null): array
-    {
-        [$start, $end] = $this->resolveDates($startDate, $endDate);
-
-        return Cache::remember("analytics:advertisements:{$start}:{$end}", self::CACHE_TTL, function (): array {
-            $totalImpressions = (int) Advertisement::sum('impressions_count');
-            $totalClicks = (int) Advertisement::sum('clicks_count');
-
-            $topAds = Advertisement::orderByDesc('clicks_count')
-                ->take(10)
-                ->get(['id', 'title', 'placement', 'impressions_count', 'clicks_count']);
-
-            $byPlacement = Advertisement::select('placement', DB::raw('sum(impressions_count) as impressions'), DB::raw('sum(clicks_count) as clicks'))
-                ->groupBy('placement')
-                ->get()
-                ->keyBy('placement')
-                ->toArray();
-
-            return [
-                'total_ads' => Advertisement::count(),
-                'active_ads' => Advertisement::active()->count(),
-                'total_impressions' => $totalImpressions,
-                'total_clicks' => $totalClicks,
-                'overall_ctr' => $totalImpressions > 0 ? round(($totalClicks / $totalImpressions) * 100, 2) : 0,
-                'top_ads' => $topAds,
-                'by_placement' => $byPlacement,
             ];
         });
     }

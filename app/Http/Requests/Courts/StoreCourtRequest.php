@@ -26,7 +26,7 @@ class StoreCourtRequest extends FormRequest
             // Gallery photos are optional here so the existing court form keeps working;
             // they can also be added later through the image endpoints.
             'images' => ['nullable', 'array', 'max:'.CourtImage::MAX_PER_COURT],
-            'images.*' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
+            'images.*' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:10240'],
         ];
     }
 }

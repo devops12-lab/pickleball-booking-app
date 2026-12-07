@@ -11,6 +11,9 @@ use App\Models\ClubMembershipPlan;
 use App\Models\Court;
 use App\Models\OpenPlaySession;
 use App\Models\Tenant;
+use App\Services\BookingAvailabilityService;
+use App\Services\FileUploadService;
+use App\Support\Compat\CommunityRemoval;
 use App\Support\Compat\CommunityView;
 use App\Support\Compat\Contract;
 use App\Support\Compat\MembershipView;
@@ -139,6 +142,63 @@ class CommunityController extends Controller
     }
 
     /**
+     * `POST /communities/media` — upload a community logo (max 5 MB) or cover
+     * image (max 10 MB) and return its public URL for use in club forms.
+     */
+    public function uploadMedia(Request $request): JsonResponse
+    {
+        $viewer = (int) $request->user()->id;
+
+        $canManageExisting = ClubMember::query()
+            ->where('user_id', $viewer)
+            ->whereIn('role', ['owner', 'admin'])
+            ->where('status', 'active')
+            ->exists();
+
+        if (! $request->user()->canStartClub() && ! $canManageExisting) {
+            return $this->errorResponse(
+                message: CommunityView::START_CLUB_DENIED,
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $field = $request->hasFile('image')
+            ? 'image'
+            : ($request->hasFile('file') ? 'file' : 'image');
+
+        $kind = strtolower(trim((string) ($request->input('kind') ?? $request->input('slot') ?? $request->input('type') ?? '')));
+        $isLogo = $kind === 'logo';
+        $maxKilobytes = $isLogo ? 5120 : 10240;
+        $maxMegabytes = $isLogo ? 5 : 10;
+        $directory = match ($kind) {
+            'logo' => 'communities/logos',
+            'cover' => 'communities/covers',
+            default => 'communities/media',
+        };
+
+        $request->validate([
+            $field => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:'.$maxKilobytes],
+        ], [
+            $field.'.uploaded' => 'That image is too large for the server to accept. Please resize it and try again.',
+            $field.'.max' => "Keep the image under {$maxMegabytes} MB.",
+            $field.'.mimes' => 'Upload a JPG, PNG or WebP image.',
+            $field.'.image' => 'That file is not a valid image. Use a JPG, PNG or WebP photo.',
+        ]);
+
+        $upload = app(FileUploadService::class);
+        $path = $upload->upload($request->file($field), $directory);
+
+        return $this->successResponse(
+            data: [
+                'url' => $upload->url($path),
+                'path' => $path,
+            ],
+            message: 'Image uploaded.',
+            code: Response::HTTP_CREATED,
+        );
+    }
+
+    /**
      * `POST /communities` — start a community club.
      *
      * The creator becomes its owner and gets a free "Member" plan, the same
@@ -146,6 +206,13 @@ class CommunityController extends Controller
      */
     public function store(Request $request): JsonResponse
     {
+        if (! $request->user()->canStartClub()) {
+            return $this->errorResponse(
+                message: CommunityView::START_CLUB_DENIED,
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
         $viewer = (int) $request->user()->id;
         $input = $this->communityInput($request);
         $errors = $this->communityErrors($input, null);
@@ -221,6 +288,30 @@ class CommunityController extends Controller
     }
 
     /**
+     * `DELETE /communities/:id` — a club's organizers remove it and everything
+     * it hosted. Players' membership rows go with it.
+     */
+    public function destroy(Request $request, Club $club): JsonResponse
+    {
+        $viewer = (int) $request->user()->id;
+
+        if (! CommunityView::canManageCommunity($club, $viewer)) {
+            return $this->errorResponse(
+                message: "Only the club's owners and admins can delete it.",
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $name = (string) $club->name;
+        $removed = CommunityRemoval::purge($club);
+
+        return $this->successResponse(
+            data: ['deleted' => true, ...$removed],
+            message: "{$name} was deleted.",
+        );
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function communityInput(Request $request): array
@@ -266,8 +357,8 @@ class CommunityController extends Controller
             'contact_phone' => ['nullable', 'string'],
             'join_policy' => ['required', 'in:open,approval'],
             'cancellation_hours' => ['required', 'integer', 'between:0,72'],
-            'logo_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
-            'cover_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
+            'logo_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
+            'cover_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
             'waiver' => ['required', 'string', 'min:40', 'max:6000'],
             'payment_options.in_person' => ['boolean'],
             'payment_options.gcash' => ['nullable', 'array'],
@@ -402,17 +493,12 @@ class CommunityController extends Controller
      */
     public function courtOptions(Request $request, string $venue): JsonResponse
     {
-        $tenant = Tenant::query()->where('slug', $venue)->first();
-
-        if ($tenant === null && ctype_digit($venue)) {
-            $tenant = Tenant::query()->find((int) $venue);
-        }
+        $tenant = $this->findVenue($venue);
 
         if ($tenant === null) {
             return $this->errorResponse(message: 'Venue not found.', code: Response::HTTP_NOT_FOUND);
         }
 
-        $tenant->loadMissing(['venueProfile', 'subscription']);
         $club = Contract::club($tenant);
 
         if ($club['status'] !== 'active' || $club['read_only']) {
@@ -480,6 +566,78 @@ class CommunityController extends Controller
     }
 
     /**
+     * `GET /venues/:venue/hours?date=YYYY-MM-DD`
+     *
+     * When the venue's courts are open that day, so the session time pickers
+     * offer only those hours. A 06:00-03:00 day closes the next morning, so
+     * the close instant is what callers should trust, not its clock time.
+     */
+    public function hours(Request $request, string $venue): JsonResponse
+    {
+        $tenant = $this->findVenue($venue);
+
+        if ($tenant === null) {
+            return $this->errorResponse(message: 'Venue not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $club = Contract::club($tenant);
+
+        if ($club['status'] !== 'active' || $club['read_only']) {
+            return $this->errorResponse(message: 'Venue not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $timezone = (string) $club['timezone'];
+        $raw = trim((string) $request->query('date', ''));
+
+        try {
+            $date = $raw !== '' ? CarbonImmutable::parse($raw, $timezone) : CarbonImmutable::now($timezone);
+        } catch (Throwable) {
+            return $this->errorResponse(
+                message: 'Choose a date.',
+                errors: ['date' => ['Choose a date.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $tenant->loadMissing('courts.operatingHours');
+        $day = $date->toDateString();
+
+        $spans = $tenant->courts
+            ->filter(fn (Court $court): bool => Contract::court($court)['status'] === 'active')
+            ->map(fn (Court $court) => collect(Contract::hours($court))->firstWhere('weekday', $date->dayOfWeek))
+            ->filter(fn (?array $hours): bool => $hours !== null && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at'])
+            ->map(fn (array $hours): array => ['opens_at' => (string) $hours['opens_at'], 'closes_at' => (string) $hours['closes_at']])
+            ->values()
+            ->all();
+
+        if ($spans === []) {
+            return $this->successResponse(data: ['date' => $day, 'opens_at' => null, 'closes_at' => null]);
+        }
+
+        [$open, $close] = Contract::widestWindow($day, $spans, $timezone);
+
+        return $this->successResponse(data: [
+            'date' => $day,
+            'opens_at' => $open->toIso8601String(),
+            'closes_at' => $close->toIso8601String(),
+        ]);
+    }
+
+    /**
+     * A venue by slug or id, with the relations the public views read.
+     */
+    private function findVenue(string $venue): ?Tenant
+    {
+        $tenant = Tenant::query()->where('slug', $venue)->first();
+
+        if ($tenant === null && ctype_digit($venue)) {
+            $tenant = Tenant::query()->find((int) $venue);
+        }
+
+        return $tenant?->loadMissing(['venueProfile', 'subscription']);
+    }
+
+    /**
      * Why a court cannot host that range, or null when it can.
      */
     private function unavailableReason(
@@ -495,14 +653,14 @@ class CommunityController extends Controller
             return $status === 'maintenance' ? 'Under maintenance.' : 'Not taking bookings.';
         }
 
-        $hours = collect(Contract::hours($court))->firstWhere('weekday', $start->dayOfWeek);
+        // Compare instants, not clock strings: a court open 06:00-03:00 would
+        // otherwise look closed for every session that ends after 03:00.
+        if (! app(BookingAvailabilityService::class)->isWithinOperatingHours($court, $start, $end)) {
+            $hours = collect(Contract::hours($court))->firstWhere('weekday', $start->dayOfWeek);
 
-        if (! $hours || $hours['is_closed'] || ! $hours['opens_at'] || ! $hours['closes_at']) {
-            return 'Closed that day.';
-        }
-
-        if ($start->format('H:i') < $hours['opens_at'] || $end->format('H:i') > $hours['closes_at']) {
-            return "Outside opening hours ({$hours['opens_at']}–{$hours['closes_at']}).";
+            return $hours && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at']
+                ? "Outside opening hours ({$hours['opens_at']}–{$hours['closes_at']})."
+                : 'Closed that day.';
         }
 
         $booking = Booking::query()

@@ -13,6 +13,7 @@ use App\Models\Tenant;
 use App\Models\User;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
+use App\Services\Mail\BookingMailService;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
 use Carbon\CarbonImmutable;
@@ -33,6 +34,7 @@ class BookingController extends Controller
     public function __construct(
         protected BookingAvailabilityService $availabilityService,
         protected BookingHoldService $holds,
+        protected BookingMailService $mail,
     ) {}
 
     public function show(Tenant $club, Booking $booking): JsonResponse
@@ -74,11 +76,12 @@ class BookingController extends Controller
 
         $player = isset($data['player_id']) ? User::find($data['player_id']) : null;
 
-        if (! $player) {
-            // This backend's bookings require a user account; anonymous walk-ins
-            // need a guest record that does not exist here yet.
+        // A walk-in is usually someone without an account, so a guest booking with
+        // just a name is enough; a name is the one thing the desk needs to print.
+        if (! $player && blank($data['guest_name'] ?? null)) {
             return $this->errorResponse(
-                'Walk-in bookings need an existing player_id in this backend.',
+                'Pick a player or enter the guest name.',
+                errors: ['guest_name' => ['Pick a player or enter the guest name.']],
                 code: Response::HTTP_UNPROCESSABLE_ENTITY
             );
         }
@@ -110,7 +113,9 @@ class BookingController extends Controller
             return Booking::create([
                 'tenant_id' => $club->id,
                 'court_id' => $court->id,
-                'user_id' => $player->id,
+                'user_id' => $player?->id,
+                'guest_name' => $player ? null : trim((string) $data['guest_name']),
+                'guest_phone' => $player ? null : ($data['guest_phone'] ?? null),
                 'created_by' => $request->user()->id,
                 'booking_reference' => 'BK-'.strtoupper(Str::random(8)),
                 'starts_at' => $startsLocal->setTimezone('UTC')->toDateTimeString(),
@@ -144,7 +149,8 @@ class BookingController extends Controller
         }
 
         $data = $request->validate([
-            'amount' => ['required', 'regex:/^-?\d+\.\d{2}$/'],
+            // Whole pesos are fine: 400 means ₱400.00.
+            'amount' => ['required', 'regex:/^\d+(\.\d{1,2})?$/'],
             'method' => ['required', 'in:cash,gcash_at_venue,maya_at_venue,card_at_venue,other'],
             'reference_number' => ['nullable', 'string', 'max:100'],
         ]);
@@ -159,6 +165,9 @@ class BookingController extends Controller
             'transaction_reference' => $data['reference_number'] ?? 'PMT-'.strtoupper(Str::random(10)),
             'status' => 'verified',
         ]);
+
+        // With the last payment in, a confirmed booking is settled: tell the player.
+        $this->mail->sendBookingPaid($booking);
 
         return $this->successResponse(
             data: Contract::paymentRecord($payment->load('user')),
@@ -179,7 +188,7 @@ class BookingController extends Controller
         }
 
         $data = $request->validate([
-            'amount' => ['required', 'regex:/^-?\d+\.\d{2}$/'],
+            'amount' => ['required', 'regex:/^\d+(\.\d{1,2})?$/'],
             'adjustment_type' => ['required', 'in:refund,correction'],
             'reason' => ['required', 'string', 'max:300'],
         ]);
@@ -226,7 +235,8 @@ class BookingController extends Controller
     }
 
     /**
-     * Bookings with a receipt waiting for staff to check.
+     * Bookings with a receipt waiting for staff to check. Only a pending booking holds a
+     * court for its receipt, so a cancelled one is left out even if it kept a stale receipt.
      */
     public function receipts(Tenant $club): JsonResponse
     {
@@ -238,6 +248,7 @@ class BookingController extends Controller
 
         $bookings = Booking::query()
             ->where('tenant_id', $club->id)
+            ->where('status', 'pending')
             ->whereHas('receipts', fn ($query) => $query->where('status', 'in_review'))
             ->with(['user', 'creator', 'payments', 'receipts.reviewer'])
             ->orderBy('starts_at')
@@ -257,6 +268,13 @@ class BookingController extends Controller
 
         if (! $this->belongsToClub($club, $booking->tenant_id)) {
             return $this->errorResponse('Booking not found in this club.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if (in_array($booking->status, ['cancelled', 'expired'], true)) {
+            return $this->errorResponse(
+                message: 'This booking was cancelled, so there is no receipt to check.',
+                code: Response::HTTP_CONFLICT,
+            );
         }
 
         $receipt = $booking->receipts()->latest('id')->first();
@@ -315,6 +333,11 @@ class BookingController extends Controller
                 'reviewed_by' => $request->user()->id,
                 'reviewed_at' => now(),
             ]);
+        }
+
+        if ($rejection === null) {
+            // Approving a receipt records the money, so the booking can now be settled.
+            $this->mail->sendBookingPaid($booking->fresh());
         }
 
         if ($booking->user_id !== null) {

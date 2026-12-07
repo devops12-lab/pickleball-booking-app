@@ -9,12 +9,12 @@ use App\Models\CourtBlockedSchedule;
 use App\Models\Tenant;
 use App\Models\VenueProfile;
 use App\Services\BookingAvailabilityService;
+use App\Services\FileUploadService;
 use App\Support\Compat\Contract;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
-use Illuminate\Support\Facades\Cache;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -82,14 +82,13 @@ class DiscoveryController extends Controller
         $lat = $hasPoint ? (float) $latRaw : 0.0;
         $lng = $hasPoint ? (float) $lngRaw : 0.0;
 
-        $tenants = Cache::remember('discovery:tenants', 60, function () {
-            return Tenant::query()
-                ->with(['venueProfile', 'subscription', 'courts.operatingHours', 'courts.priceRules'])
-                ->withCount(['openPlaySessions as upcoming_session_count' => function ($query): void {
-                    $query->where('starts_at', '>=', now())->where('status', '!=', 'cancelled');
-                }])
-                ->get();
-        });
+        // Models are not cached here: the cache store cannot unserialize them.
+        $tenants = Tenant::query()
+            ->with(['venueProfile', 'subscription', 'courts.operatingHours', 'courts.priceRules', 'courts.images'])
+            ->withCount(['openPlaySessions as upcoming_session_count' => function ($query): void {
+                $query->where('starts_at', '>=', now())->where('status', '!=', 'cancelled');
+            }])
+            ->get();
 
         $results = [];
 
@@ -164,8 +163,8 @@ class DiscoveryController extends Controller
                 continue;
             }
 
-            $today = $this->todayHours($matching, $club['timezone']);
-            $nowClock = CarbonImmutable::now($club['timezone'])->format('H:i');
+            $window = $this->todayWindow($matching, $club['timezone']);
+            $now = CarbonImmutable::now($club['timezone']);
 
             $results[] = [
                 'id' => (string) $tenant->id,
@@ -179,7 +178,8 @@ class DiscoveryController extends Controller
                 'longitude' => (float) $profile->longitude,
                 'distance_km' => $distance,
                 'logo_url' => $club['logo_url'],
-                'cover_url' => $club['cover_url'],
+                // Court galleries stand in for a venue cover until one is uploaded.
+                'cover_url' => Contract::venueCover($tenant),
                 'amenities' => $amenities,
                 'courts' => $matching->map(fn (Court $court): array => [
                     'id' => (string) $court->id,
@@ -190,8 +190,13 @@ class DiscoveryController extends Controller
                 ])->all(),
                 'price_from' => Contract::money($matching->min(fn (Court $court) => (float) $court->hourly_rate)),
                 'currency' => Contract::CURRENCY,
-                'open_now' => $today !== null && $nowClock >= $today['opens_at'] && $nowClock < $today['closes_at'],
-                'today' => $today,
+                'open_now' => $window !== null
+                    && $now->greaterThanOrEqualTo($window[0])
+                    && $now->lessThan($window[1]),
+                'today' => $window === null ? null : [
+                    'opens_at' => $window[0]->format('H:i'),
+                    'closes_at' => $window[1]->format('H:i'),
+                ],
                 'upcoming_session_count' => (int) $tenant->upcoming_session_count,
                 'bookable' => $bookable,
                 'guest_booking' => $bookable && (bool) ($settings['allow_guest_booking'] ?? false),
@@ -297,8 +302,7 @@ class DiscoveryController extends Controller
             return $this->successResponse(data: [], message: 'The court is closed on that day.');
         }
 
-        $opensAt = CarbonImmutable::parse("{$date} {$hours['opens_at']}", $timezone);
-        $closesAt = CarbonImmutable::parse("{$date} {$hours['closes_at']}", $timezone);
+        [$opensAt, $closesAt] = Contract::hoursWindow($date, $hours['opens_at'], $hours['closes_at'], $timezone);
         $now = CarbonImmutable::now($timezone);
 
         $slots = [];
@@ -344,7 +348,7 @@ class DiscoveryController extends Controller
         [$tenant, $profile, $club] = $venue;
         $settings = $club['settings'];
 
-        $court->load(['operatingHours', 'priceRules']);
+        $court->load(['operatingHours', 'priceRules', 'images']);
 
         $closures = CourtBlockedSchedule::query()
             ->where('court_id', $court->id)
@@ -383,6 +387,11 @@ class DiscoveryController extends Controller
                 'booking_window_days' => (int) ($settings['booking_window_days'] ?? 30),
                 'bookable' => (bool) ($settings['allow_online_booking'] ?? true),
             ],
+            'images' => $court->images->map(fn ($image): array => [
+                'id' => (string) $image->id,
+                'url' => app(FileUploadService::class)->url($image->image_path),
+                'sort_order' => (int) $image->sort_order,
+            ])->values()->all(),
             'hours' => Contract::hours($court),
             'price_rules' => Contract::priceRules($court),
             'closures' => $closures,
@@ -419,35 +428,28 @@ class DiscoveryController extends Controller
     }
 
     /**
-     * Today's opening range across the courts, in the venue's own time.
+     * Today's opening range across the courts, in the venue's own time. The
+     * close can land on tomorrow when a court stays open past midnight.
      *
      * @param  Collection<int, Court>  $courts
-     * @return array{opens_at: string, closes_at: string}|null
+     * @return array{0: CarbonImmutable, 1: CarbonImmutable}|null
      */
-    private function todayHours($courts, string $timezone): ?array
+    private function todayWindow($courts, string $timezone): ?array
     {
-        $weekday = CarbonImmutable::now($timezone)->dayOfWeek;
-        $opens = [];
-        $closes = [];
+        $date = CarbonImmutable::now($timezone)->toDateString();
+        $weekday = CarbonImmutable::createFromFormat('Y-m-d', $date, $timezone)->dayOfWeek;
+        $spans = [];
 
         foreach ($courts as $court) {
             $court->loadMissing('operatingHours');
             $hours = collect(Contract::hours($court))->firstWhere('weekday', $weekday);
 
             if ($hours && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at']) {
-                $opens[] = $hours['opens_at'];
-                $closes[] = $hours['closes_at'];
+                $spans[] = ['opens_at' => $hours['opens_at'], 'closes_at' => $hours['closes_at']];
             }
         }
 
-        if ($opens === []) {
-            return null;
-        }
-
-        sort($opens);
-        sort($closes);
-
-        return ['opens_at' => $opens[0], 'closes_at' => $closes[count($closes) - 1]];
+        return $spans === [] ? null : Contract::widestWindow($date, $spans, $timezone);
     }
 
     /**
@@ -473,8 +475,7 @@ class DiscoveryController extends Controller
                 continue;
             }
 
-            $opensAt = CarbonImmutable::parse("{$date} {$hours['opens_at']}", $timezone);
-            $closesAt = CarbonImmutable::parse("{$date} {$hours['closes_at']}", $timezone);
+            [$opensAt, $closesAt] = Contract::hoursWindow($date, $hours['opens_at'], $hours['closes_at'], $timezone);
 
             for ($start = $opensAt; $start->addHour()->lessThanOrEqualTo($closesAt); $start = $start->addHour()) {
                 if ($start->lessThanOrEqualTo($now)) {

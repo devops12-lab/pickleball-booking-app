@@ -24,6 +24,10 @@ class TournamentParticipant extends Model
         'seed',
         'rating',
         'status',
+        'payment_method',
+        'payment_reference',
+        'payment_receipt_url',
+        'payment_status',
     ];
 
     protected function casts(): array

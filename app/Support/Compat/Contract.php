@@ -2,14 +2,17 @@
 
 namespace App\Support\Compat;
 
+use App\Enums\TenantPaymentMethodType;
 use App\Models\Booking;
 use App\Models\BookingReceipt;
 use App\Models\Club;
 use App\Models\Court;
 use App\Models\GeoLocation;
 use App\Models\OpenPlaySession;
+use App\Models\OrganizerPaymentMethod;
 use App\Models\Payment;
 use App\Models\Refund;
+use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\TenantPaymentMethod;
 use App\Models\TenantSubscription;
@@ -58,6 +61,58 @@ class Contract
     }
 
     /**
+     * When a court opens and closes on one calendar date. A close at or before
+     * the open time is the midnight that ends the day, and "24:00" is that same
+     * midnight written out. So a court open 00:00-24:00, or 06:00-00:00, can be
+     * booked in every hour of the day without a second row.
+     *
+     * @return array{0: CarbonImmutable, 1: CarbonImmutable}
+     */
+    public static function hoursWindow(string $date, string $opensAt, string $closesAt, string $timezone): array
+    {
+        $open = CarbonImmutable::parse("{$date} {$opensAt}", $timezone);
+        $close = CarbonImmutable::parse("{$date} {$closesAt}", $timezone);
+
+        if ($close->lessThanOrEqualTo($open)) {
+            $close = $close->addDay();
+        }
+
+        return [$open, $close];
+    }
+
+    /**
+     * The widest window across several courts for one date: the earliest
+     * opening to the latest close. Close times are compared as instants, so a
+     * court open 06:00-03:00 keeps the day running past midnight even when
+     * another court closes at 23:00.
+     *
+     * @param  list<array{opens_at: string, closes_at: string}>  $spans
+     * @return array{0: CarbonImmutable, 1: CarbonImmutable}
+     */
+    public static function widestWindow(string $date, array $spans, string $timezone): array
+    {
+        $windows = array_map(
+            fn (array $span): array => self::hoursWindow($date, $span['opens_at'], $span['closes_at'], $timezone),
+            array_values($spans),
+        );
+
+        $open = $windows[0][0];
+        $close = $windows[0][1];
+
+        foreach ($windows as [$candidateOpen, $candidateClose]) {
+            if ($candidateOpen->lessThan($open)) {
+                $open = $candidateOpen;
+            }
+
+            if ($candidateClose->greaterThan($close)) {
+                $close = $candidateClose;
+            }
+        }
+
+        return [$open, $close];
+    }
+
+    /**
      * @return array{id: string, name: string}|null
      */
     /**
@@ -68,7 +123,7 @@ class Contract
      */
     public static function homeLocation(?string $barangayId): ?array
     {
-        $chain = \App\Models\GeoLocation::chain($barangayId);
+        $chain = GeoLocation::chain($barangayId);
 
         if ($chain === null) {
             return null;
@@ -217,6 +272,46 @@ class Contract
     }
 
     /**
+     * The photo players see for a venue on cards and the booking page: the
+     * venue's own cover, or the first photo in any court's gallery while the
+     * cover has not been uploaded yet. Owners upload photos per court, so a
+     * venue with only court photos would otherwise show a blank card.
+     */
+    public static function venueCover(Tenant $tenant): ?string
+    {
+        $cover = trim((string) ($tenant->venueProfile?->cover_url ?? ''));
+
+        if ($cover !== '') {
+            return $cover;
+        }
+
+        $courts = $tenant->relationLoaded('courts')
+            ? $tenant->courts
+            : $tenant->courts()->with('images')->orderBy('id')->get();
+
+        foreach ($courts as $court) {
+            $cover = self::courtCover($court);
+
+            if ($cover !== null) {
+                return $cover;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * One court's photo for a card or a court page: its first gallery image.
+     */
+    public static function courtCover(Court $court): ?string
+    {
+        $court->loadMissing('images');
+        $image = $court->images->first();
+
+        return $image === null ? null : app(FileUploadService::class)->url($image->image_path);
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public static function court(Court $court): array
@@ -246,6 +341,100 @@ class Contract
     /**
      * A facility payment channel as the owner portal reads it.
      */
+    /**
+     * Court checkout, read from the venue's one list of payment methods: cash
+     * at the desk, GCash and Maya. Adding or pausing a channel changes both
+     * court bookings and open play/tournament fees.
+     *
+     * @return array{pay_at_court: bool, gcash: array<string, mixed>|null, maya: array<string, mixed>|null, require_prepayment: bool}
+     */
+    public static function bookingPayments(Tenant $tenant): array
+    {
+        $methods = $tenant->paymentMethods()
+            ->where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get();
+
+        $wallet = function (string $type) use ($methods): ?array {
+            $method = $methods->first(fn (TenantPaymentMethod $candidate): bool => ($candidate->type instanceof TenantPaymentMethodType
+                ? $candidate->type->value
+                : (string) $candidate->type) === $type);
+
+            if ($method === null || (string) ($method->account_number ?? '') === '') {
+                return null;
+            }
+
+            return [
+                'account_name' => (string) ($method->account_name ?: $method->name),
+                'account_number' => (string) $method->account_number,
+                'qr_url' => ($method->qr_image ?? '') !== ''
+                    ? app(FileUploadService::class)->url($method->qr_image)
+                    : null,
+            ];
+        };
+
+        return [
+            'pay_at_court' => $methods->contains(fn (TenantPaymentMethod $method): bool => $method->type === TenantPaymentMethodType::Cash),
+            'gcash' => $wallet('gcash'),
+            'maya' => $wallet('maya'),
+            'require_prepayment' => false,
+        ];
+    }
+
+    /**
+     * Map an organizer's channel to the same checkout shape venues use.
+     *
+     * @return array<string, mixed>
+     */
+    public static function organizerPaymentMethod(OrganizerPaymentMethod $method): array
+    {
+        return [
+            'id' => (string) $method->id,
+            'name' => (string) $method->name,
+            'type' => $method->type->value,
+            'type_label' => $method->type->label(),
+            'account_name' => $method->account_name,
+            'account_number' => $method->account_number,
+            'instructions' => $method->instructions,
+            'qr_image_url' => ($method->qr_image ?? '') !== ''
+                ? app(FileUploadService::class)->url($method->qr_image)
+                : null,
+            'is_active' => (bool) $method->is_active,
+            'sort_order' => (int) $method->sort_order,
+        ];
+    }
+
+    /**
+     * The channels players see when they join a session or register for a
+     * tournament: the host's own list, or the venue's while the host has none.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public static function hostPaymentChannels(?int $hostId, ?Tenant $tenant): array
+    {
+        $own = $hostId === null
+            ? collect()
+            : OrganizerPaymentMethod::query()
+                ->where('user_id', $hostId)
+                ->where('is_active', true)
+                ->orderBy('sort_order')
+                ->orderBy('id')
+                ->get();
+
+        if ($own->isNotEmpty() || $tenant === null) {
+            return $own->map(fn (OrganizerPaymentMethod $method) => self::organizerPaymentMethod($method))->values()->all();
+        }
+
+        return $tenant->paymentMethods()->where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('id')
+            ->get()
+            ->map(fn (TenantPaymentMethod $method) => self::tenantPaymentMethod($method))
+            ->values()
+            ->all();
+    }
+
     public static function tenantPaymentMethod(TenantPaymentMethod $method): array
     {
         return [
@@ -256,7 +445,7 @@ class Contract
             'account_name' => $method->account_name,
             'account_number' => $method->account_number,
             'instructions' => $method->instructions,
-            'qr_image_url' => $method->qr_image !== null
+            'qr_image_url' => ($method->qr_image ?? '') !== ''
                 ? app(FileUploadService::class)->url($method->qr_image)
                 : null,
             'is_active' => (bool) $method->is_active,
@@ -333,6 +522,96 @@ class Contract
     }
 
     /**
+     * A plan an owner can choose, with this venue's usage beside each limit.
+     *
+     * @return array<string, mixed>
+     */
+    public static function planOption(Tenant $tenant, SubscriptionPlan $plan): array
+    {
+        $prices = self::planPrices($plan);
+
+        return [
+            'code' => (string) $plan->slug,
+            'name' => (string) $plan->name,
+            'price' => self::money($plan->price),
+            'currency' => self::CURRENCY,
+            'billing_interval' => $plan->billing_interval === 'yearly' ? 'year' : 'month',
+            'monthly_price' => $prices['monthly'],
+            'yearly_price' => $prices['yearly'],
+            'entitlements' => self::entitlements($tenant, $plan),
+        ];
+    }
+
+    /**
+     * What a plan costs for each term. A yearly plan only has a yearly price;
+     * monthly plans can be paid yearly for twelve monthly payments.
+     *
+     * @return array{monthly: string|null, yearly: string}
+     */
+    public static function planPrices(SubscriptionPlan $plan): array
+    {
+        $yearly = $plan->billing_interval === 'yearly'
+            ? (float) $plan->price
+            : (float) $plan->price * 12;
+
+        return [
+            'monthly' => $plan->billing_interval === 'yearly' ? null : self::money($plan->price),
+            'yearly' => self::money($yearly),
+        ];
+    }
+
+    /**
+     * @return array<int, array<string, mixed>>
+     */
+    private static function entitlements(Tenant $tenant, ?SubscriptionPlan $plan): array
+    {
+        if ($plan === null) {
+            return [];
+        }
+
+        $entitlements = [
+            [
+                'feature_key' => 'courts',
+                'label' => 'Courts',
+                'limit_value' => $plan->max_courts === null ? 'unlimited' : (string) $plan->max_courts,
+                'usage' => $tenant->courts()->count(),
+            ],
+            [
+                'feature_key' => 'staff',
+                'label' => 'Staff seats',
+                'limit_value' => $plan->max_staff === null ? 'unlimited' : (string) $plan->max_staff,
+                // The owner account is the venue itself, not one of its staff seats.
+                'usage' => $tenant->tenantUsers()
+                    ->where('status', 'active')
+                    ->whereHas('role', fn ($q) => $q->where('name', '!=', 'owner'))
+                    ->count(),
+            ],
+        ];
+
+        foreach ((array) ($plan->features ?? []) as $key => $value) {
+            if (is_int($key)) {
+                $entitlements[] = [
+                    'feature_key' => (string) $value,
+                    'label' => Str::headline((string) $value),
+                    'limit_value' => 'included',
+                ];
+
+                continue;
+            }
+
+            $entitlements[] = [
+                'feature_key' => (string) $key,
+                'label' => Str::headline((string) $key),
+                'limit_value' => is_bool($value)
+                    ? ($value ? 'included' : 'not_included')
+                    : (string) $value,
+            ];
+        }
+
+        return $entitlements;
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public static function subscription(Tenant $tenant, TenantSubscription $subscription): array
@@ -342,43 +621,12 @@ class Contract
         $plan = $subscription->plan;
         $trialEnds = $subscription->trial_ends_at;
         $trialDaysLeft = $trialEnds ? max((int) now()->diffInDays($trialEnds, false), 0) : null;
+        $prices = $plan === null ? ['monthly' => '0.00', 'yearly' => '0.00'] : self::planPrices($plan);
+        $term = in_array($subscription->billing_interval, ['month', 'year'], true)
+            ? $subscription->billing_interval
+            : ($plan?->billing_interval === 'yearly' ? 'year' : 'month');
 
-        $entitlements = [];
-
-        if ($plan) {
-            $entitlements[] = [
-                'feature_key' => 'courts',
-                'label' => 'Courts',
-                'limit_value' => $plan->max_courts === null ? 'unlimited' : (string) $plan->max_courts,
-                'usage' => $tenant->courts()->count(),
-            ];
-            $entitlements[] = [
-                'feature_key' => 'staff',
-                'label' => 'Staff seats',
-                'limit_value' => $plan->max_staff === null ? 'unlimited' : (string) $plan->max_staff,
-                'usage' => $tenant->tenantUsers()->where('status', 'active')->count(),
-            ];
-
-            foreach ((array) ($plan->features ?? []) as $key => $value) {
-                if (is_int($key)) {
-                    $entitlements[] = [
-                        'feature_key' => (string) $value,
-                        'label' => Str::headline((string) $value),
-                        'limit_value' => 'included',
-                    ];
-
-                    continue;
-                }
-
-                $entitlements[] = [
-                    'feature_key' => (string) $key,
-                    'label' => Str::headline((string) $key),
-                    'limit_value' => is_bool($value)
-                        ? ($value ? 'included' : 'not_included')
-                        : (string) $value,
-                ];
-            }
-        }
+        $entitlements = self::entitlements($tenant, $plan);
 
         $status = match ((string) $subscription->status) {
             'active' => 'active',
@@ -397,9 +645,11 @@ class Contract
             'plan' => [
                 'code' => (string) ($plan?->slug ?? ''),
                 'name' => (string) ($plan?->name ?? ''),
-                'price' => self::money($plan?->price ?? 0),
+                'price' => $term === 'year' ? $prices['yearly'] : ($prices['monthly'] ?? $prices['yearly']),
                 'currency' => self::CURRENCY,
-                'billing_interval' => $plan?->billing_interval === 'yearly' ? 'year' : 'month',
+                'billing_interval' => $term,
+                'monthly_price' => $prices['monthly'],
+                'yearly_price' => $prices['yearly'],
             ],
             'trial_starts_at' => $status === 'trialing' ? $subscription->starts_at?->toIso8601String() : null,
             'trial_ends_at' => $trialEnds?->toIso8601String(),
@@ -412,6 +662,9 @@ class Contract
                 'invoice_number' => (string) $invoice->invoice_number,
                 'amount' => self::money($invoice->amount),
                 'currency' => self::CURRENCY,
+                'billing_interval' => in_array($invoice->billing_interval, ['month', 'year'], true)
+                    ? $invoice->billing_interval
+                    : 'month',
                 'status' => match ((string) $invoice->status) {
                     'paid' => 'paid',
                     'pending', 'issued' => 'issued',
@@ -656,6 +909,19 @@ class Contract
      */
     public static function organizerRef(string $type, int $id, ?Tenant $tenant = null, ?Club $club = null): array
     {
+        // An organizer without a club runs sessions under their own account.
+        if ($type === 'personal') {
+            $user = User::query()->find($id);
+
+            return [
+                'type' => 'personal',
+                'id' => (string) $id,
+                'slug' => '',
+                'name' => (string) ($user?->name ?? 'Organizer'),
+                'logo_url' => null,
+            ];
+        }
+
         if ($type === 'community' && $club !== null) {
             return [
                 'type' => 'community',
@@ -713,7 +979,9 @@ class Contract
         $tenant = $session->tenant;
         $profile = $tenant?->venueProfile;
         $settings = self::settings($profile);
-        $type = $session->organizer_type === 'community' ? 'community' : 'venue';
+        $type = $session->organizer_type === 'community' || $session->organizer_type === 'personal'
+            ? $session->organizer_type
+            : 'venue';
 
         $participants = $session->participants;
         $active = $participants->filter(fn ($p) => in_array($p->status, ['registered', 'checked_in', 'completed'], true));
@@ -739,6 +1007,11 @@ class Contract
             ],
             'host' => self::person($session->host)
                 ?? ['id' => (string) ($session->host_id ?? 0), 'name' => 'Host'],
+            // The host's own channels; the venue's list applies while they have none.
+            'payment_channels' => self::hostPaymentChannels(
+                $session->host_id === null ? null : (int) $session->host_id,
+                $tenant,
+            ),
             'title' => (string) $session->title,
             'description' => (string) ($session->description ?? ''),
             'session_type' => (string) ($session->session_type ?: 'open_play'),
@@ -798,6 +1071,12 @@ class Contract
                 ->sortBy(fn ($p) => $p->created_at?->getTimestamp() ?? 0)
                 ->map(function ($p) use ($session): array {
                     $profile = DB::table('player_profiles')->where('user_id', $p->user_id)->value('skill_level');
+                    $pending = $session->feePayments
+                        ->where('kind', 'session_fee')
+                        ->where('open_play_participant_id', $p->id)
+                        ->where('status', 'pending')
+                        ->sortByDesc('id')
+                        ->first();
 
                     return [
                         'id' => (string) $p->id,
@@ -815,6 +1094,9 @@ class Contract
                         'fee_due' => self::money($p->fee_due),
                         'fee_paid' => self::money(self::participantFeePaid($session, $p)),
                         'fee_status' => self::participantFeeStatus($session, $p),
+                        'payment_method' => $pending?->method,
+                        'payment_reference' => $pending?->reference_number,
+                        'receipt_url' => $pending?->receipt_url,
                         'games_played' => (int) $p->games_played,
                     ];
                 })
@@ -841,6 +1123,7 @@ class Contract
         return max(0, (float) $session->feePayments
             ->where('kind', 'session_fee')
             ->where('open_play_participant_id', $participant->id)
+            ->where('status', 'confirmed')
             ->sum(fn ($payment) => (float) $payment->amount - (float) $payment->refunds->sum('amount')));
     }
 
@@ -849,8 +1132,10 @@ class Contract
         $payments = $session->feePayments
             ->where('kind', 'session_fee')
             ->where('open_play_participant_id', $participant->id);
-        $paid = (float) $payments->sum('amount');
-        $refunded = (float) $payments->sum(fn ($payment) => (float) $payment->refunds->sum('amount'));
+        $paid = (float) $payments->where('status', 'confirmed')->sum('amount');
+        $refunded = (float) $payments->where('status', 'confirmed')
+            ->sum(fn ($payment) => (float) $payment->refunds->sum('amount'));
+        $pending = $payments->where('status', 'pending')->isNotEmpty();
 
         if ($paid > 0 && $refunded >= $paid) {
             return 'refunded';
@@ -860,7 +1145,11 @@ class Contract
             return 'free';
         }
 
-        return $paid - $refunded >= (float) $participant->fee_due ? 'paid' : 'unpaid';
+        if ($paid - $refunded >= (float) $participant->fee_due) {
+            return 'paid';
+        }
+
+        return $pending ? 'pending' : 'unpaid';
     }
 
     public static function bookingDetail(Booking $booking): array

@@ -2,28 +2,65 @@
 
 namespace Database\Seeders;
 
+use App\Enums\PlatformPaymentMethodType;
+use App\Models\PlatformPaymentMethod;
+use App\Models\PlayerStatistic;
+use App\Models\Role;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
+use App\Models\TenantUser;
+use App\Models\User;
 use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\Hash;
 
 class PlatformAdminSeeder extends Seeder
 {
     /**
-     * Seed the system tenant and subscription plans.
+     * Seed the demo Super Admin, the system tenant and subscription plans.
      *
-     * Admin accounts are created via `php artisan admin:create`.
+     * Production admin accounts are created via `php artisan admin:create`.
      */
     public function run(): void
     {
+        $adminRole = Role::where('name', 'system_admin')->first();
+
+        $admin = User::firstOrCreate(
+            ['email' => 'admin@courtflex.test'],
+            [
+                'name' => 'CourtFlex Administrator',
+                'password' => Hash::make('Password123!'),
+                'account_status' => 'active',
+                'email_verified_at' => now(),
+            ]
+        );
+
+        PlayerStatistic::firstOrCreate(
+            ['user_id' => $admin->id],
+            ['current_rating' => 1500.00]
+        );
+
         // System tenant for platform-wide operations
-        Tenant::firstOrCreate(
+        $systemTenant = Tenant::firstOrCreate(
             ['slug' => 'platform-admin'],
             [
                 'name' => 'CourtFlex Platform System',
-                'business_email' => null,
+                'business_email' => 'admin@courtflex.test',
                 'status' => 'active',
             ]
         );
+
+        if ($adminRole !== null) {
+            TenantUser::firstOrCreate(
+                [
+                    'tenant_id' => $systemTenant->id,
+                    'user_id' => $admin->id,
+                ],
+                [
+                    'role_id' => $adminRole->id,
+                    'status' => 'active',
+                ]
+            );
+        }
 
         // Seed subscription plans
         SubscriptionPlan::firstOrCreate(
@@ -55,6 +92,30 @@ class PlatformAdminSeeder extends Seeder
                 'sort_order' => 2,
             ]
         );
+
+        // Where owners send their plan payment. GCash and Maya start as off
+        // placeholders: the Super Admin adds the account details and turns them
+        // on under Payment channels. Only seeded when the table is empty, so a
+        // reseed never resurrects a channel the admin deleted on purpose.
+        if (PlatformPaymentMethod::query()->count() === 0) {
+            PlatformPaymentMethod::create([
+                'name' => 'GCash',
+                'type' => PlatformPaymentMethodType::Gcash,
+                'account_name' => 'CourtFlex',
+                'account_number' => null,
+                'is_active' => false,
+                'sort_order' => 1,
+            ]);
+
+            PlatformPaymentMethod::create([
+                'name' => 'Maya',
+                'type' => PlatformPaymentMethodType::Maya,
+                'account_name' => 'CourtFlex',
+                'account_number' => null,
+                'is_active' => false,
+                'sort_order' => 2,
+            ]);
+        }
 
         SubscriptionPlan::firstOrCreate(
             ['slug' => 'business'],

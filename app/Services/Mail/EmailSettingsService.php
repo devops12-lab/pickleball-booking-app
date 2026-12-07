@@ -2,6 +2,7 @@
 
 namespace App\Services\Mail;
 
+use App\Jobs\SendTransactionalEmailJob;
 use App\Mail\CourtFlexMail;
 use App\Models\PlatformSetting;
 use Illuminate\Support\Facades\Crypt;
@@ -20,6 +21,12 @@ use Throwable;
  */
 class EmailSettingsService
 {
+    /**
+     * Environments with no real inbox to read. Transactional mail is echoed to
+     * the log there so verification codes and reset links stay testable.
+     */
+    private const LOGGED_ENVIRONMENTS = ['local', 'development', 'testing'];
+
     private const DEFAULTS = [
         'enabled' => false,
         'host' => '',
@@ -100,7 +107,7 @@ class EmailSettingsService
         return $this->settings();
     }
 
-    public function isConfigured(): bool
+    public function isDatabaseSmtpConfigured(): bool
     {
         $settings = $this->settings();
 
@@ -110,12 +117,39 @@ class EmailSettingsService
             && $settings['from_address'] !== '';
     }
 
+    public function isEnvironmentFailoverConfigured(): bool
+    {
+        if (config('mail.default') !== 'failover') {
+            return false;
+        }
+
+        if (trim((string) config('mail.from.address', '')) === '') {
+            return false;
+        }
+
+        $validator = app(MailProviderConfigValidator::class);
+        $mailers = (array) config('mail.mailers.failover.mailers', []);
+
+        foreach ($mailers as $mailer) {
+            if (is_string($mailer) && trim($mailer) !== '' && $validator->isValid(trim($mailer))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function isConfigured(): bool
+    {
+        return $this->isDatabaseSmtpConfigured() || $this->isEnvironmentFailoverConfigured();
+    }
+
     /**
      * Apply the saved SMTP settings to this request's mailer.
      */
     public function configure(): void
     {
-        if (! $this->isConfigured()) {
+        if (! $this->isDatabaseSmtpConfigured()) {
             throw new RuntimeException('Email is turned off or the SMTP settings are incomplete.');
         }
 
@@ -150,16 +184,64 @@ class EmailSettingsService
         ?string $actionUrl = null,
         ?string $actionLabel = null,
     ): void {
-        $this->configure();
+        if ($this->isDatabaseSmtpConfigured()) {
+            $this->configure();
 
-        Mail::mailer('smtp')->to($to)->send(
-            new CourtFlexMail($subject, $lines, $actionUrl, $actionLabel),
+            Mail::mailer('smtp')->to($to)->send(
+                new CourtFlexMail($subject, $lines, $actionUrl, $actionLabel),
+            );
+
+            return;
+        }
+
+        if ($this->isEnvironmentFailoverConfigured()) {
+            Mail::mailer('failover')->to($to)->send(
+                new CourtFlexMail($subject, $lines, $actionUrl, $actionLabel),
+            );
+
+            return;
+        }
+
+        throw new RuntimeException('Email is turned off or the SMTP settings are incomplete.');
+    }
+
+    /**
+     * Queue a transactional email for asynchronous delivery with retry &
+     * duplicate-delivery safeguards.
+     *
+     * @param  list<string>  $lines
+     */
+    public function queue(
+        string $to,
+        string $subject,
+        array $lines,
+        ?string $actionUrl = null,
+        ?string $actionLabel = null,
+    ): bool {
+        if (! $this->isConfigured()) {
+            Log::info('Queued email skipped (SMTP not configured)', [
+                'to' => $to,
+                'subject' => $subject,
+            ]);
+
+            return false;
+        }
+
+        SendTransactionalEmailJob::dispatch(
+            recipient: $to,
+            subject: $subject,
+            lines: $lines,
+            actionUrl: $actionUrl,
+            actionLabel: $actionLabel,
         );
+
+        return true;
     }
 
     /**
      * Send where a delivery failure must not break the surrounding action.
-     * When SMTP is off, the message is written to the log for local work.
+     * Outside production the message body is written to the log, so codes and
+     * reset links are readable when SMTP is off or points at a real inbox.
      *
      * @param  list<string>  $lines
      */
@@ -170,6 +252,15 @@ class EmailSettingsService
         ?string $actionUrl = null,
         ?string $actionLabel = null,
     ): bool {
+        if (app()->environment(self::LOGGED_ENVIRONMENTS)) {
+            Log::info('Email contents (logged outside production)', [
+                'to' => $to,
+                'subject' => $subject,
+                'lines' => $lines,
+                'action_url' => $actionUrl,
+            ]);
+        }
+
         if (! $this->isConfigured()) {
             Log::info('Email not sent (SMTP not configured)', [
                 'to' => $to,

@@ -144,6 +144,19 @@ test('owners can view active platform payment methods for subscription payments'
         ->assertJsonCount(2, 'data');
 });
 
+test('owners can load active payment channels for their subscription', function (): void {
+    PlatformPaymentMethod::create(['name' => 'GCash', 'type' => 'gcash', 'is_active' => true, 'sort_order' => 1]);
+    PlatformPaymentMethod::create(['name' => 'Bank transfer', 'type' => 'bank_transfer', 'is_active' => true, 'sort_order' => 2]);
+    PlatformPaymentMethod::create(['name' => 'Old Maya', 'type' => 'maya', 'is_active' => false, 'sort_order' => 3]);
+
+    $this->actingAs($this->owner)
+        ->getJson("/api/v1/clubs/{$this->tenant->id}/subscription/payment-methods")
+        ->assertOk()
+        ->assertJsonCount(2, 'data')
+        ->assertJsonPath('data.0.name', 'GCash')
+        ->assertJsonPath('data.1.type', 'bank_transfer');
+});
+
 test('platform payment method types are validated', function (): void {
     $this->actingAs($this->admin)
         ->postJson('/api/v1/admin/payment-methods', [

@@ -15,7 +15,9 @@ class OpenPlayFeePayment extends Model
         'payer_id',
         'amount',
         'method',
+        'status',
         'reference_number',
+        'receipt_url',
         'received_by',
         'received_at',
     ];

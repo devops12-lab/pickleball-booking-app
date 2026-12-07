@@ -102,8 +102,8 @@ test('owner can list their staff', function (): void {
         ->getJson('/api/v1/owners/staff');
 
     $response->assertOk();
-    // Owner + 1 staff
-    expect(count($response->json('data')))->toBe(2);
+    // 1 staff; the owner account is not listed as staff.
+    expect(count($response->json('data')))->toBe(1);
 });
 
 // ──────────────────────────────────────────────────────────────
@@ -373,8 +373,8 @@ test('owner cannot access another tenants staff', function (): void {
 // ──────────────────────────────────────────────────────────────
 
 test('staff creation blocked when subscription limit reached', function (): void {
-    // Plan allows 3 staff (owner counts as 1)
-    for ($i = 1; $i <= 2; $i++) {
+    // Plan allows 3 staff; the owner account takes no seat of its own.
+    for ($i = 1; $i <= 3; $i++) {
         $s = User::create([
             'name' => "Staff {$i}",
             'email' => "limit{$i}@test.test",
@@ -389,7 +389,7 @@ test('staff creation blocked when subscription limit reached', function (): void
         ]);
     }
 
-    // 3rd staff (owner + 2 existing = 3, at limit)
+    // 4th staff (3 existing = 3, at limit)
     $response = $this->withHeaders($this->ownerHeaders)
         ->postJson('/api/v1/owners/staff', [
             'name' => 'Over Limit',

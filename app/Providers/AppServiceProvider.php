@@ -2,13 +2,21 @@
 
 namespace App\Providers;
 
+use App\Services\Mail\MailDeliveryLogger;
+use App\Services\Mail\MailProviderConfigValidator;
+use App\Services\Mail\MailProviderHealthMonitor;
+use App\Services\Mail\ResilientFailoverTransport;
+use App\Services\Mail\SmtpErrorClassifier;
 use App\Services\TenantContextService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Mail\MailManager;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
+use Symfony\Component\Mailer\Transport\TransportInterface;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -31,6 +39,46 @@ class AppServiceProvider extends ServiceProvider
 
         $this->configureProductionUrl();
         $this->configureRateLimiting();
+        $this->configureMailFailoverTransport();
+    }
+
+    /**
+     * Register the resilient SMTP failover transport (Mailtrap -> Mailjet) with
+     * config validation, error classification, health monitoring, and logging.
+     */
+    protected function configureMailFailoverTransport(): void
+    {
+        Mail::extend('failover', function (array $config): ResilientFailoverTransport {
+            /** @var list<string> $mailers */
+            $mailers = array_values(array_filter(
+                array_map(
+                    static fn (mixed $name): string => is_string($name) ? trim($name) : '',
+                    (array) ($config['mailers'] ?? []),
+                ),
+                static fn (string $name): bool => $name !== '',
+            ));
+
+            /** @var MailManager $mailManager */
+            $mailManager = $this->app->make('mail.manager');
+
+            return new ResilientFailoverTransport(
+                mailerNames: $mailers,
+                transportResolver: function (string $mailerName) use ($mailManager): TransportInterface {
+                    $mailerConfig = config("mail.mailers.{$mailerName}");
+
+                    if (! is_array($mailerConfig)) {
+                        throw new \InvalidArgumentException("Mailer [{$mailerName}] is not configured.");
+                    }
+
+                    return $mailManager->createSymfonyTransport($mailerConfig);
+                },
+                validator: $this->app->make(MailProviderConfigValidator::class),
+                classifier: $this->app->make(SmtpErrorClassifier::class),
+                healthMonitor: $this->app->make(MailProviderHealthMonitor::class),
+                logger: $this->app->make(MailDeliveryLogger::class),
+                failoverOnAmbiguousTimeout: (bool) config('mail.failover_monitoring.failover_on_ambiguous_timeout', false),
+            );
+        });
     }
 
     /**

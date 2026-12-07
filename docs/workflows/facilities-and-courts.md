@@ -79,4 +79,4 @@ All public routes use the `public-api` limiter (60 requests per minute per IP).
 
 - No endpoints manage `court_operating_hours` or `court_blocked_schedules`. They are used by the availability check but can only be filled outside the API (for example by seeders).
 - No photo uploads, amenities, or peak and off-peak pricing (planned in the roadmap).
-- Plan limits (`subscription_plans.max_courts`, `max_staff`) are not enforced when creating courts or staff.
+- Plan limits (`subscription_plans.max_courts`, `max_staff`) are enforced when creating courts and staff, and owner sign-up cannot start with more courts than the Starter plan allows.

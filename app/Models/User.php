@@ -30,6 +30,8 @@ class User extends Authenticatable
         'google_id',
         'avatar',
         'account_status',
+        'organizer_status',
+        'organizer_approved_at',
         'email_verified_at',
         'mfa_enabled',
         'mfa_secret',
@@ -70,6 +72,7 @@ class User extends Authenticatable
     {
         return [
             'email_verified_at' => 'datetime',
+            'organizer_approved_at' => 'datetime',
             'password' => 'hashed',
             'mfa_enabled' => 'boolean',
         ];
@@ -156,6 +159,14 @@ class User extends Authenticatable
     }
 
     /**
+     * Payment channels this account accepts for sessions and tournaments it hosts.
+     */
+    public function organizerPaymentMethods(): HasMany
+    {
+        return $this->hasMany(OrganizerPaymentMethod::class);
+    }
+
+    /**
      * Player statistics record.
      */
     public function statistics(): HasOne
@@ -201,6 +212,49 @@ class User extends Authenticatable
     public function isSystemAdmin(): bool
     {
         return $this->hasRole('system_admin');
+    }
+
+    /**
+     * An organizer: either approved through organizer sign-up, or given the
+     * club_manager role by a venue.
+     */
+    public function isOrganizer(): bool
+    {
+        return $this->organizer_status === 'approved' || $this->hasRole('club_manager');
+    }
+
+    /**
+     * A plain player account: active, and holding no venue, organizer or admin
+     * role anywhere. Only these accounts get the player onboarding flow, which
+     * is why owners, staff, organizers and admins never see it.
+     */
+    public function isPlayerOnly(): bool
+    {
+        if (! $this->isActive() || $this->isOrganizer() || $this->isSystemAdmin()) {
+            return false;
+        }
+
+        return ! $this->tenantUsers()
+            ->where('status', 'active')
+            ->whereHas('role', fn ($query) => $query->whereIn('name', ['owner', 'staff', 'club_manager', 'system_admin']))
+            ->exists();
+    }
+
+    /**
+     * Only organizers and platform admins start clubs:
+     * players, venue staff and venue owners can't.
+     */
+    public function canStartClub(): bool
+    {
+        return $this->isOrganizer() || $this->isSystemAdmin();
+    }
+
+    /**
+     * The organizer sign-up applications this account sent.
+     */
+    public function organizerApplications(): HasMany
+    {
+        return $this->hasMany(OrganizerApplication::class);
     }
 
     /**

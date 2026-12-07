@@ -31,48 +31,55 @@ class AdminRatingController extends Controller
 
         $q = strtolower(trim((string) $request->query('q', '')));
         $rules = RatingRules::current();
-        $perPage = (int) $request->query('per_page', 50);
-
-        $paginated = PlayerProfile::query()
-            ->with(['user', 'statistic'])
-            ->whereHas('user')
-            ->when($q !== '', function ($builder) use ($q): void {
-                $builder->whereHas('user', function ($inner) use ($q): void {
-                    $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                        ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
-                });
+        $profiles = PlayerProfile::query()
+            ->with('user')
+            ->whereHas('user', function ($query) use ($q): void {
+                if ($q !== '') {
+                    $query->where(function ($inner) use ($q): void {
+                        $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
+                            ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
+                    });
+                }
             })
-            ->paginate($perPage);
+            ->get();
 
-        $geoChains = GeoLocation::chains($paginated->getCollection()->pluck('barangay_id')->all());
+        $stats = PlayerStatistic::query()
+            ->whereIn('user_id', $profiles->pluck('user_id'))
+            ->get()
+            ->keyBy('user_id');
 
-        $paginated->getCollection()->transform(function (PlayerProfile $profile) use ($rules, $geoChains): array {
-            $stat = $profile->statistic;
-            $side = function (string $type) use ($stat, $rules): array {
-                $rating = (int) round((float) ($stat?->{$type.'_rating'} ?? $stat?->current_rating ?? $rules['initial']));
-                $games = (int) ($stat?->{$type.'_matches'} ?? 0);
+        $rows = $profiles
+            ->filter(fn (PlayerProfile $profile): bool => $profile->user !== null)
+            ->map(function (PlayerProfile $profile) use ($stats, $rules): array {
+                $stat = $stats->get($profile->user_id);
+                $side = function (string $type) use ($stat, $rules): array {
+                    $rating = (int) round((float) ($stat?->{$type.'_rating'} ?? $stat?->current_rating ?? $rules['initial']));
+                    $games = (int) ($stat?->{$type.'_matches'} ?? 0);
+
+                    return [
+                        'rating' => $rating,
+                        'games' => $games,
+                        'provisional' => $games < $rules['provisional_matches'],
+                    ];
+                };
+                $chain = GeoLocation::chain($profile->barangay_id);
 
                 return [
-                    'rating' => $rating,
-                    'games' => $games,
-                    'provisional' => $games < $rules['provisional_matches'],
+                    'player' => [
+                        'id' => (string) $profile->user_id,
+                        'name' => (string) ($profile->display_name ?: $profile->user?->name),
+                        'email' => (string) ($profile->user?->email ?? ''),
+                        'city' => $chain === null ? null : (string) $chain['city']->name,
+                    ],
+                    'singles' => $side('singles'),
+                    'doubles' => $side('doubles'),
                 ];
-            };
-            $chain = $geoChains[$profile->barangay_id] ?? null;
+            })
+            ->sortByDesc(fn (array $row): int => $row['doubles']['rating'])
+            ->take(50)
+            ->values();
 
-            return [
-                'player' => [
-                    'id' => (string) $profile->user_id,
-                    'name' => (string) ($profile->display_name ?: $profile->user?->name),
-                    'email' => (string) ($profile->user?->email ?? ''),
-                    'city' => $chain === null ? null : (string) $chain['city']->name,
-                ],
-                'singles' => $side('singles'),
-                'doubles' => $side('doubles'),
-            ];
-        });
-
-        return $this->successResponse(data: $paginated);
+        return $this->successResponse(data: $rows->all());
     }
 
     public function adjustments(): JsonResponse

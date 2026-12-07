@@ -15,6 +15,7 @@ use App\Services\DatabaseBackup\BackupDriverFactory;
 use App\Services\DatabaseBackup\BackupException;
 use App\Services\DatabaseBackup\DatabaseTarget;
 use App\Services\DatabaseBackup\ProcessRunner;
+use App\Support\Compat\NotificationService;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Cache;
@@ -337,6 +338,22 @@ class DatabaseRestoreService
      */
     private function notify(string $title, string $message, string $level, array $context = []): void
     {
+        // A failed restore is also an in-app alert for the Super Admins.
+        if ($level === 'error') {
+            try {
+                NotificationService::notifyAdmins(
+                    null,
+                    'platform',
+                    'restore_failed',
+                    $title,
+                    $message,
+                    '/database-backups',
+                );
+            } catch (Throwable) {
+                // In-app alerts must never fail a restore.
+            }
+        }
+
         $email = config('database-backup.notifications.email');
 
         if (! is_string($email) || $email === '') {

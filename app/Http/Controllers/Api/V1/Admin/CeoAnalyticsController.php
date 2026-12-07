@@ -95,16 +95,6 @@ class CeoAnalyticsController extends Controller
         );
     }
 
-    public function advertisements(Request $request): JsonResponse
-    {
-        [$start, $end] = $this->parseDates($request);
-
-        return $this->successResponse(
-            data: $this->analytics->advertisementAnalytics($start, $end),
-            message: 'Advertisement analytics retrieved.',
-        );
-    }
-
     /**
      * @return array{0: ?Carbon, 1: ?Carbon}
      */

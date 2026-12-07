@@ -262,6 +262,42 @@ test('public guest lookup fails with wrong email', function (): void {
     $response->assertStatus(404);
 });
 
+test('a booking made on an account opens with its code and the account email', function (): void {
+    $player = User::create([
+        'name' => 'Signed In Player',
+        'email' => 'Player@Account.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'active',
+    ]);
+
+    Booking::create([
+        'tenant_id' => $this->tenant->id,
+        'court_id' => $this->court->id,
+        'user_id' => $player->id,
+        'booking_reference' => 'ACCOUNT1',
+        'starts_at' => now()->addDay(),
+        'ends_at' => now()->addDay()->addHour(),
+        'total_amount' => 300,
+        'status' => 'confirmed',
+        'source' => 'player_app',
+        'payment_method' => 'pay_at_court',
+    ]);
+
+    // The code plus the account's own email, whatever the stored case.
+    $this->postJson('/api/v1/guest/booking', [
+        'booking_code' => 'account1',
+        'email' => 'player@account.test',
+    ])->assertOk()
+        ->assertJsonPath('data.booking_code', 'ACCOUNT1')
+        ->assertJsonPath('data.source', 'player_app');
+
+    // Any other email still gets nothing.
+    $this->postJson('/api/v1/guest/booking', [
+        'booking_code' => 'ACCOUNT1',
+        'email' => 'someone@else.test',
+    ])->assertStatus(404);
+});
+
 test('non-owner cannot access owner guest booking endpoints', function (): void {
     $player = User::create([
         'name' => 'Random Player',
@@ -278,4 +314,41 @@ test('non-owner cannot access owner guest booking endpoints', function (): void 
     ])->getJson('/api/v1/owners/guest-bookings');
 
     $response->assertStatus(403);
+});
+
+// ──────────────────────────────────────────────────────────────
+// Walk-ins from the venue portal
+// ──────────────────────────────────────────────────────────────
+
+test('staff can book a walk-in guest from the venue portal', function (): void {
+    $token = $this->staff->createToken('test')->plainTextToken;
+
+    $response = $this->withHeaders(['Authorization' => "Bearer {$token}"])
+        ->postJson("/api/v1/clubs/{$this->tenant->id}/bookings/walk-in", [
+            'court_id' => $this->court->id,
+            'starts_at' => now()->addDay()->setHour(9)->setMinute(0)->toIso8601String(),
+            'ends_at' => now()->addDay()->setHour(10)->setMinute(0)->toIso8601String(),
+            'guest_name' => 'Counter Guest',
+            'guest_phone' => '09170000001',
+        ]);
+
+    $response->assertCreated()
+        ->assertJsonPath('data.guest_name', 'Counter Guest')
+        ->assertJsonPath('data.player', null)
+        ->assertJsonPath('data.created_by.id', (string) $this->staff->id);
+
+    expect(Booking::where('guest_name', 'Counter Guest')->first()->user_id)->toBeNull();
+});
+
+test('a walk-in without a player or guest name is refused', function (): void {
+    $token = $this->staff->createToken('test')->plainTextToken;
+
+    $this->withHeaders(['Authorization' => "Bearer {$token}"])
+        ->postJson("/api/v1/clubs/{$this->tenant->id}/bookings/walk-in", [
+            'court_id' => $this->court->id,
+            'starts_at' => now()->addDay()->setHour(11)->setMinute(0)->toIso8601String(),
+            'ends_at' => now()->addDay()->setHour(12)->setMinute(0)->toIso8601String(),
+        ])
+        ->assertStatus(422)
+        ->assertJsonPath('errors.guest_name.0', 'Pick a player or enter the guest name.');
 });

@@ -5,6 +5,11 @@ namespace App\Http\Controllers\Api\V1\Compat;
 use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesPlatformAdmin;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
+use App\Models\PlayerProfile;
+use App\Models\PlayerStatistic;
+use App\Models\Role;
+use App\Models\Tenant;
+use App\Models\TenantUser;
 use App\Models\User;
 use App\Models\UserSuspension;
 use App\Services\Mail\EmailSettingsService;
@@ -25,6 +30,18 @@ class AdminUserController extends Controller
 {
     use ApiResponse, AuthorizesPlatformAdmin;
 
+    /** Roles a Super Admin can hand out when creating an account. */
+    private const CREATABLE_ROLES = [
+        'player' => 'Player',
+        'owner' => 'Venue owner',
+        'staff' => 'Venue staff',
+        'organizer' => 'Organizer',
+        'super_admin' => 'Super Admin',
+    ];
+
+    /** Roles that need a venue to belong to. */
+    private const VENUE_ROLES = ['owner', 'staff', 'organizer'];
+
     public function __construct(private readonly EmailSettingsService $mail) {}
 
     public function index(Request $request): JsonResponse
@@ -38,39 +55,169 @@ class AdminUserController extends Controller
         $status = trim((string) $request->query('status', ''));
         $digits = $this->phoneDigits($q);
 
-        $query = User::query()
+        $rows = User::query()
+            ->where(fn ($row) => $row->whereNull('account_status')->orWhere('account_status', '!=', 'deleted'))
             ->with([
                 'tenantUsers.role', 'tenantUsers.tenant', 'clubMemberships.club',
                 'playerProfile', 'suspensions',
             ])
-            ->when($q !== '', function ($builder) use ($q, $digits): void {
-                $builder->where(function ($inner) use ($q, $digits): void {
-                    $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                        ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
+            ->get()
+            ->map(fn (User $user): array => AdminView::userRow($user))
+            ->filter(function (array $row) use ($q, $role, $status, $digits): bool {
+                if ($role !== '' && ! in_array($role, $row['roles'], true)) {
+                    return false;
+                }
 
-                    if ($digits !== null) {
-                        $inner->orWhere('phone', 'LIKE', '%'.$digits.'%');
-                    }
-                });
-            })
-            ->when($status !== '', function ($builder) use ($status): void {
-                $builder->where('account_status', $status);
-            })
-            ->when($role !== '', function ($builder) use ($role): void {
-                $builder->whereHas('tenantUsers.role', fn ($r) => $r->where('name', $role));
-            })
-            ->orderByRaw("CASE WHEN account_status = 'suspended' THEN 0 ELSE 1 END")
-            ->orderBy('name');
+                if ($status !== '' && $row['status'] !== $status) {
+                    return false;
+                }
 
-        $paginated = $query->paginate(
-            perPage: (int) $request->query('per_page', 25),
+                if ($q === '') {
+                    return true;
+                }
+
+                if (str_contains(mb_strtolower($row['name']), $q) || str_contains($row['email'], $q)) {
+                    return true;
+                }
+
+                return $digits !== null
+                    && $row['phone'] !== null
+                    && str_contains($this->phoneDigits((string) $row['phone']) ?? '', $digits);
+            })
+            ->values()
+            ->all();
+
+        usort($rows, fn (array $a, array $b): int => (
+            (int) ($b['status'] === 'suspended') - (int) ($a['status'] === 'suspended')
+        ) ?: strcasecmp($a['name'], $b['name']));
+
+        return $this->successResponse(data: $rows);
+    }
+
+    /**
+     * Create an account in any role. Venue-scoped roles are granted on the
+     * chosen venue; Super Admin accounts use the internal platform tenant.
+     */
+    public function store(Request $request): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        $name = trim((string) $request->input('name', ''));
+        $email = mb_strtolower(trim((string) $request->input('email', '')));
+        $phone = trim((string) $request->input('phone', ''));
+        $password = (string) $request->input('password', '');
+        $role = strtolower(trim((string) $request->input('role', '')));
+        $venueId = filter_var($request->input('venue_id'), FILTER_VALIDATE_INT) ?: null;
+
+        $errors = [];
+
+        if (mb_strlen($name) < 2) {
+            $errors['name'][] = 'Enter their full name.';
+        }
+
+        if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $errors['email'][] = 'Enter a valid email address.';
+        } elseif (User::query()->where('email', $email)->exists()) {
+            $errors['email'][] = 'This email already has a CourtFlex account.';
+        }
+
+        if ($phone !== '' && preg_match('/\d{4,}/', preg_replace('/\D/', '', $phone) ?? '') !== 1) {
+            $errors['phone'][] = 'Enter a valid mobile number.';
+        }
+
+        if (mb_strlen($password) < 8
+            || ! preg_match('/[A-Za-z]/', $password)
+            || ! preg_match('/\d/', $password)) {
+            $errors['password'][] = 'Use at least 8 characters with a letter and a number.';
+        }
+
+        if (! array_key_exists($role, self::CREATABLE_ROLES)) {
+            $errors['role'][] = 'Choose a role.';
+        }
+
+        $venue = null;
+
+        if (in_array($role, self::VENUE_ROLES, true)) {
+            $venue = $venueId !== null
+                ? Tenant::query()->whereKey($venueId)->where('slug', '!=', 'platform-admin')->first()
+                : null;
+
+            if ($venue === null) {
+                $errors['venue_id'][] = 'Choose the venue this person belongs to.';
+            }
+        }
+
+        if ($errors !== []) {
+            return $this->validationError($errors);
+        }
+
+        $user = DB::transaction(function () use ($name, $email, $phone, $password, $role, $venue): User {
+            $user = User::create([
+                'name' => $name,
+                'email' => $email,
+                'phone' => $phone !== '' ? $phone : null,
+                'password' => Hash::make($password),
+                'account_status' => 'active',
+                // A Super Admin created the account, so the address is trusted.
+                'email_verified_at' => now(),
+            ]);
+
+            PlayerStatistic::firstOrCreate(
+                ['user_id' => $user->id],
+                ['current_rating' => 1200.00],
+            );
+
+            if ($role === 'player') {
+                PlayerProfile::firstOrCreate(
+                    ['user_id' => $user->id],
+                    ['display_name' => $name, 'skill_level' => 'beginner', 'visibility' => 'public'],
+                );
+            }
+
+            $roleName = match ($role) {
+                'owner' => 'owner',
+                'staff' => 'staff',
+                'organizer' => 'club_manager',
+                'super_admin' => 'system_admin',
+                default => null,
+            };
+
+            if ($roleName !== null) {
+                $roleModel = Role::query()->where('name', $roleName)->firstOrFail();
+
+                $tenant = $role === 'super_admin'
+                    ? Tenant::firstOrCreate(
+                        ['slug' => 'platform-admin'],
+                        ['name' => 'CourtFlex Platform System', 'business_email' => $email, 'status' => 'active'],
+                    )
+                    : $venue;
+
+                TenantUser::updateOrCreate(
+                    ['tenant_id' => $tenant->id, 'user_id' => $user->id],
+                    ['role_id' => $roleModel->id, 'status' => 'active'],
+                );
+            }
+
+            AdminView::writeAudit(
+                action: 'user.created',
+                summary: "Created {$user->name}'s account as ".self::CREATABLE_ROLES[$role],
+                type: 'user',
+                id: (int) $user->id,
+                name: (string) $user->name,
+                reason: null,
+                tenantId: $venue?->id,
+            );
+
+            return $user;
+        });
+
+        return $this->successResponse(
+            data: AdminView::userRow($user),
+            message: 'Account created.',
+            code: Response::HTTP_CREATED,
         );
-
-        $paginated->getCollection()->transform(
-            fn (User $user): array => AdminView::userRow($user),
-        );
-
-        return $this->successResponse(data: $paginated);
     }
 
     public function show(User $user): JsonResponse
@@ -79,7 +226,128 @@ class AdminUserController extends Controller
             return $denied;
         }
 
+        if ($user->account_status === 'deleted') {
+            return $this->errorResponse('This account was deleted.', code: Response::HTTP_NOT_FOUND);
+        }
+
         return $this->successResponse(data: AdminView::userDetail($user));
+    }
+
+    /**
+     * `PATCH /admin/users/:user` — correct the name, email or mobile on an
+     * account. Roles and status have their own actions.
+     */
+    public function update(Request $request, User $user): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        if ($user->account_status === 'deleted') {
+            return $this->errorResponse('This account was deleted.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $name = trim((string) $request->input('name', $user->name));
+        $email = mb_strtolower(trim((string) $request->input('email', $user->email)));
+        $phone = trim((string) $request->input('phone', (string) $user->phone));
+        $errors = [];
+
+        if (mb_strlen($name) < 2) {
+            $errors['name'][] = 'Enter their full name.';
+        }
+
+        if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $errors['email'][] = 'Enter a valid email address.';
+        } elseif (User::query()->where('email', $email)->whereKeyNot($user->id)->exists()) {
+            $errors['email'][] = 'Another account already uses that email.';
+        }
+
+        if (mb_strlen($phone) > 50) {
+            $errors['phone'][] = 'Keep the mobile number under 50 characters.';
+        }
+
+        if ($errors !== []) {
+            return $this->validationError($errors);
+        }
+
+        $user->forceFill([
+            'name' => $name,
+            'email' => $email,
+            'phone' => $phone !== '' ? $phone : null,
+        ])->save();
+
+        AdminView::writeAudit(
+            action: 'user.updated',
+            summary: "Updated {$user->name}'s account details",
+            type: 'user',
+            id: (int) $user->id,
+            name: (string) $user->name,
+            reason: null,
+        );
+
+        return $this->successResponse(
+            data: AdminView::userRow($user->fresh(['tenantUsers.role', 'tenantUsers.tenant', 'clubMemberships.club', 'playerProfile', 'suspensions'])),
+            message: 'Account updated.',
+        );
+    }
+
+    /**
+     * `DELETE /admin/users/:user` — close an account for good. The person can no
+     * longer sign in and leaves the user list, but bookings, payments and match
+     * history stay under an anonymised name so venues keep their records.
+     */
+    public function destroy(Request $request, User $user): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        if ($user->account_status === 'deleted') {
+            return $this->errorResponse('This account was already deleted.', code: Response::HTTP_CONFLICT);
+        }
+
+        if ((int) $user->id === (int) $request->user()->id) {
+            return $this->errorResponse("You can't delete your own account.", code: Response::HTTP_CONFLICT);
+        }
+
+        if ($user->isSystemAdmin()) {
+            return $this->errorResponse("Super Admin accounts can't be deleted.", code: Response::HTTP_CONFLICT);
+        }
+
+        $reason = trim((string) $request->input('reason', ''));
+        $name = (string) $user->name;
+
+        DB::transaction(function () use ($user, $name, $reason): void {
+            DB::table('sessions')->where('user_id', $user->id)->delete();
+            $user->tokens()->delete();
+
+            $user->forceFill([
+                'name' => 'Deleted account',
+                'email' => "deleted-{$user->id}@courtflex.invalid",
+                'phone' => null,
+                'avatar' => null,
+                'google_id' => null,
+                'mfa_enabled' => false,
+                'mfa_secret' => null,
+                'email_verified_at' => null,
+                'password' => Hash::make(Str::random(64)),
+                'account_status' => 'deleted',
+            ])->save();
+
+            AdminView::writeAudit(
+                action: 'user.deleted',
+                summary: "Deleted {$name}'s account",
+                type: 'user',
+                id: (int) $user->id,
+                name: $name,
+                reason: $reason !== '' ? $reason : null,
+            );
+        });
+
+        return $this->successResponse(
+            data: ['deleted' => true],
+            message: "{$name}'s account was deleted.",
+        );
     }
 
     public function updateStatus(Request $request, User $user): JsonResponse

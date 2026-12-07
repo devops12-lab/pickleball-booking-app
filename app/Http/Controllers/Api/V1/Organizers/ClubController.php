@@ -10,6 +10,7 @@ use App\Http\Traits\ApiResponse;
 use App\Models\Club;
 use App\Models\ClubMember;
 use App\Models\User;
+use App\Support\Compat\CommunityView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -46,6 +47,14 @@ class ClubController extends Controller
     public function store(StoreClubRequest $request): JsonResponse
     {
         $user = $request->user();
+
+        if (! $user->canStartClub()) {
+            return $this->errorResponse(
+                message: CommunityView::START_CLUB_DENIED,
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
         $validated = $request->validated();
 
         $slug = Str::slug($validated['name']);

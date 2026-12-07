@@ -127,7 +127,9 @@ test('admin can delete a club', function (): void {
 
     $response = $this->withHeaders([
         'Authorization' => "Bearer {$token}",
-    ])->deleteJson("/api/v1/admin/clubs/{$this->club->id}");
+    ])->deleteJson("/api/v1/admin/clubs/{$this->club->id}", [
+        'reason' => 'Duplicate of another club',
+    ]);
 
     $response->assertOk()
         ->assertJsonPath('success', true);
@@ -207,7 +209,7 @@ test('player can list available clubs', function (): void {
 
 test('max clubs per player is enforced from platform setting', function (): void {
     PlatformSetting::updateOrCreate(
-        ['key' => 'max_clubs_per_player'],
+        ['key' => 'max_player_clubs'],
         ['value' => '1', 'type' => 'integer', 'is_public' => true],
     );
 

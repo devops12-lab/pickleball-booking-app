@@ -2,6 +2,7 @@
 
 namespace App\Support\Compat;
 
+use App\Models\ClubMember;
 use App\Models\PlayerProfile;
 use App\Models\TenantUser;
 use App\Models\User;
@@ -55,6 +56,16 @@ class MePayload
         'checkInOpenPlay',
     ];
 
+    /** Owner or admin of an active community club. */
+    private static function runsAClub(User $user): bool
+    {
+        return ClubMember::query()
+            ->where('user_id', $user->id)
+            ->where('status', 'active')
+            ->whereIn('role', ['owner', 'admin', 'manager', 'organizer'])
+            ->exists();
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -98,17 +109,32 @@ class MePayload
             ->values()
             ->all();
 
-        $hasProfile = PlayerProfile::query()->where('user_id', $user->id)->exists();
+        $profile = PlayerProfile::query()->where('user_id', $user->id)->first();
+        $hasProfile = $profile !== null;
+        // Organizer accounts (the club_manager role) are their own kind of account: they work in
+        // the organizer app at /organizer, not the player app or a venue portal.
+        $isOrganizer = $user->isOrganizer();
 
         return [
             'id' => (string) $user->id,
             'name' => $user->name,
             'email' => $user->email,
+            'phone' => $user->phone,
+            'avatar_url' => $user->avatar,
             'global_roles' => $isPlatformAdmin ? ['super_admin'] : [],
+            'is_organizer' => $isOrganizer,
+            // Starting a club is for organizers and admins only, not players, venue staff or venue owners.
+            'can_start_club' => $user->canStartClub(),
+            // The organizer area is for organizers, admins, and anyone already running a community club.
+            'can_organize' => $isOrganizer || $user->canStartClub() || self::runsAClub($user),
             'has_player_profile' => $hasProfile,
             'email_verified' => $user->email_verified_at !== null,
-            // Venue staff don't go through the player onboarding flow.
-            'needs_onboarding' => ! $hasProfile && $memberships === [] && ! $isPlatformAdmin,
+            // Onboarding is for player accounts only: owners, staff, organizers and
+            // admins never get it. Registration creates the profile row up front, so
+            // a row alone isn't enough: onboarding ends once a home barangay is saved.
+            'needs_onboarding' => $user->isPlayerOnly()
+                && ($profile === null || $profile->onboarded_at === null)
+                && $memberships === [],
             'memberships' => $memberships,
         ];
     }

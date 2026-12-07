@@ -1,6 +1,5 @@
 <?php
 
-use App\Models\Advertisement;
 use App\Models\Booking;
 use App\Models\Role;
 use App\Models\Tenant;
@@ -71,7 +70,6 @@ test('admin can retrieve analytics overview', function (): void {
                 'subscriptions' => ['active', 'trialing'],
                 'clubs' => ['total'],
                 'tournaments' => ['total'],
-                'advertisements' => ['active', 'total_impressions', 'total_clicks'],
             ],
         ]);
 });
@@ -189,27 +187,5 @@ test('admin can retrieve club and tournament analytics', function (): void {
     $tournamentResponse->assertOk()
         ->assertJsonStructure([
             'data' => ['total', 'by_status', 'total_registrations', 'in_period', 'trend'],
-        ]);
-});
-
-test('admin can retrieve advertisement analytics', function (): void {
-    Advertisement::create([
-        'title' => 'Test Ad',
-        'type' => 'banner',
-        'placement' => 'dashboard',
-        'target_audience' => 'all',
-        'start_date' => now()->subDay(),
-        'end_date' => now()->addMonth(),
-        'status' => 'published',
-        'created_by' => $this->admin->id,
-    ]);
-
-    $response = $this->withHeaders([
-        'Authorization' => "Bearer {$this->adminToken}",
-    ])->getJson('/api/v1/admin/analytics/advertisements');
-
-    $response->assertOk()
-        ->assertJsonStructure([
-            'data' => ['total_ads', 'active_ads', 'total_impressions', 'total_clicks', 'overall_ctr', 'top_ads', 'by_placement'],
         ]);
 });

@@ -110,3 +110,47 @@ test('a backup cannot be executed against a different database engine', function
 
     expect($backup->fresh()->status)->toBe(BackupStatus::Failed);
 });
+
+test('a dump that exits cleanly but is empty or truncated is never completed', function (string $dump, string $expected): void {
+    $fake = tempnam(sys_get_temp_dir(), 'courtflex-truncated-');
+
+    if (DIRECTORY_SEPARATOR === '\\') {
+        @unlink($fake);
+        $fake .= '.bat';
+        $lines = $dump === ''
+            ? []
+            : array_map(fn (string $line): string => 'echo '.$line, explode("\n", $dump));
+        file_put_contents($fake, "@echo off\r\n".implode("\r\n", $lines)."\r\nexit /b 0\r\n");
+    } else {
+        $emit = $dump === '' ? '' : "printf '%s\\n' ".escapeshellarg($dump);
+        file_put_contents($fake, "#!/bin/sh\n".$emit."\nexit 0\n");
+        chmod($fake, 0755);
+    }
+
+    config(['database-backup.binaries.sqlite3' => $fake]);
+
+    $backup = $this->backups->createRecord(BackupType::Manual);
+
+    try {
+        expect(fn () => $this->backups->run($backup))->toThrow(BackupException::class, $expected);
+
+        $backup->refresh();
+
+        expect($backup->status)->toBe(BackupStatus::Failed)
+            ->and($backup->file_size)->toBe(0)
+            ->and(Storage::disk('local')->exists($backup->storage_path))->toBeFalse();
+    } finally {
+        Storage::disk('local')->delete($backup->storage_path);
+        @unlink($fake);
+    }
+})->with([
+    'empty output' => ['', 'empty backup file'],
+    'index statements without table definitions' => [
+        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE UNIQUE INDEX \"users_email_unique\" on \"users\" (\"email\");\nCOMMIT;",
+        'contains no table definitions',
+    ],
+    'missing completion marker' => [
+        "PRAGMA foreign_keys=OFF;\nBEGIN TRANSACTION;\nCREATE TABLE players (id integer);",
+        'incomplete backup file',
+    ],
+]);

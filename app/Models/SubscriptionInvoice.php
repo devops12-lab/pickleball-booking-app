@@ -16,6 +16,7 @@ class SubscriptionInvoice extends Model
         'tenant_subscription_id',
         'invoice_number',
         'amount',
+        'billing_interval',
         'status',
         'due_at',
         'paid_at',

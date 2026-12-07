@@ -2,12 +2,14 @@
 
 namespace App\Http\Controllers\Api\V1\Compat;
 
+use App\Enums\PlatformPaymentMethodType;
 use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesPlatformAdmin;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\PlatformPaymentMethod;
 use App\Models\SubscriptionInvoice;
 use App\Models\SubscriptionPlan;
+use App\Models\Tenant;
 use App\Models\TenantSubscription;
 use App\Support\Compat\AdminView;
 use App\Support\Compat\BillingView;
@@ -36,6 +38,9 @@ class AdminBillingController extends Controller
             ->where('is_active', true)
             ->orderBy('sort_order')
             ->pluck('type')
+            // `type` is cast to an enum, so compare the stored values, not the
+            // enum objects, against the request's plain string.
+            ->map(fn ($type) => $type instanceof PlatformPaymentMethodType ? $type->value : $type)
             ->unique()
             ->values()
             ->all();
@@ -49,7 +54,9 @@ class AdminBillingController extends Controller
         return PlatformPaymentMethod::query()
             ->where('is_active', true)
             ->get()
-            ->pluck('name', 'type')
+            ->mapWithKeys(fn (PlatformPaymentMethod $method): array => [
+                ($method->type instanceof PlatformPaymentMethodType ? $method->type->value : (string) $method->type) => $method->name,
+            ])
             ->all();
     }
 
@@ -212,6 +219,85 @@ class AdminBillingController extends Controller
         );
     }
 
+    /**
+     * Deletes a plan nobody has used. Plans with venues, past or present, are
+     * retired instead so their subscriptions and invoices keep their history.
+     */
+    public function destroyPlan(Request $request, string $code): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        $plan = SubscriptionPlan::query()->where('slug', $code)->first();
+
+        if ($plan === null && ctype_digit($code)) {
+            $plan = SubscriptionPlan::query()->find((int) $code);
+        }
+
+        if ($plan === null) {
+            return $this->errorResponse("This plan doesn't exist.", code: Response::HTTP_NOT_FOUND);
+        }
+
+        $reason = trim((string) $request->input('reason', ''));
+
+        if (mb_strlen($reason) < 10) {
+            return $this->validationError([
+                'reason' => ['Say why in a sentence (at least 10 characters). It is kept in the audit log.'],
+            ]);
+        }
+
+        // New venues start their trial on this plan, so the platform needs it.
+        if ($plan->slug === 'starter') {
+            return $this->errorResponse(
+                "New venues start their trial on the Starter plan, so it can't be deleted. Edit it or retire it instead.",
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        if ($plan->is_active
+            && SubscriptionPlan::query()->where('is_active', true)->where('id', '!=', $plan->id)->doesntExist()) {
+            return $this->errorResponse(
+                'Keep at least one plan offered, so new venues have a plan to choose.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $venues = TenantSubscription::query()
+            ->where('subscription_plan_id', $plan->id)
+            ->orWhere('pending_plan_id', $plan->id)
+            ->distinct()
+            ->count('tenant_id');
+
+        $venues = max($venues, Tenant::query()->where('subscription_plan_id', $plan->id)->count());
+
+        if ($venues > 0) {
+            return $this->errorResponse(
+                ($venues === 1 ? 'A venue has' : $venues.' venues have')
+                    ." used this plan, so it can't be deleted. Retire it instead.",
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $name = (string) $plan->name;
+        $id = (int) $plan->id;
+        $plan->delete();
+
+        AdminView::writeAudit(
+            action: 'plan.deleted',
+            summary: "Deleted the {$name} plan",
+            type: 'plan',
+            id: $id,
+            name: $name,
+            reason: $reason,
+        );
+
+        return $this->successResponse(
+            data: ['deleted' => true],
+            message: "{$name} was deleted.",
+        );
+    }
+
     public function subscriptions(Request $request): JsonResponse
     {
         if ($denied = $this->denyUnlessPlatformAdmin()) {
@@ -221,35 +307,37 @@ class AdminBillingController extends Controller
         $q = mb_strtolower(trim((string) $request->query('q', '')));
         $status = trim((string) $request->query('status', ''));
 
-        $query = TenantSubscription::query()
+        $rows = TenantSubscription::query()
             ->with($this->subscriptionRelations())
-            ->whereHas('tenant', fn ($t) => $t->where('slug', '!=', 'platform-admin'))
-            ->when($q !== '', function ($builder) use ($q): void {
-                $builder->whereHas('tenant', function ($t) use ($q): void {
-                    $t->where(function ($inner) use ($q): void {
-                        $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                            ->orWhereHas('tenantUsers.user', function ($u) use ($q): void {
-                                $u->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                                    ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
-                            });
-                    });
-                });
+            ->get()
+            ->filter(fn (TenantSubscription $subscription): bool => $subscription->tenant !== null
+                && $subscription->tenant->slug !== 'platform-admin')
+            ->map(fn (TenantSubscription $subscription): array => BillingView::subscriptionRow($subscription))
+            ->filter(function (array $row) use ($q, $status): bool {
+                if ($status !== '' && $row['status'] !== $status) {
+                    return false;
+                }
+
+                if ($q === '') {
+                    return true;
+                }
+
+                return collect([
+                    $row['club_name'],
+                    $row['owner']['name'] ?? '',
+                    $row['owner']['email'] ?? '',
+                ])->contains(fn (string $value): bool => str_contains(mb_strtolower($value), $q));
             })
-            ->when($status !== '', function ($builder) use ($status): void {
-                $builder->where('status', $status);
-            })
-            ->orderBy('status')
-            ->orderBy('id');
+            ->values()
+            ->all();
 
-        $paginated = $query->paginate(
-            perPage: (int) $request->query('per_page', 25),
-        );
+        usort($rows, function (array $a, array $b): int {
+            $rank = fn (array $row): int => $row['overdue'] ? 0 : ($row['status'] === 'trialing' ? 1 : 2);
 
-        $paginated->getCollection()->transform(
-            fn (TenantSubscription $subscription): array => BillingView::subscriptionRow($subscription),
-        );
+            return $rank($a) <=> $rank($b) ?: strcasecmp($a['club_name'], $b['club_name']);
+        });
 
-        return $this->successResponse(data: $paginated);
+        return $this->successResponse(data: $rows);
     }
 
     public function subscription(string $subscription): JsonResponse
@@ -355,8 +443,11 @@ class AdminBillingController extends Controller
         }
 
         $club = (string) ($row->tenant?->name ?? 'This venue');
+        $wasTrialing = BillingView::subscriptionStatus($row->status) === 'trialing';
 
-        if ((int) $row->subscription_plan_id === (int) $plan->id) {
+        // On a trial, choosing the plan it is already previewing starts billing
+        // on that plan instead of being a no-op refusal.
+        if (! $wasTrialing && (int) $row->subscription_plan_id === (int) $plan->id) {
             return $this->errorResponse(
                 $club.' is already on '.$plan->name.'.',
                 code: Response::HTTP_CONFLICT,
@@ -386,15 +477,42 @@ class AdminBillingController extends Controller
         }
 
         $from = (string) ($row->plan?->name ?? 'its old plan');
+        $term = $plan->billing_interval === 'yearly'
+            ? 'year'
+            : (in_array($row->billing_interval, ['month', 'year'], true) ? $row->billing_interval : 'month');
+        $now = CarbonImmutable::now();
+        $invoice = null;
 
-        DB::transaction(function () use ($row, $plan, $tenant): void {
-            $row->update(['subscription_plan_id' => $plan->id]);
+        DB::transaction(function () use ($row, $plan, $tenant, $wasTrialing, $term, $now, &$invoice): void {
+            $attributes = [
+                'subscription_plan_id' => $plan->id,
+                'billing_interval' => $term,
+            ];
+
+            if ($wasTrialing) {
+                // A plan choice ends the free trial: the venue is paid up from
+                // today for the chosen term on its new plan.
+                $attributes += [
+                    'status' => 'active',
+                    'starts_at' => $now,
+                    'ends_at' => $this->periodEnd($now, $term),
+                    'trial_ends_at' => null,
+                ];
+            }
+
+            $row->update($attributes);
             $tenant?->update(['subscription_plan_id' => $plan->id]);
+
+            $invoice = $wasTrialing
+                ? $this->issueFirstInvoice($row, $plan, $term, $now)
+                : null;
         });
 
         AdminView::writeAudit(
             action: 'subscription.plan_changed',
-            summary: 'Moved '.$club.' from '.$from.' to '.$plan->name,
+            summary: 'Moved '.$club.' from '.$from.' to '.$plan->name
+                .($wasTrialing ? ', ending its free trial' : '')
+                .($invoice !== null ? '; invoice '.$invoice->invoice_number.' issued' : ''),
             type: 'venue',
             id: (int) $row->tenant_id,
             name: $club,
@@ -404,8 +522,125 @@ class AdminBillingController extends Controller
 
         return $this->successResponse(
             data: BillingView::subscriptionRow($row->fresh()->load($this->subscriptionRelations())),
-            message: 'Plan changed.',
+            message: $invoice !== null ? 'Plan changed; first invoice issued.' : 'Plan changed.',
         );
+    }
+
+    /**
+     * Ending a trial starts billing, so the first term is billed now. A free
+     * plan has nothing to pay, so it gets no invoice.
+     */
+    private function issueFirstInvoice(
+        TenantSubscription $row,
+        SubscriptionPlan $plan,
+        string $term,
+        CarbonImmutable $now,
+    ): ?SubscriptionInvoice {
+        $amount = $this->termAmount($plan, $term);
+
+        if ($amount <= 0) {
+            return null;
+        }
+
+        return SubscriptionInvoice::query()->create([
+            'tenant_id' => (int) $row->tenant_id,
+            'tenant_subscription_id' => (int) $row->id,
+            'invoice_number' => $this->nextInvoiceNumber((int) $row->tenant_id, $now->format('Ym')),
+            'amount' => $amount,
+            'billing_interval' => $term,
+            'status' => 'pending',
+            'due_at' => $now->addDays(7),
+        ]);
+    }
+
+    public function endTrial(Request $request, string $subscription): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        $row = $this->findSubscription($subscription);
+
+        if ($row === null) {
+            return $this->errorResponse("This subscription doesn't exist.", code: Response::HTTP_NOT_FOUND);
+        }
+
+        $club = (string) ($row->tenant?->name ?? 'This venue');
+
+        if (BillingView::subscriptionStatus($row->status) !== 'trialing') {
+            return $this->errorResponse(
+                $club." isn't on a trial, so there's nothing to end.",
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        if ($row->trial_ends_at === null) {
+            return $this->errorResponse(
+                $club."'s trial starts when it's approved. Approve the venue first.",
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $reason = trim((string) $request->input('reason', ''));
+        $now = CarbonImmutable::now();
+
+        DB::transaction(function () use ($row, $now): void {
+            // Ending the trial only stops it. The owner picks and pays for a
+            // plan from their own Plan & billing page, so nothing is billed here.
+            $row->update([
+                'status' => 'expired',
+                'trial_ends_at' => null,
+                'ends_at' => $now,
+            ]);
+        });
+
+        AdminView::writeAudit(
+            action: 'subscription.trial_ended',
+            summary: 'Ended '.$club.'\'s free trial; no plan selected',
+            type: 'venue',
+            id: (int) $row->tenant_id,
+            name: $club,
+            reason: $reason !== '' ? $reason : null,
+            tenantId: (int) $row->tenant_id,
+        );
+
+        return $this->successResponse(
+            data: BillingView::subscriptionRow($row->fresh()->load($this->subscriptionRelations())),
+            message: 'Trial ended. The venue is read-only until a plan is chosen and paid.',
+        );
+    }
+
+    /** A monthly plan paid yearly costs twelve months at its monthly price. */
+    private function termAmount(SubscriptionPlan $plan, string $term): float
+    {
+        if ($plan->billing_interval === 'yearly') {
+            return round((float) $plan->price, 2);
+        }
+
+        return $term === 'year'
+            ? round((float) $plan->price * 12, 2)
+            : round((float) $plan->price, 2);
+    }
+
+    private function periodEnd(CarbonImmutable $start, string $term): CarbonImmutable
+    {
+        return $term === 'year'
+            ? $start->addMonthsNoOverflow(12)
+            : $start->addMonthNoOverflow();
+    }
+
+    /** A readable, unique invoice number for the month, e.g. CF-INV-202611-0002. */
+    private function nextInvoiceNumber(int $tenantId, string $month): string
+    {
+        $base = 'CF-INV-'.$month.'-'.str_pad((string) $tenantId, 4, '0', STR_PAD_LEFT);
+        $number = $base;
+        $suffix = 2;
+
+        while (SubscriptionInvoice::query()->where('invoice_number', $number)->exists()) {
+            $number = $base.'-'.$suffix++;
+        }
+
+        return $number;
     }
 
     public function invoices(Request $request): JsonResponse
@@ -417,30 +652,38 @@ class AdminBillingController extends Controller
         $q = mb_strtolower(trim((string) $request->query('q', '')));
         $status = trim((string) $request->query('status', ''));
 
-        $query = SubscriptionInvoice::query()
+        $rows = SubscriptionInvoice::query()
             ->with(['tenant', 'subscription'])
-            ->whereHas('tenant', fn ($t) => $t->where('slug', '!=', 'platform-admin'))
-            ->when($q !== '', function ($builder) use ($q): void {
-                $builder->where(function ($inner) use ($q): void {
-                    $inner->whereRaw('LOWER(invoice_number) LIKE ?', ['%'.$q.'%'])
-                        ->orWhereHas('tenant', fn ($t) => $t->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%']));
-                });
+            ->get()
+            ->filter(fn (SubscriptionInvoice $invoice): bool => $invoice->tenant !== null
+                && $invoice->tenant->slug !== 'platform-admin')
+            ->map(fn (SubscriptionInvoice $invoice): array => BillingView::adminInvoice($invoice))
+            ->filter(function (array $row) use ($q, $status): bool {
+                if ($status !== '' && $row['status'] !== $status) {
+                    return false;
+                }
+
+                if ($q === '') {
+                    return true;
+                }
+
+                return str_contains(mb_strtolower($row['club_name']), $q)
+                    || str_contains(mb_strtolower($row['invoice_number']), $q);
             })
-            ->when($status !== '', function ($builder) use ($status): void {
-                $builder->where('status', $status);
-            })
-            ->orderByRaw("CASE status WHEN 'overdue' THEN 0 WHEN 'issued' THEN 1 ELSE 2 END")
-            ->orderByDesc('created_at');
+            ->values()
+            ->all();
 
-        $paginated = $query->paginate(
-            perPage: (int) $request->query('per_page', 25),
-        );
+        usort($rows, function (array $a, array $b): int {
+            $rank = fn (array $row): int => match ($row['status']) {
+                'overdue' => 0,
+                'issued' => 1,
+                default => 2,
+            };
 
-        $paginated->getCollection()->transform(
-            fn (SubscriptionInvoice $invoice): array => BillingView::adminInvoice($invoice),
-        );
+            return $rank($a) <=> $rank($b) ?: strcmp($b['issued_at'], $a['issued_at']);
+        });
 
-        return $this->successResponse(data: $paginated);
+        return $this->successResponse(data: $rows);
     }
 
     public function markPaid(Request $request, string $invoice): JsonResponse
@@ -481,9 +724,10 @@ class AdminBillingController extends Controller
 
         $club = (string) ($row->tenant?->name ?? 'This venue');
         $subscription = $row->subscription;
-        $renewed = false;
+        $term = in_array($row->billing_interval, ['month', 'year'], true) ? $row->billing_interval : 'month';
+        $activated = false;
 
-        DB::transaction(function () use ($row, $subscription, $method, $reference, $club, &$renewed): void {
+        DB::transaction(function () use ($row, $subscription, $term, $method, $reference, $club, &$activated): void {
             $row->update([
                 'status' => 'paid',
                 'paid_at' => now(),
@@ -497,21 +741,34 @@ class AdminBillingController extends Controller
                     ->exists();
                 $status = BillingView::subscriptionStatus($subscription->status);
 
-                if (! $stillUnpaid && ! in_array($status, ['active', 'trialing'], true)) {
+                if (! $stillUnpaid && $status !== 'active') {
+                    // Paying the first invoice also ends a trial: the paid term starts now.
                     $start = CarbonImmutable::now();
                     $subscription->update([
                         'status' => 'active',
+                        'billing_interval' => $term,
                         'starts_at' => $start,
-                        'ends_at' => $start->addDays(30),
+                        'ends_at' => $this->periodEnd($start, $term),
+                        'trial_ends_at' => null,
                     ]);
-                    $renewed = true;
+                    $activated = true;
+                } elseif ($status === 'active') {
+                    // A confirmed renewal adds its term after the paid-up time.
+                    $endsAt = $subscription->ends_at;
+                    $start = $endsAt !== null && $endsAt->greaterThan(CarbonImmutable::now())
+                        ? CarbonImmutable::instance($endsAt)
+                        : CarbonImmutable::now();
+                    $subscription->update([
+                        'billing_interval' => $term,
+                        'ends_at' => $this->periodEnd($start, $term),
+                    ]);
                 }
             }
 
             AdminView::writeAudit(
                 action: 'invoice.paid',
                 summary: 'Recorded '.Contract::money($row->amount).' '.(self::methodLabels()[$method] ?? $method).' payment for '
-                    .$row->invoice_number.($renewed ? '; '.$club."'s plan is active again" : ''),
+                    .$row->invoice_number.($activated ? '; '.$club."'s plan is active again" : ''),
                 type: 'venue',
                 id: (int) $row->tenant_id,
                 name: $club,

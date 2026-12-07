@@ -14,7 +14,8 @@ return new class extends Migration
         });
 
         Schema::table('tenant_subscriptions', function (Blueprint $table): void {
-            $table->string('billing_interval', 10)->default('monthly')->after('subscription_plan_id');
+            // billing_interval is owned by 2026_11_19_000001_add_billing_interval_to_subscriptions,
+            // which uses the month/year values the portals send.
             $table->timestamp('current_period_start')->nullable()->after('trial_ends_at');
             $table->timestamp('current_period_end')->nullable()->after('current_period_start');
             $table->timestamp('cancelled_at')->nullable()->after('current_period_end');
@@ -40,7 +41,6 @@ return new class extends Migration
             $table->dropIndex(['tenant_id', 'status']);
             $table->dropIndex(['current_period_end', 'status']);
             $table->dropColumn([
-                'billing_interval',
                 'current_period_start',
                 'current_period_end',
                 'cancelled_at',

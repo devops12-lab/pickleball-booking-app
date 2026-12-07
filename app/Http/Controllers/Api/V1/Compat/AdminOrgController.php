@@ -10,7 +10,9 @@ use App\Models\PlatformSetting;
 use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\TenantSubscription;
+use App\Services\Mail\VenueMailService;
 use App\Support\Compat\AdminView;
+use App\Support\Compat\CommunityRemoval;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -25,6 +27,8 @@ use Symfony\Component\HttpFoundation\Response;
 class AdminOrgController extends Controller
 {
     use ApiResponse, AuthorizesPlatformAdmin;
+
+    public function __construct(private readonly VenueMailService $mail) {}
 
     private const ALLOWED_FROM = [
         'approve' => ['pending_review', 'rejected'],
@@ -56,37 +60,38 @@ class AdminOrgController extends Controller
         $q = mb_strtolower(trim((string) $request->query('q', '')));
         $status = trim((string) $request->query('status', ''));
 
-        $query = Tenant::query()
+        $rows = Tenant::query()
             ->with(['venueProfile', 'subscription.plan', 'subscriptionPlan', 'courts', 'tenantUsers.role', 'tenantUsers.user'])
             ->where('slug', '!=', 'platform-admin')
-            ->when($q !== '', function ($builder) use ($q): void {
-                $builder->where(function ($inner) use ($q): void {
-                    $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                        ->orWhereHas('venueProfile', function ($vp) use ($q): void {
-                            $vp->whereRaw('LOWER(city) LIKE ?', ['%'.$q.'%'])
-                                ->orWhereRaw('LOWER(province) LIKE ?', ['%'.$q.'%']);
-                        })
-                        ->orWhereHas('tenantUsers.user', function ($u) use ($q): void {
-                            $u->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                                ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
-                        });
-                });
+            ->get()
+            ->map(fn (Tenant $tenant): array => AdminView::venueRow($tenant))
+            ->filter(function (array $row) use ($q, $status): bool {
+                if ($status !== '' && $row['status'] !== $status) {
+                    return false;
+                }
+
+                if ($q === '') {
+                    return true;
+                }
+
+                $owner = $row['owner'];
+
+                return collect([
+                    $row['name'],
+                    $row['city'],
+                    $row['province'],
+                    $owner['name'] ?? '',
+                    $owner['email'] ?? '',
+                ])->contains(fn (string $value): bool => str_contains(mb_strtolower($value), $q));
             })
-            ->when($status !== '', function ($builder) use ($status): void {
-                $builder->where('status', $status);
-            })
-            ->orderByRaw("CASE WHEN status = 'pending_review' THEN 0 ELSE 1 END")
-            ->orderBy('name');
+            ->values()
+            ->all();
 
-        $paginated = $query->paginate(
-            perPage: (int) $request->query('per_page', 25),
-        );
+        usort($rows, fn (array $a, array $b): int => (
+            (int) ($b['status'] === 'pending_review') - (int) ($a['status'] === 'pending_review')
+        ) ?: strcasecmp($a['name'], $b['name']));
 
-        $paginated->getCollection()->transform(
-            fn (Tenant $tenant): array => AdminView::venueRow($tenant),
-        );
-
-        return $this->successResponse(data: $paginated);
+        return $this->successResponse(data: $rows);
     }
 
     public function venue(Tenant $venue): JsonResponse
@@ -129,32 +134,37 @@ class AdminOrgController extends Controller
         $q = mb_strtolower(trim((string) $request->query('q', '')));
         $status = trim((string) $request->query('status', ''));
 
-        $query = Club::query()
+        $rows = Club::query()
             ->with(['creator', 'members', 'homeVenue'])
-            ->when($q !== '', function ($builder) use ($q): void {
-                $builder->where(function ($inner) use ($q): void {
-                    $inner->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                        ->orWhereHas('creator', function ($u) use ($q): void {
-                            $u->whereRaw('LOWER(name) LIKE ?', ['%'.$q.'%'])
-                                ->orWhereRaw('LOWER(email) LIKE ?', ['%'.$q.'%']);
-                        });
-                });
+            ->get()
+            ->map(fn (Club $club): array => AdminView::clubRow($club))
+            ->filter(function (array $row) use ($q, $status): bool {
+                if ($status !== '' && $row['status'] !== $status) {
+                    return false;
+                }
+
+                if ($q === '') {
+                    return true;
+                }
+
+                $creator = $row['created_by'];
+
+                return collect([
+                    $row['name'],
+                    $row['city'],
+                    $row['province'],
+                    $creator['name'] ?? '',
+                    $creator['email'] ?? '',
+                ])->contains(fn (string $value): bool => str_contains(mb_strtolower($value), $q));
             })
-            ->when($status !== '', function ($builder) use ($status): void {
-                $builder->where('status', $status);
-            })
-            ->orderByRaw("CASE WHEN status = 'pending_review' THEN 0 ELSE 1 END")
-            ->orderBy('name');
+            ->values()
+            ->all();
 
-        $paginated = $query->paginate(
-            perPage: (int) $request->query('per_page', 25),
-        );
+        usort($rows, fn (array $a, array $b): int => (
+            (int) ($b['status'] === 'pending_review') - (int) ($a['status'] === 'pending_review')
+        ) ?: strcasecmp($a['name'], $b['name']));
 
-        $paginated->getCollection()->transform(
-            fn (Club $club): array => AdminView::clubRow($club),
-        );
-
-        return $this->successResponse(data: $paginated);
+        return $this->successResponse(data: $rows);
     }
 
     public function club(Club $club): JsonResponse
@@ -173,6 +183,42 @@ class AdminOrgController extends Controller
         }
 
         return $this->decide($request, 'club', $club);
+    }
+
+    /**
+     * `DELETE /admin/clubs/:club` — the Super Admin removes a community club,
+     * its members and the sessions and tournaments it hosted.
+     */
+    public function deleteClub(Request $request, Club $club): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        $reason = trim((string) $request->input('reason', ''));
+
+        if (mb_strlen($reason) < 10) {
+            return $this->validationError([
+                'reason' => ['Say why in a sentence (at least 10 characters). It is kept in the audit log.'],
+            ]);
+        }
+
+        $name = (string) $club->name;
+        $removed = CommunityRemoval::purge($club);
+
+        AdminView::writeAudit(
+            action: 'club.deleted',
+            summary: "Deleted the club {$name}",
+            type: 'club',
+            id: (int) $club->id,
+            name: $name,
+            reason: $reason,
+        );
+
+        return $this->successResponse(
+            data: ['deleted' => true, ...$removed],
+            message: "{$name} was deleted.",
+        );
     }
 
     private function decide(Request $request, string $kind, Tenant|Club $org): JsonResponse
@@ -235,6 +281,11 @@ class AdminOrgController extends Controller
         });
 
         $fresh = $org->fresh();
+
+        // The owner has been waiting on this decision, so say it by email too.
+        if ($kind === 'venue' && $action === 'approve' && $fresh instanceof Tenant) {
+            $this->mail->sendVenueApproved($fresh);
+        }
 
         return $this->successResponse(
             data: $fresh instanceof Tenant

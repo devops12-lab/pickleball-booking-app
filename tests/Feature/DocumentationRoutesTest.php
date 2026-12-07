@@ -37,13 +37,12 @@ test('new workflow docs are all discoverable', function (string $slug, string $e
 })->with([
     ['staff-management', 'Staff management'],
     ['subscriptions', 'Subscriptions'],
-    ['advertisements', 'Advertisements'],
     ['admin-configuration', 'Admin configuration'],
     ['guest-bookings', 'Guest bookings'],
 ]);
 
 test('all new workflow docs have only verified source references', function (): void {
-    $newDocs = ['workflows/staff-management', 'workflows/subscriptions', 'workflows/advertisements', 'workflows/admin-configuration', 'workflows/guest-bookings'];
+    $newDocs = ['workflows/staff-management', 'workflows/subscriptions', 'workflows/admin-configuration', 'workflows/guest-bookings'];
 
     $unverified = collect(app(MarkdownDocumentRepository::class)->all())
         ->filter(fn (array $doc): bool => in_array($doc['slug'], $newDocs, true))

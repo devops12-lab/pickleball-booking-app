@@ -1,6 +1,8 @@
 <?php
 
 use App\Http\Middleware\EnsureAccountActive;
+use App\Http\Middleware\EnsureCompatAccountActive;
+use App\Http\Middleware\EnsureFreshApiSessionResponses;
 use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\EnsureTenantAccess;
 use App\Http\Middleware\IdentifyTenant;
@@ -12,8 +14,10 @@ use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
+use Illuminate\Session\TokenMismatchException;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Symfony\Component\HttpKernel\Exception\TooManyRequestsHttpException;
 
@@ -29,6 +33,10 @@ return Application::configure(basePath: dirname(__DIR__))
         // API must accept stateful (cookie + CSRF) requests, not only tokens.
         $middleware->statefulApi();
 
+        // Prevent browsers, proxies, and CDNs from caching Sanctum CSRF or API
+        // responses, and clear legacy host-only cookies that shadow shared ones.
+        $middleware->append(EnsureFreshApiSessionResponses::class);
+
         // API clients should receive a JSON 401, not a redirect to a web login
         // route that does not exist in this API-only application.
         $middleware->redirectGuestsTo(
@@ -38,7 +46,7 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias([
             'role' => EnsureRole::class,
             'account.active' => EnsureAccountActive::class,
-            'compat.active' => \App\Http\Middleware\EnsureCompatAccountActive::class,
+            'compat.active' => EnsureCompatAccountActive::class,
             'tenant.context' => IdentifyTenant::class,
             'tenant.identify' => IdentifyTenant::class,
             'tenant.access' => EnsureTenantAccess::class,
@@ -118,6 +126,26 @@ return Application::configure(basePath: dirname(__DIR__))
                     'message' => $e->getMessage() ?: 'Too many requests. Please try again later.',
                     'errors' => [],
                 ], 429, $e->getHeaders());
+            }
+        });
+
+        $exceptions->render(function (TokenMismatchException $e, Request $request) {
+            if ($request->is('api/*') || $request->expectsJson()) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Your session or security token has expired. Please refresh and try again.',
+                    'errors' => [],
+                ], 419);
+            }
+        });
+
+        $exceptions->render(function (HttpException $e, Request $request) {
+            if ($e->getStatusCode() === 419 && ($request->is('api/*') || $request->expectsJson())) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Your session or security token has expired. Please refresh and try again.',
+                    'errors' => [],
+                ], 419, $e->getHeaders());
             }
         });
     })->create();

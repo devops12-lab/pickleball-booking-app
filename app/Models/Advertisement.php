@@ -2,47 +2,40 @@
 
 namespace App\Models;
 
-use App\Enums\AdvertisementPlacement;
-use App\Enums\AdvertisementStatus;
-use App\Enums\AdvertisementTargetAudience;
-use App\Enums\AdvertisementType;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/**
+ * A paid slot on the player home carousel, configured by the Super Admin:
+ * a photo, a line of copy and a link.
+ */
 class Advertisement extends Model
 {
+    use HasFactory;
+
     protected $fillable = [
         'title',
-        'description',
+        'tagline',
+        'advertiser',
+        'image_path',
+        'link_url',
         'cta_label',
-        'destination_url',
-        'type',
-        'placement',
-        'target_audience',
-        'media_path',
-        'media_type',
-        'thumbnail_path',
-        'start_date',
-        'end_date',
-        'priority',
-        'status',
-        'impressions_count',
-        'clicks_count',
+        'is_active',
+        'sort_order',
+        'starts_at',
+        'ends_at',
         'created_by',
     ];
 
     protected function casts(): array
     {
         return [
-            'type' => AdvertisementType::class,
-            'placement' => AdvertisementPlacement::class,
-            'target_audience' => AdvertisementTargetAudience::class,
-            'status' => AdvertisementStatus::class,
-            'start_date' => 'date',
-            'end_date' => 'date',
-            'impressions_count' => 'integer',
-            'clicks_count' => 'integer',
+            'is_active' => 'boolean',
+            'sort_order' => 'integer',
+            'starts_at' => 'immutable_datetime',
+            'ends_at' => 'immutable_datetime',
         ];
     }
 
@@ -51,26 +44,16 @@ class Advertisement extends Model
         return $this->belongsTo(User::class, 'created_by');
     }
 
-    /**
-     * Published ads within their active date range.
-     */
-    public function scopeActive(Builder $query): Builder
+    /** Paused ads and anything outside its window never reaches the player app. */
+    public function scopeShowing(Builder $query): Builder
     {
-        return $query->where('status', AdvertisementStatus::Published)
-            ->where('start_date', '<=', now()->toDateString())
-            ->where('end_date', '>=', now()->toDateString());
-    }
+        $now = now();
 
-    public function scopeForPlacement(Builder $query, string $placement): Builder
-    {
-        return $query->where('placement', $placement);
-    }
-
-    public function scopeForAudience(Builder $query, string $audience): Builder
-    {
-        return $query->where(function (Builder $q) use ($audience): void {
-            $q->where('target_audience', 'all')
-                ->orWhere('target_audience', $audience);
-        });
+        return $query
+            ->where('is_active', true)
+            ->where('starts_at', '<=', $now)
+            ->where(fn (Builder $q): Builder => $q
+                ->whereNull('ends_at')
+                ->orWhere('ends_at', '>', $now));
     }
 }

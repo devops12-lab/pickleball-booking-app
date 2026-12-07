@@ -19,6 +19,7 @@ x-php-common: &php-common
     - ${DOCKER_ENV_FILE:-.env.docker}
   volumes:
     - app_storage:/var/www/courtflex-backend/storage/app
+    - app_logs:/var/www/courtflex-backend/storage/logs
   ulimits: *high-concurrency-ulimits
   networks:
     - courtflex_internal
@@ -297,6 +298,7 @@ services:
 
 volumes:
   app_storage:
+  app_logs:
   mysql_data:
   redis_data:
 

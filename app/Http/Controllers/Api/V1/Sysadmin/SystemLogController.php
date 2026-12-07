@@ -131,9 +131,10 @@ class SystemLogController extends Controller
     {
         $limit = min(max($request->integer('lines', 100), 10), 500);
         $levelFilter = strtoupper(trim((string) $request->input('level', '')));
-        $logPath = storage_path('logs/laravel.log');
+        $searchFilter = mb_strtolower(trim((string) $request->input('search', '')));
+        $logPath = $this->resolveApplicationLogPath();
 
-        if (! is_file($logPath) || ! is_readable($logPath)) {
+        if ($logPath === null || ! is_readable($logPath)) {
             return $this->successResponse(
                 data: [
                     'file' => 'storage/logs/laravel.log',
@@ -141,10 +142,11 @@ class SystemLogController extends Controller
                     'size_bytes' => 0,
                     'entries' => [],
                 ],
-                message: 'Application log file not found (in Docker production, logs may stream to stderr).'
+                message: 'No application log file written yet. Ensure LOG_CHANNEL=stack and LOG_STACK=stderr,daily in production.'
             );
         }
 
+        $relativeFile = 'storage/logs/'.basename($logPath);
         $size = (int) filesize($logPath);
         $readBytes = min($size, self::MAX_LOG_BYTES);
         $handle = fopen($logPath, 'rb');
@@ -175,20 +177,44 @@ class SystemLogController extends Controller
                 continue;
             }
 
-            $entries[] = $this->redactSecrets($line);
+            $redacted = $this->redactSecrets($line);
+
+            if ($searchFilter !== '' && ! str_contains(mb_strtolower($redacted), $searchFilter)) {
+                continue;
+            }
+
+            $entries[] = $redacted;
         }
 
         $entries = array_slice($entries, -$limit);
 
         return $this->successResponse(
             data: [
-                'file' => 'storage/logs/laravel.log',
+                'file' => $relativeFile,
                 'exists' => true,
                 'size_bytes' => $size,
                 'entries' => array_values($entries),
             ],
             message: 'Application log tail retrieved.'
         );
+    }
+
+    /**
+     * Resolve the most recently modified Laravel application log file
+     * (supports both daily `laravel-YYYY-MM-DD.log` and `single` `laravel.log`).
+     */
+    private function resolveApplicationLogPath(): ?string
+    {
+        $candidates = glob(storage_path('logs/laravel*.log')) ?: [];
+        $files = array_values(array_filter($candidates, static fn (string $path): bool => is_file($path)));
+
+        if ($files === []) {
+            return null;
+        }
+
+        usort($files, static fn (string $a, string $b): int => (filemtime($b) ?: 0) <=> (filemtime($a) ?: 0));
+
+        return $files[0];
     }
 
     private function redactSecrets(string $line): string

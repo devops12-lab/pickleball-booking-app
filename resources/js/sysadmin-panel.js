@@ -385,6 +385,7 @@ async function loadLogs() {
     }
     if (activeLogType === 'audit' && search) params.set('search', search);
     if (activeLogType === 'email' && search) params.set('recipient', search);
+    if (activeLogType === 'application' && search) params.set('search', search);
     if (activeLogType === 'application' && level) params.set('level', level);
 
     const res = await api(`/logs/${activeLogType}${params.toString() ? `?${params}` : ''}`);
@@ -395,7 +396,8 @@ async function loadLogs() {
     if (activeLogType === 'application') {
         renderPager(null);
         const entries = res.data.entries || [];
-        if (meta) meta.textContent = `${entries.length} lines · ${fmtBytes(res.data.size_bytes)}`;
+        const fileLabel = res.data.file ? `${res.data.file.split('/').pop()} · ` : '';
+        if (meta) meta.textContent = `${fileLabel}${entries.length} lines · ${fmtBytes(res.data.size_bytes)}`;
         container.innerHTML = entries.length === 0
             ? `<p class="muted small">${esc(res.message || 'No log entries.')}</p>`
             : `<pre class="code-block mono">${esc(entries.join('\n'))}</pre>`;

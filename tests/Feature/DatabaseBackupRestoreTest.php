@@ -74,6 +74,19 @@ test('a completed backup queues a restore when the confirmation matches', functi
     ]);
 });
 
+test('a completed backup queues a restore when confirmed with the RESTORE keyword', function (): void {
+    $backup = ($this->makeRestoreBackup)();
+
+    $response = $this->actingAs($this->admin)
+        ->postJson('/api/v1/admin/database-backups/'.$backup->id.'/restore', restorePayload('RESTORE'));
+
+    $response->assertAccepted()
+        ->assertJsonPath('data.restore_status', 'pending')
+        ->assertJsonPath('data.database_name', $this->targetName);
+
+    Queue::assertPushed(RestoreDatabaseBackupJob::class);
+});
+
 test('a restore is rejected when the typed database name does not match', function (): void {
     $backup = ($this->makeRestoreBackup)();
 

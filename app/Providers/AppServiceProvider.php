@@ -113,61 +113,77 @@ class AppServiceProvider extends ServiceProvider
      */
     protected function configureRateLimiting(): void
     {
-        // General API Rate Limiter: 120/min authenticated, 60/min unauthenticated
+        // General API Rate Limiter: 240/min authenticated, 180/min per IP unauthenticated
+        // (supports multiple concurrent users sharing venue/event Wi-Fi NAT IPs).
         RateLimiter::for('api', function (Request $request) {
             return $request->user()
-                ? Limit::perMinute(120)->by((string) $request->user()->id)
-                : Limit::perMinute(60)->by($request->ip());
+                ? Limit::perMinute(240)->by((string) $request->user()->id)
+                : Limit::perMinute(180)->by($request->ip());
         });
 
-        // Public API Rate Limiter: 60 requests/minute
+        // Public API Rate Limiter: 180 requests/minute per IP
         RateLimiter::for('public-api', function (Request $request) {
-            return Limit::perMinute(60)->by($request->ip());
+            return Limit::perMinute(180)->by($request->ip());
         });
 
-        // Auth Login: 5 attempts/minute per email & IP
+        // Auth Login: 10 attempts/minute per email & IP
         RateLimiter::for('login', function (Request $request) {
             $email = strtolower((string) $request->input('email', ''));
 
-            return Limit::perMinute(5)->by($email.'|'.$request->ip());
+            return Limit::perMinute(10)->by($email.'|'.$request->ip());
         });
 
-        // Auth Registration: 5 requests/minute per IP
+        // Auth Registration: 10 requests/minute per email & IP + 60/min burst per IP
+        // so multi-step signups from several players on shared venue Wi-Fi never collide.
         RateLimiter::for('register', function (Request $request) {
-            return Limit::perMinute(5)->by($request->ip());
+            $email = strtolower((string) $request->input('email', ''));
+
+            return [
+                Limit::perMinute(10)->by($email.'|'.$request->ip()),
+                Limit::perMinute(60)->by('register-ip|'.$request->ip()),
+            ];
         });
 
-        // Forgot Password: 3 requests/minute per email & IP
+        // Forgot Password: 5 requests/minute per email & IP
         RateLimiter::for('forgot-password', function (Request $request) {
             $email = strtolower((string) $request->input('email', ''));
 
-            return Limit::perMinute(3)->by($email.'|'.$request->ip());
-        });
-
-        // Password Reset: 5 requests/minute per email & IP
-        RateLimiter::for('password-reset', function (Request $request) {
-            $email = strtolower((string) $request->input('email', ''));
-
             return Limit::perMinute(5)->by($email.'|'.$request->ip());
         });
 
-        // Email Verification: 5 requests/minute per user or IP
-        RateLimiter::for('email-verification', function (Request $request) {
-            return Limit::perMinute(5)->by($request->user()?->id ? (string) $request->user()->id : $request->ip());
+        // Password Reset: 10 requests/minute per email & IP
+        RateLimiter::for('password-reset', function (Request $request) {
+            $email = strtolower((string) $request->input('email', ''));
+
+            return Limit::perMinute(10)->by($email.'|'.$request->ip());
         });
 
-        // Resource Creation: 30 requests/minute authenticated, 10 requests/minute unauthenticated
+        // Email Verification: 15 requests/minute per user or email+IP + 60/min per IP
+        RateLimiter::for('email-verification', function (Request $request) {
+            if ($request->user()?->id) {
+                return Limit::perMinute(15)->by((string) $request->user()->id);
+            }
+
+            $identifier = strtolower((string) ($request->input('email') ?? $request->input('verification_id') ?? $request->input('token') ?? ''));
+
+            return [
+                Limit::perMinute(15)->by($identifier.'|'.$request->ip()),
+                Limit::perMinute(60)->by('verify-ip|'.$request->ip()),
+            ];
+        });
+
+        // Resource Creation: 60 requests/minute authenticated, 30 requests/minute unauthenticated
         RateLimiter::for('resource-creation', function (Request $request) {
             return $request->user()
-                ? Limit::perMinute(30)->by((string) $request->user()->id)
-                : Limit::perMinute(10)->by($request->ip());
+                ? Limit::perMinute(60)->by((string) $request->user()->id)
+                : Limit::perMinute(30)->by($request->ip());
         });
 
-        // Sensitive Operations: 10 requests/minute authenticated, 5 requests/minute unauthenticated
+        // Sensitive Operations: 15 requests/minute authenticated, 10 requests/minute unauthenticated
         RateLimiter::for('sensitive', function (Request $request) {
             return $request->user()
-                ? Limit::perMinute(10)->by((string) $request->user()->id)
-                : Limit::perMinute(5)->by($request->ip());
+                ? Limit::perMinute(15)->by((string) $request->user()->id)
+                : Limit::perMinute(10)->by($request->ip());
         });
     }
 }

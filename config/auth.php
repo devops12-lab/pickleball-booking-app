@@ -114,4 +114,27 @@ return [
 
     'password_timeout' => env('AUTH_PASSWORD_TIMEOUT', 10800),
 
+    /*
+    |--------------------------------------------------------------------------
+    | Seeded Platform Admin Accounts
+    |--------------------------------------------------------------------------
+    |
+    | Default credentials used by AdminSeeder. Override via environment
+    | variables before running `php artisan db:seed --class=AdminSeeder`.
+    |
+    */
+
+    'seeded_admins' => [
+        [
+            'name' => env('ADMIN_1_NAME', 'CourtFlex Admin 1'),
+            'email' => env('ADMIN_1_EMAIL', 'admin1@courtflex.online'),
+            'password' => env('ADMIN_1_PASSWORD', 'Password123!'),
+        ],
+        [
+            'name' => env('ADMIN_2_NAME', 'CourtFlex Admin 2'),
+            'email' => env('ADMIN_2_EMAIL', 'admin2@courtflex.online'),
+            'password' => env('ADMIN_2_PASSWORD', 'Password123!'),
+        ],
+    ],
+
 ];

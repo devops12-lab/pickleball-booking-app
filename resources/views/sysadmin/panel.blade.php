@@ -353,7 +353,7 @@
                         </div>
                         <form class="form-stack" data-cfg-form="backups">
                             <div class="grid grid-3">
-                                <div class="field"><label>Backup Notification Email</label><input type="email" name="backup_notification_email" placeholder="ops@courtflex.online"></div>
+                                <div class="field"><label>Backup Notification Email(s) (comma-separated)</label><input type="text" name="backup_notification_email" placeholder="ops1@courtflex.online, ops2@courtflex.online"></div>
                                 <div class="field"><label>Backup Timezone</label><input type="text" name="backup_timezone" placeholder="Asia/Manila"></div>
                                 <div class="field"><label>Max Upload Size (KB)</label><input type="number" name="backup_max_upload_size" min="1024" max="524288"></div>
                                 <div class="field">

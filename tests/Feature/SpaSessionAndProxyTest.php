@@ -166,4 +166,16 @@ describe('SPA Session, Cache-Control, and Proxy Hardening', function (): void {
             ])
             ->assertJsonStructure(['success', 'message', 'errors']);
     });
+
+    test('pre-auth registration check-email works from stateful origin without a prior CSRF cookie (e.g. Messenger WebView)', function (): void {
+        $response = $this->withHeaders([
+            'Origin' => 'https://courtflex.online',
+            'Referer' => 'https://courtflex.online/register',
+            'Accept' => 'application/json',
+        ])->postJson('/api/v1/auth/register/check-email', [
+            'email' => 'new.messenger.player@example.com',
+        ]);
+
+        expect($response->getStatusCode())->not->toBe(419);
+    });
 });

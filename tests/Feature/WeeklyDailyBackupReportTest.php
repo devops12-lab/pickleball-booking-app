@@ -106,4 +106,25 @@ describe('Weekly Daily-Backup Report Email', function (): void {
 
         Notification::assertNothingSent();
     });
+
+    test('delivers weekly report to multiple comma-separated email recipients', function (): void {
+        Notification::fake();
+        config(['database-backup.notifications.email' => 'ops1@courtflex.online, ops2@courtflex.online']);
+
+        $this->artisan('database:backup-weekly-report')
+            ->expectsOutputToContain('ops1@courtflex.online, ops2@courtflex.online')
+            ->assertSuccessful();
+
+        Notification::assertSentTo(
+            new AnonymousNotifiable,
+            WeeklyDailyBackupReportNotification::class,
+            fn ($n, $channels, $notifiable): bool => $notifiable->routes['mail'] === 'ops1@courtflex.online'
+        );
+
+        Notification::assertSentTo(
+            new AnonymousNotifiable,
+            WeeklyDailyBackupReportNotification::class,
+            fn ($n, $channels, $notifiable): bool => $notifiable->routes['mail'] === 'ops2@courtflex.online'
+        );
+    });
 });

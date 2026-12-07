@@ -33,6 +33,24 @@ return Application::configure(basePath: dirname(__DIR__))
         // API must accept stateful (cookie + CSRF) requests, not only tokens.
         $middleware->statefulApi();
 
+        // Pre-authentication & public endpoints (login, registration, password
+        // reset, guest booking) have no authenticated session to hijack via CSRF
+        // and frequently fail in Messenger/Instagram/Safari in-app WebViews when
+        // cross-subdomain XSRF cookies haven't persisted yet. All authenticated
+        // state-changing endpoints still enforce full CSRF verification.
+        $middleware->validateCsrfTokens(except: [
+            'api/v1/auth/login',
+            'api/v1/auth/register',
+            'api/v1/auth/register/*',
+            'api/v1/auth/forgot-password',
+            'api/v1/auth/reset-password',
+            'api/v1/owner-signup',
+            'api/v1/owner-signup/*',
+            'api/v1/organizer-signup',
+            'api/v1/organizer-signup/*',
+            'api/v1/guest/*',
+        ]);
+
         // Prevent browsers, proxies, and CDNs from caching Sanctum CSRF or API
         // responses, and clear legacy host-only cookies that shadow shared ones.
         $middleware->append(EnsureFreshApiSessionResponses::class);

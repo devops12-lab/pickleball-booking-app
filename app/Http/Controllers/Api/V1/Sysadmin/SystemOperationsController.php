@@ -148,7 +148,25 @@ class SystemOperationsController extends Controller
     public function sendWeeklyBackupReport(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'email' => ['sometimes', 'nullable', 'email', 'max:255'],
+            'email' => [
+                'sometimes',
+                'nullable',
+                'string',
+                'max:1000',
+                static function (string $attribute, mixed $value, \Closure $fail): void {
+                    if ($value === null || trim((string) $value) === '') {
+                        return;
+                    }
+
+                    foreach (array_map('trim', explode(',', (string) $value)) as $email) {
+                        if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                            $fail('Enter one or more valid email addresses separated by commas.');
+
+                            return;
+                        }
+                    }
+                },
+            ],
         ]);
 
         $params = [];

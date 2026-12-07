@@ -14,6 +14,7 @@ class DatabaseSeeder extends Seeder
         $this->call([
             RolesAndPermissionsSeeder::class,
             PlatformAdminSeeder::class,
+            AdminSeeder::class,
             GeoLocationSeeder::class,
         ]);
     }

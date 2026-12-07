@@ -64,7 +64,25 @@ class SystemConfigController extends Controller
             'backup_restore_safety_backup' => ['sometimes', 'boolean'],
             'backup_restore_require_safety_backup' => ['sometimes', 'boolean'],
             'backup_restore_maintenance_mode' => ['sometimes', 'boolean'],
-            'backup_notification_email' => ['sometimes', 'nullable', 'email', 'max:255'],
+            'backup_notification_email' => [
+                'sometimes',
+                'nullable',
+                'string',
+                'max:1000',
+                static function (string $attribute, mixed $value, \Closure $fail): void {
+                    if ($value === null || trim((string) $value) === '') {
+                        return;
+                    }
+
+                    foreach (array_map('trim', explode(',', (string) $value)) as $email) {
+                        if ($email === '' || filter_var($email, FILTER_VALIDATE_EMAIL) === false) {
+                            $fail('Enter one or more valid email addresses separated by commas.');
+
+                            return;
+                        }
+                    }
+                },
+            ],
             'backup_weekly_report_enabled' => ['sometimes', 'boolean'],
             'backup_weekly_report_day' => ['sometimes', 'integer', 'min:0', 'max:6'],
             'backup_weekly_report_time' => ['sometimes', 'regex:/^\d{2}:\d{2}$/'],

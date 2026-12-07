@@ -492,18 +492,24 @@ class DatabaseRestoreService
             }
         }
 
-        $email = config('database-backup.notifications.email');
+        $rawEmails = (string) (config('database-backup.notifications.email') ?? '');
+        $recipients = array_values(array_unique(array_filter(
+            array_map('trim', explode(',', $rawEmails)),
+            static fn (string $email): bool => $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) !== false,
+        )));
 
-        if (! is_string($email) || $email === '') {
+        if ($recipients === []) {
             return;
         }
 
-        try {
-            Notification::route('mail', $email)->notify(
-                new DatabaseBackupNotification($title, $message, $level, $context)
-            );
-        } catch (Throwable) {
-            // Notifications must never fail a restore.
+        foreach ($recipients as $recipient) {
+            try {
+                Notification::route('mail', $recipient)->notify(
+                    new DatabaseBackupNotification($title, $message, $level, $context)
+                );
+            } catch (Throwable) {
+                // Notifications must never fail a restore.
+            }
         }
     }
 }

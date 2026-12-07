@@ -34,9 +34,13 @@ class SendWeeklyDailyBackupReportCommand extends Command
      */
     public function handle(): int
     {
-        $recipient = trim((string) ($this->option('email') ?: config('database-backup.notifications.email', '')));
+        $rawRecipients = (string) ($this->option('email') ?: config('database-backup.notifications.email', ''));
+        $recipients = array_values(array_unique(array_filter(
+            array_map('trim', explode(',', $rawRecipients)),
+            static fn (string $email): bool => $email !== '' && filter_var($email, FILTER_VALIDATE_EMAIL) !== false,
+        )));
 
-        if ($recipient === '') {
+        if ($recipients === []) {
             $this->warn('Skipped: DB_BACKUP_NOTIFICATION_EMAIL is not configured.');
 
             return self::SUCCESS;
@@ -92,16 +96,19 @@ class SendWeeklyDailyBackupReportCommand extends Command
         ];
 
         try {
-            Notification::route('mail', $recipient)->notify(
-                new WeeklyDailyBackupReportNotification($report)
-            );
+            foreach ($recipients as $recipient) {
+                Notification::route('mail', $recipient)->notify(
+                    new WeeklyDailyBackupReportNotification($report)
+                );
+            }
         } catch (Throwable $exception) {
             $this->error('Failed to queue weekly daily-backup report: '.$exception->getMessage());
 
             return self::FAILURE;
         }
 
-        $this->info("Weekly daily-backup report queued for {$recipient} ({$backups->count()} daily backups summarized).");
+        $recipientList = implode(', ', $recipients);
+        $this->info("Weekly daily-backup report queued for {$recipientList} ({$backups->count()} daily backups summarized).");
 
         return self::SUCCESS;
     }

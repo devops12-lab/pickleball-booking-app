@@ -219,6 +219,37 @@ it('lets a super admin edit an account and closes it on delete', function (): vo
         ->assertJsonCount(0, 'data');
 });
 
+it('shows an approved organizer as an organizer before they have a venue', function (): void {
+    $headers = tokenFor($this->admin, 'admin-user-organizer-role');
+
+    $organizer = User::create([
+        'name' => 'Solo Organizer',
+        'email' => 'solo@organizer.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'active',
+        'organizer_status' => 'approved',
+    ]);
+
+    $this->withHeaders($headers)
+        ->getJson("/api/v1/admin/users/{$organizer->id}")
+        ->assertOk()
+        ->assertJsonPath('data.roles', ['organizer'])
+        ->assertJsonPath('data.venue_roles', []);
+
+    $pending = User::create([
+        'name' => 'Waiting Organizer',
+        'email' => 'waiting@organizer.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'pending',
+        'organizer_status' => 'pending',
+    ]);
+
+    $this->withHeaders($headers)
+        ->getJson("/api/v1/admin/users/{$pending->id}")
+        ->assertOk()
+        ->assertJsonPath('data.roles', []);
+});
+
 it('refuses to delete a super admin or your own account', function (): void {
     $headers = tokenFor($this->admin, 'admin-user-delete-guards');
 

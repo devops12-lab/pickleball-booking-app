@@ -12,6 +12,7 @@ use App\Models\Court;
 use App\Models\OpenPlaySession;
 use App\Models\Tenant;
 use App\Services\BookingAvailabilityService;
+use App\Services\FileUploadService;
 use App\Support\Compat\CommunityRemoval;
 use App\Support\Compat\CommunityView;
 use App\Support\Compat\Contract;
@@ -138,6 +139,63 @@ class CommunityController extends Controller
         }
 
         return $this->successResponse(data: CommunityView::communityProfile($club, $viewerId));
+    }
+
+    /**
+     * `POST /communities/media` — upload a community logo (max 5 MB) or cover
+     * image (max 10 MB) and return its public URL for use in club forms.
+     */
+    public function uploadMedia(Request $request): JsonResponse
+    {
+        $viewer = (int) $request->user()->id;
+
+        $canManageExisting = ClubMember::query()
+            ->where('user_id', $viewer)
+            ->whereIn('role', ['owner', 'admin'])
+            ->where('status', 'active')
+            ->exists();
+
+        if (! $request->user()->canStartClub() && ! $canManageExisting) {
+            return $this->errorResponse(
+                message: CommunityView::START_CLUB_DENIED,
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $field = $request->hasFile('image')
+            ? 'image'
+            : ($request->hasFile('file') ? 'file' : 'image');
+
+        $kind = strtolower(trim((string) ($request->input('kind') ?? $request->input('slot') ?? $request->input('type') ?? '')));
+        $isLogo = $kind === 'logo';
+        $maxKilobytes = $isLogo ? 5120 : 10240;
+        $maxMegabytes = $isLogo ? 5 : 10;
+        $directory = match ($kind) {
+            'logo' => 'communities/logos',
+            'cover' => 'communities/covers',
+            default => 'communities/media',
+        };
+
+        $request->validate([
+            $field => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:'.$maxKilobytes],
+        ], [
+            $field.'.uploaded' => 'That image is too large for the server to accept. Please resize it and try again.',
+            $field.'.max' => "Keep the image under {$maxMegabytes} MB.",
+            $field.'.mimes' => 'Upload a JPG, PNG or WebP image.',
+            $field.'.image' => 'That file is not a valid image. Use a JPG, PNG or WebP photo.',
+        ]);
+
+        $upload = app(FileUploadService::class);
+        $path = $upload->upload($request->file($field), $directory);
+
+        return $this->successResponse(
+            data: [
+                'url' => $upload->url($path),
+                'path' => $path,
+            ],
+            message: 'Image uploaded.',
+            code: Response::HTTP_CREATED,
+        );
     }
 
     /**
@@ -299,8 +357,8 @@ class CommunityController extends Controller
             'contact_phone' => ['nullable', 'string'],
             'join_policy' => ['required', 'in:open,approval'],
             'cancellation_hours' => ['required', 'integer', 'between:0,72'],
-            'logo_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
-            'cover_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
+            'logo_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
+            'cover_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
             'waiver' => ['required', 'string', 'min:40', 'max:6000'],
             'payment_options.in_person' => ['boolean'],
             'payment_options.gcash' => ['nullable', 'array'],

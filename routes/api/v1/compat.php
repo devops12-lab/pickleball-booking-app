@@ -158,6 +158,9 @@ Route::middleware(['auth:sanctum', 'compat.active'])->group(function (): void {
     Route::get('/player/home', [PlayerHomeController::class, 'show'])->name('compat.player.home');
 
     Route::get('/discovery/clubs', [CommunityController::class, 'index'])->name('compat.community.index');
+    Route::post('/communities/media', [CommunityController::class, 'uploadMedia'])
+        ->middleware('throttle:resource-creation')
+        ->name('compat.community.media.upload');
     Route::post('/communities', [CommunityController::class, 'store'])->name('compat.community.store');
     Route::patch('/communities/{club}', [CommunityController::class, 'update'])->name('compat.community.update');
     Route::delete('/communities/{club}', [CommunityController::class, 'destroy'])->name('compat.community.destroy');

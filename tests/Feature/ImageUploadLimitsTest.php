@@ -9,9 +9,14 @@ use App\Http\Requests\PaymentMethods\UpdatePlatformPaymentMethodRequest;
 use App\Http\Requests\PaymentMethods\UpdateTenantPaymentMethodRequest;
 use App\Http\Requests\Uploads\UploadAvatarRequest;
 use App\Http\Requests\Uploads\UploadPaymentProofRequest;
+use App\Models\User;
+use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Routing\Route;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Validator;
+
+uses(RefreshDatabase::class);
 
 describe('Image Upload Size Limits (5 MB / 10 MB)', function (): void {
     test('avatar, payment proof, and QR code uploads enforce a 5 MB maximum', function (): void {
@@ -55,5 +60,49 @@ describe('Image Upload Size Limits (5 MB / 10 MB)', function (): void {
 
         expect($logoRequest->rules()['image'])->toContain('max:5120')
             ->and($coverRequest->rules()['image'])->toContain('max:10240');
+    });
+
+    test('POST /api/v1/communities/media uploads logo (max 5 MB) and cover (max 10 MB) and rejects oversized files', function (): void {
+        Storage::fake('public');
+        config(['filesystems.upload_disk' => 'public']);
+
+        $organizer = User::factory()->create([
+            'account_status' => 'active',
+            'organizer_status' => 'approved',
+        ]);
+
+        // Logo within 5 MB using `image` field succeeds
+        $logoResponse = $this->actingAs($organizer)->post('/api/v1/communities/media', [
+            'kind' => 'logo',
+            'image' => UploadedFile::fake()->image('club-logo.png', 400, 400)->size(5120),
+        ]);
+
+        $logoResponse->assertCreated()
+            ->assertJsonPath('success', true)
+            ->assertJsonStructure(['data' => ['url', 'path']]);
+        Storage::disk('public')->assertExists($logoResponse->json('data.path'));
+
+        // Logo over 5 MB fails with 422
+        $this->actingAs($organizer)->post('/api/v1/communities/media', [
+            'kind' => 'logo',
+            'image' => UploadedFile::fake()->image('club-logo-big.png')->size(5121),
+        ])->assertStatus(422)->assertJsonValidationErrors(['image']);
+
+        // Cover up to 10 MB using `file` field succeeds
+        $coverResponse = $this->actingAs($organizer)->post('/api/v1/communities/media', [
+            'kind' => 'cover',
+            'file' => UploadedFile::fake()->image('club-cover.jpg', 1200, 600)->size(10240),
+        ]);
+
+        $coverResponse->assertCreated()
+            ->assertJsonPath('success', true)
+            ->assertJsonStructure(['data' => ['url', 'path']]);
+        Storage::disk('public')->assertExists($coverResponse->json('data.path'));
+
+        // Cover over 10 MB fails with 422
+        $this->actingAs($organizer)->post('/api/v1/communities/media', [
+            'kind' => 'cover',
+            'file' => UploadedFile::fake()->image('club-cover-huge.jpg')->size(10241),
+        ])->assertStatus(422)->assertJsonValidationErrors(['file']);
     });
 });

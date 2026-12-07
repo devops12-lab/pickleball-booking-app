@@ -16,50 +16,54 @@ use Illuminate\Support\Facades\Hash;
 class PlatformAdminSeeder extends Seeder
 {
     /**
-     * Seed the demo Super Admin, the system tenant and subscription plans.
+     * Seed the system tenant, subscription plans, and default payment channels.
      *
-     * Production admin accounts are created via `php artisan admin:create`.
+     * In non-production environments (local/testing), also seeds a test Super
+     * Admin account. Production admin accounts must be created via
+     * `php artisan admin:create`.
      */
     public function run(): void
     {
         $adminRole = Role::where('name', 'system_admin')->first();
-
-        $admin = User::firstOrCreate(
-            ['email' => 'admin@courtflex.test'],
-            [
-                'name' => 'CourtFlex Administrator',
-                'password' => Hash::make('Password123!'),
-                'account_status' => 'active',
-                'email_verified_at' => now(),
-            ]
-        );
-
-        PlayerStatistic::firstOrCreate(
-            ['user_id' => $admin->id],
-            ['current_rating' => 1500.00]
-        );
 
         // System tenant for platform-wide operations
         $systemTenant = Tenant::firstOrCreate(
             ['slug' => 'platform-admin'],
             [
                 'name' => 'CourtFlex Platform System',
-                'business_email' => 'admin@courtflex.test',
+                'business_email' => (string) config('mail.from.address', 'support@courtflex.online'),
                 'status' => 'active',
             ]
         );
 
-        if ($adminRole !== null) {
-            TenantUser::firstOrCreate(
+        if (! app()->isProduction()) {
+            $admin = User::firstOrCreate(
+                ['email' => 'admin@courtflex.test'],
                 [
-                    'tenant_id' => $systemTenant->id,
-                    'user_id' => $admin->id,
-                ],
-                [
-                    'role_id' => $adminRole->id,
-                    'status' => 'active',
+                    'name' => 'CourtFlex Administrator',
+                    'password' => Hash::make('Password123!'),
+                    'account_status' => 'active',
+                    'email_verified_at' => now(),
                 ]
             );
+
+            PlayerStatistic::firstOrCreate(
+                ['user_id' => $admin->id],
+                ['current_rating' => 1500.00]
+            );
+
+            if ($adminRole !== null) {
+                TenantUser::firstOrCreate(
+                    [
+                        'tenant_id' => $systemTenant->id,
+                        'user_id' => $admin->id,
+                    ],
+                    [
+                        'role_id' => $adminRole->id,
+                        'status' => 'active',
+                    ]
+                );
+            }
         }
 
         // Seed subscription plans

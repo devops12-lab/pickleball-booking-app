@@ -11,6 +11,10 @@ return new class extends Migration
      */
     public function up(): void
     {
+        if (Schema::hasTable('email_delivery_logs')) {
+            return;
+        }
+
         Schema::create('email_delivery_logs', function (Blueprint $table): void {
             $table->id();
             $table->string('correlation_id', 100)->index();

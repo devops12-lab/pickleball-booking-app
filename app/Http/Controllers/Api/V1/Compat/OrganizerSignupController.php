@@ -10,8 +10,10 @@ use App\Models\User;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlatformView;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Symfony\Component\HttpFoundation\Response;
@@ -30,7 +32,137 @@ class OrganizerSignupController extends Controller
 
     public const TYPES = ['club', 'community', 'academy', 'group'];
 
+    private const CODE_TTL_MINUTES = 10;
+
+    private const VERIFIED_TTL_MINUTES = 30;
+
+    private const RESEND_SECONDS = 60;
+
+    private const MAX_ATTEMPTS = 5;
+
     public function __construct(private readonly EmailSettingsService $mail) {}
+
+    /**
+     * `POST /organizer-signup/code` — send a 6-digit email verification code.
+     */
+    public function code(Request $request): JsonResponse
+    {
+        $name = trim((string) $request->input('name', ''));
+        $email = mb_strtolower(trim((string) $request->input('email', '')));
+        $errors = [];
+
+        if (mb_strlen($name) < 2) {
+            $errors['name'][] = 'Enter your full name.';
+        }
+
+        if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $errors['email'][] = 'Enter a valid email. The code goes there.';
+        } else {
+            $existing = User::query()->where('email', $email)->first();
+
+            if ($existing !== null) {
+                $errors['email'][] = $existing->organizer_status === 'pending'
+                    ? 'You already applied with this email. We are reviewing it.'
+                    : 'This email already has a CourtFlex account. Sign in instead.';
+            }
+        }
+
+        if ($errors !== []) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $errors,
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        if (Cache::has($this->cooldownKey($email))) {
+            return $this->errorResponse(
+                message: 'A code was just sent. Wait a minute before asking for another.',
+                code: Response::HTTP_TOO_MANY_REQUESTS,
+            );
+        }
+
+        $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+        $verificationId = (string) Str::uuid();
+        $sentAt = now();
+        $expiresAt = $sentAt->copy()->addMinutes(self::CODE_TTL_MINUTES);
+
+        Cache::put($this->verificationKey($verificationId), [
+            'name' => $name,
+            'email' => $email,
+            'code_hash' => hash('sha256', $code),
+            'attempts' => 0,
+            'verified_at' => null,
+            'used_at' => null,
+            'expires_at' => $expiresAt->toIso8601String(),
+        ], $expiresAt);
+
+        Cache::put($this->cooldownKey($email), true, $sentAt->copy()->addSeconds(self::RESEND_SECONDS));
+
+        $this->mail->trySend(
+            $email,
+            'Your CourtFlex organizer sign-up code',
+            [
+                "Your organizer sign-up code is {$code}.",
+                'It expires in 10 minutes.',
+            ],
+        );
+
+        return $this->successResponse(data: [
+            'verification_id' => $verificationId,
+            'email' => $email,
+            'expires_at' => $expiresAt->toIso8601String(),
+            'resend_after' => $sentAt->copy()->addSeconds(self::RESEND_SECONDS)->toIso8601String(),
+        ], code: Response::HTTP_CREATED);
+    }
+
+    /**
+     * `POST /organizer-signup/verify` — verify the 6-digit email code.
+     */
+    public function verify(Request $request): JsonResponse
+    {
+        $verificationId = trim((string) $request->input('verification_id', ''));
+        $record = $verificationId !== '' ? Cache::get($this->verificationKey($verificationId)) : null;
+
+        if (! is_array($record) || ($record['used_at'] ?? null) !== null) {
+            return $this->invalidCode('Ask for a new code.');
+        }
+
+        $expiresAt = isset($record['expires_at']) ? CarbonImmutable::parse((string) $record['expires_at']) : null;
+
+        if ($expiresAt === null || $expiresAt->isPast()) {
+            Cache::forget($this->verificationKey($verificationId));
+
+            return $this->invalidCode('That code has expired. Ask for a new one.');
+        }
+
+        $attempts = (int) ($record['attempts'] ?? 0);
+
+        if ($attempts >= self::MAX_ATTEMPTS) {
+            return $this->invalidCode('Too many wrong codes. Ask for a new one.');
+        }
+
+        $code = trim((string) $request->input('code', ''));
+
+        if (! hash_equals((string) ($record['code_hash'] ?? ''), hash('sha256', $code))) {
+            $attempts++;
+            $record['attempts'] = $attempts;
+            Cache::put($this->verificationKey($verificationId), $record, $expiresAt);
+
+            return $this->invalidCode(
+                "That code doesn't match. ".max(0, self::MAX_ATTEMPTS - $attempts).' tries left.'
+            );
+        }
+
+        $record['verified_at'] = now()->toIso8601String();
+        Cache::put(
+            $this->verificationKey($verificationId),
+            $record,
+            now()->addMinutes(self::VERIFIED_TTL_MINUTES),
+        );
+
+        return $this->successResponse(data: ['verified' => true]);
+    }
 
     /**
      * `POST /organizer-signup` — apply for an organizer account.
@@ -105,6 +237,18 @@ class OrganizerSignupController extends Controller
             $errors['accept_terms'][] = 'Agree to the organizer terms to apply.';
         }
 
+        $verificationId = trim((string) $request->input('verification_id', ''));
+        $verification = $verificationId !== '' ? Cache::get($this->verificationKey($verificationId)) : null;
+
+        if (
+            ! is_array($verification)
+            || ($verification['used_at'] ?? null) !== null
+            || ($verification['verified_at'] ?? null) === null
+            || (string) ($verification['email'] ?? '') !== $email
+        ) {
+            $errors['verification_id'][] = 'Verify your email address with the 6-digit code before applying.';
+        }
+
         if ($errors !== []) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',
@@ -122,6 +266,7 @@ class OrganizerSignupController extends Controller
                 'email' => $email,
                 'phone' => preg_replace('/^\+63/', '0', (string) $phone),
                 'password' => $password,
+                'email_verified_at' => now(),
                 // The account exists but is locked until a Super Admin approves it.
                 'account_status' => 'pending',
                 'organizer_status' => 'pending',
@@ -147,6 +292,9 @@ class OrganizerSignupController extends Controller
 
             return ['user' => $user, 'application' => $application];
         });
+
+        Cache::forget($this->verificationKey($verificationId));
+        Cache::forget($this->cooldownKey($email));
 
         NotificationService::notifyAdmins(
             null,
@@ -225,5 +373,24 @@ class OrganizerSignupController extends Controller
     public static function reference(OrganizerApplication $application): string
     {
         return 'ORG-'.Str::padLeft((string) $application->id, 6, '0');
+    }
+
+    private function verificationKey(string $verificationId): string
+    {
+        return "organizer_signup:code:{$verificationId}";
+    }
+
+    private function cooldownKey(string $email): string
+    {
+        return 'organizer_signup:cooldown:'.sha1($email);
+    }
+
+    private function invalidCode(string $message): JsonResponse
+    {
+        return $this->errorResponse(
+            message: $message,
+            errors: ['code' => [$message]],
+            code: Response::HTTP_UNPROCESSABLE_ENTITY,
+        );
     }
 }

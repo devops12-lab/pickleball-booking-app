@@ -29,6 +29,16 @@ Schedule::command('database:backup-cleanup')
     ->withoutOverlapping(30)
     ->onOneServer();
 
+Schedule::command('database:backup-weekly-report')
+    ->weeklyOn(
+        (int) config('database-backup.notifications.weekly_report_day', 1),
+        (string) config('database-backup.notifications.weekly_report_time', '08:00'),
+    )
+    ->timezone((string) config('database-backup.timezone', 'Asia/Manila'))
+    ->when(static fn (): bool => (bool) config('database-backup.notifications.weekly_report_enabled', true))
+    ->withoutOverlapping(30)
+    ->onOneServer();
+
 /*
 |--------------------------------------------------------------------------
 | Subscription Lifecycle

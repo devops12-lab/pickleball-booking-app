@@ -12,6 +12,7 @@ use App\Support\Compat\AdvertisementView;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -237,13 +238,18 @@ class AdvertisementController extends Controller
         }
 
         if ($request->hasFile('image')) {
-            $file = $request->file('image');
-            $extension = strtolower((string) $file?->getClientOriginalExtension());
+            $imageValidator = Validator::make(
+                ['image' => $request->file('image')],
+                ['image' => ['image', 'mimes:jpg,jpeg,png,webp', 'max:10240']],
+                [
+                    'image.image' => 'Upload a valid JPG, PNG or WebP photo.',
+                    'image.mimes' => 'Upload a JPG, PNG or WebP photo.',
+                    'image.max' => 'Keep the photo under 10 MB.',
+                ],
+            );
 
-            if (! in_array($extension, ['jpg', 'jpeg', 'png', 'webp'], true)) {
-                $errors['image'] = ['Upload a JPG, PNG or WebP photo.'];
-            } elseif ((int) $file?->getSize() > 10 * 1024 * 1024) {
-                $errors['image'] = ['Keep the photo under 10 MB.'];
+            if ($imageValidator->fails()) {
+                $errors['image'] = $imageValidator->errors()->get('image');
             }
         } elseif ($requireImage && $imageUrl === null) {
             $errors['image'] = ['Add the banner photo.'];

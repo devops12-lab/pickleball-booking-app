@@ -53,25 +53,55 @@ use Illuminate\Support\Facades\Route;
 |
 */
 
-Route::post('/auth/login', [AuthController::class, 'login'])->name('compat.auth.login');
-Route::post('/auth/register', [PlayerAuthController::class, 'register'])->name('compat.auth.register');
-Route::post('/auth/register/check-email', [PlayerAuthController::class, 'checkEmail'])->name('compat.auth.register.check_email');
-Route::post('/auth/register/start', [PlayerAuthController::class, 'startRegistration'])->name('compat.auth.register.start');
-Route::post('/auth/register/verify', [PlayerAuthController::class, 'verifyRegistration'])->name('compat.auth.register.verify');
-Route::post('/auth/register/resend', [PlayerAuthController::class, 'resendRegistration'])->name('compat.auth.register.resend');
-Route::post('/auth/register/complete', [PlayerAuthController::class, 'completeRegistration'])->name('compat.auth.register.complete');
-Route::post('/owner-signup/code', [OwnerSignupController::class, 'code'])->name('compat.owner_signup.code');
-Route::post('/owner-signup/verify', [OwnerSignupController::class, 'verify'])->name('compat.owner_signup.verify');
-Route::post('/owner-signup', [OwnerSignupController::class, 'store'])->name('compat.owner_signup.store');
-// Organizer sign-up: the account waits, locked, until a Super Admin approves it.
+Route::post('/auth/login', [AuthController::class, 'login'])
+    ->middleware('throttle:login')
+    ->name('compat.auth.login');
+Route::post('/auth/register', [PlayerAuthController::class, 'register'])
+    ->middleware('throttle:register')
+    ->name('compat.auth.register');
+Route::post('/auth/register/check-email', [PlayerAuthController::class, 'checkEmail'])
+    ->middleware('throttle:register')
+    ->name('compat.auth.register.check_email');
+Route::post('/auth/register/start', [PlayerAuthController::class, 'startRegistration'])
+    ->middleware('throttle:register')
+    ->name('compat.auth.register.start');
+Route::post('/auth/register/verify', [PlayerAuthController::class, 'verifyRegistration'])
+    ->middleware('throttle:email-verification')
+    ->name('compat.auth.register.verify');
+Route::post('/auth/register/resend', [PlayerAuthController::class, 'resendRegistration'])
+    ->middleware('throttle:email-verification')
+    ->name('compat.auth.register.resend');
+Route::post('/auth/register/complete', [PlayerAuthController::class, 'completeRegistration'])
+    ->middleware('throttle:register')
+    ->name('compat.auth.register.complete');
+Route::post('/owner-signup/code', [OwnerSignupController::class, 'code'])
+    ->middleware('throttle:register')
+    ->name('compat.owner_signup.code');
+Route::post('/owner-signup/verify', [OwnerSignupController::class, 'verify'])
+    ->middleware('throttle:email-verification')
+    ->name('compat.owner_signup.verify');
+Route::post('/owner-signup', [OwnerSignupController::class, 'store'])
+    ->middleware('throttle:resource-creation')
+    ->name('compat.owner_signup.store');
+// Organizer sign-up: verifies email via 6-digit code, then waits locked until a Super Admin approves it.
+Route::post('/organizer-signup/code', [OrganizerSignupController::class, 'code'])
+    ->middleware('throttle:register')
+    ->name('compat.organizer_signup.code');
+Route::post('/organizer-signup/verify', [OrganizerSignupController::class, 'verify'])
+    ->middleware('throttle:email-verification')
+    ->name('compat.organizer_signup.verify');
 Route::post('/organizer-signup', [OrganizerSignupController::class, 'store'])
     ->middleware('throttle:resource-creation')
     ->name('compat.organizer_signup.store');
 Route::get('/organizer-signup/status', [OrganizerSignupController::class, 'status'])
     ->middleware('throttle:public-api')
     ->name('compat.organizer_signup.status');
-Route::post('/auth/forgot-password', [PlayerAuthController::class, 'forgotPassword'])->name('compat.auth.forgot_password');
-Route::post('/auth/reset-password', [PlayerAuthController::class, 'resetPassword'])->name('compat.auth.reset_password');
+Route::post('/auth/forgot-password', [PlayerAuthController::class, 'forgotPassword'])
+    ->middleware('throttle:forgot-password')
+    ->name('compat.auth.forgot_password');
+Route::post('/auth/reset-password', [PlayerAuthController::class, 'resetPassword'])
+    ->middleware('throttle:password-reset')
+    ->name('compat.auth.reset_password');
 
 // Open to visitors: browsing venues and checking what is free needs no account.
 Route::get('/platform/settings', [PlatformController::class, 'settings'])->name('compat.platform.settings');
@@ -96,16 +126,30 @@ Route::get('/organizers/{type}/{id}/sessions', [OpenPlayController::class, 'orga
 Route::get('/bookings/quote', [PlayerBookingController::class, 'quote'])->name('compat.bookings.quote');
 
 // Guest booking: no account, a code sent to the email proves it.
-Route::post('/guest/code', [GuestBookingController::class, 'code'])->name('compat.guest.code');
-Route::post('/guest/bookings', [GuestBookingController::class, 'store'])->name('compat.guest.store');
-Route::post('/guest/booking', [GuestBookingController::class, 'find'])->name('compat.guest.show');
-Route::post('/guest/booking/receipt', [GuestBookingController::class, 'sendReceipt'])->name('compat.guest.receipt');
-Route::post('/guest/booking/cancel', [GuestBookingController::class, 'cancelBooking'])->name('compat.guest.cancel');
+Route::post('/guest/code', [GuestBookingController::class, 'code'])
+    ->middleware('throttle:email-verification')
+    ->name('compat.guest.code');
+Route::post('/guest/bookings', [GuestBookingController::class, 'store'])
+    ->middleware('throttle:resource-creation')
+    ->name('compat.guest.store');
+Route::post('/guest/booking', [GuestBookingController::class, 'find'])
+    ->middleware('throttle:public-api')
+    ->name('compat.guest.show');
+Route::post('/guest/booking/receipt', [GuestBookingController::class, 'sendReceipt'])
+    ->middleware('throttle:resource-creation')
+    ->name('compat.guest.receipt');
+Route::post('/guest/booking/cancel', [GuestBookingController::class, 'cancelBooking'])
+    ->middleware('throttle:sensitive')
+    ->name('compat.guest.cancel');
 
-Route::middleware(['auth:sanctum', 'compat.active'])->group(function (): void {
+Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(function (): void {
     Route::post('/auth/logout', [AuthController::class, 'logout'])->name('compat.auth.logout');
-    Route::post('/auth/verify', [PlayerAuthController::class, 'verify'])->name('compat.auth.verify');
-    Route::post('/auth/verify/resend', [PlayerAuthController::class, 'resend'])->name('compat.auth.verify_resend');
+    Route::post('/auth/verify', [PlayerAuthController::class, 'verify'])
+        ->middleware('throttle:email-verification')
+        ->name('compat.auth.verify');
+    Route::post('/auth/verify/resend', [PlayerAuthController::class, 'resend'])
+        ->middleware('throttle:email-verification')
+        ->name('compat.auth.verify_resend');
     Route::get('/me', [AuthController::class, 'me'])->name('compat.me');
     // The signed-in person's own details: venue staff fix these themselves.
     Route::patch('/account', [AccountController::class, 'update'])->name('compat.account.update');

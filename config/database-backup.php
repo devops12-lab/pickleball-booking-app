@@ -118,6 +118,10 @@ return [
 
     'notifications' => [
         'email' => env('DB_BACKUP_NOTIFICATION_EMAIL'),
+        'weekly_report_enabled' => (bool) env('DB_BACKUP_WEEKLY_REPORT_ENABLED', true),
+        // 0 = Sunday .. 6 = Saturday (default: Monday 08:00 in backup timezone)
+        'weekly_report_day' => (int) env('DB_BACKUP_WEEKLY_REPORT_DAY', 1),
+        'weekly_report_time' => env('DB_BACKUP_WEEKLY_REPORT_TIME', '08:00'),
     ],
 
     /*

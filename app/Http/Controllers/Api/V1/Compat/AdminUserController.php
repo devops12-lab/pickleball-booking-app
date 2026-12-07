@@ -238,8 +238,8 @@ class AdminUserController extends Controller
     }
 
     /**
-     * `PATCH /admin/users/:user` — correct the name, email or mobile on an
-     * account. Roles and status have their own actions.
+     * `PATCH /admin/users/:user` — update profile details and optionally change
+     * the account's role (and venue assignment for venue-scoped roles).
      */
     public function update(Request $request, User $user): JsonResponse
     {
@@ -254,6 +254,9 @@ class AdminUserController extends Controller
         $name = trim((string) $request->input('name', $user->name));
         $email = mb_strtolower(trim((string) $request->input('email', $user->email)));
         $phone = trim((string) $request->input('phone', (string) $user->phone));
+        $hasRole = $request->has('role') && trim((string) $request->input('role', '')) !== '';
+        $role = $hasRole ? strtolower(trim((string) $request->input('role', ''))) : null;
+        $venueId = filter_var($request->input('venue_id'), FILTER_VALIDATE_INT) ?: null;
         $errors = [];
 
         if (mb_strlen($name) < 2) {
@@ -270,24 +273,102 @@ class AdminUserController extends Controller
             $errors['phone'][] = 'Keep the mobile number under 50 characters.';
         }
 
+        $venue = null;
+
+        if ($role !== null) {
+            if (! array_key_exists($role, self::CREATABLE_ROLES)) {
+                $errors['role'][] = 'Choose a valid role.';
+            } elseif ((int) $user->id === (int) $request->user()->id) {
+                $errors['role'][] = "You can't change your own role.";
+            } elseif ($user->isSysadmin()) {
+                $errors['role'][] = "System Admin roles can't be changed here.";
+            }
+
+            if (in_array($role, self::VENUE_ROLES, true)) {
+                $venue = $venueId !== null
+                    ? Tenant::query()->whereKey($venueId)->where('slug', '!=', 'platform-admin')->first()
+                    : null;
+
+                if ($venue === null) {
+                    $errors['venue_id'][] = 'Choose the venue this person belongs to.';
+                }
+            }
+        }
+
         if ($errors !== []) {
             return $this->validationError($errors);
         }
 
-        $user->forceFill([
-            'name' => $name,
-            'email' => $email,
-            'phone' => $phone !== '' ? $phone : null,
-        ])->save();
+        DB::transaction(function () use ($user, $name, $email, $phone, $role, $venue): void {
+            $updates = [
+                'name' => $name,
+                'email' => $email,
+                'phone' => $phone !== '' ? $phone : null,
+            ];
 
-        AdminView::writeAudit(
-            action: 'user.updated',
-            summary: "Updated {$user->name}'s account details",
-            type: 'user',
-            id: (int) $user->id,
-            name: (string) $user->name,
-            reason: null,
-        );
+            if ($role !== null) {
+                // Deactivate prior tenant roles before applying the new role.
+                TenantUser::query()
+                    ->where('user_id', $user->id)
+                    ->where('status', 'active')
+                    ->update(['status' => 'inactive']);
+
+                if ($role === 'organizer') {
+                    $updates['organizer_status'] = 'approved';
+                    $updates['organizer_approved_at'] = $user->organizer_approved_at ?? now();
+                } elseif ($user->organizer_status === 'approved') {
+                    $updates['organizer_status'] = null;
+                    $updates['organizer_approved_at'] = null;
+                }
+            }
+
+            $user->forceFill($updates)->save();
+
+            if ($role !== null) {
+                if ($role === 'player') {
+                    PlayerStatistic::firstOrCreate(
+                        ['user_id' => $user->id],
+                        ['current_rating' => 1200.00],
+                    );
+                    PlayerProfile::firstOrCreate(
+                        ['user_id' => $user->id],
+                        ['display_name' => $name, 'skill_level' => 'beginner', 'visibility' => 'public'],
+                    );
+                } else {
+                    $roleModel = Role::query()->where('name', $role)->firstOrFail();
+
+                    $tenant = $role === 'admin'
+                        ? Tenant::firstOrCreate(
+                            ['slug' => 'platform-admin'],
+                            ['name' => 'CourtFlex Platform System', 'business_email' => $email, 'status' => 'active'],
+                        )
+                        : $venue;
+
+                    TenantUser::updateOrCreate(
+                        ['tenant_id' => $tenant->id, 'user_id' => $user->id],
+                        [
+                            'role_id' => $roleModel->id,
+                            'staff_role' => $role === 'staff' ? 'frontdesk' : null,
+                            'status' => 'active',
+                        ],
+                    );
+                }
+            }
+
+            $summary = $role !== null
+                ? "Updated {$user->name}'s account details (role: ".self::CREATABLE_ROLES[$role].')'
+                : "Updated {$user->name}'s account details";
+
+            AdminView::writeAudit(
+                action: 'user.updated',
+                summary: $summary,
+                type: 'user',
+                id: (int) $user->id,
+                name: (string) $user->name,
+                reason: null,
+                tenantId: $venue?->id,
+            );
+        });
 
         return $this->successResponse(
             data: AdminView::userRow($user->fresh(['tenantUsers.role', 'tenantUsers.tenant', 'clubMemberships.club', 'playerProfile', 'suspensions'])),

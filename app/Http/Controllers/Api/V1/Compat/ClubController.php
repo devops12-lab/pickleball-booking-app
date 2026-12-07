@@ -43,8 +43,9 @@ class ClubController extends Controller
             'rules' => ['sometimes', 'string'],
             // A stored link is short; a newly picked picture travels inline and is
             // written to the disk below, so this only caps the encoded payload.
-            'logo_url' => ['sometimes', 'nullable', 'string', 'max:7000000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
-            'cover_url' => ['sometimes', 'nullable', 'string', 'max:7000000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
+            // 5 MB logo / 10 MB cover, counted in base64 characters when inline.
+            'logo_url' => ['sometimes', 'nullable', 'string', 'max:6990507', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
+            'cover_url' => ['sometimes', 'nullable', 'string', 'max:13981014', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https:\/\/)/'],
             'contact_phone' => ['sometimes', 'string', 'max:50'],
             'contact_email' => ['sometimes', 'email', 'max:255'],
             'address' => ['sometimes', 'string', 'max:255'],
@@ -53,7 +54,7 @@ class ClubController extends Controller
             'settings' => ['sometimes', 'array'],
         ], [
             'logo_url.max' => 'That image is over 5 MB. Use a smaller one.',
-            'cover_url.max' => 'That image is over 5 MB. Use a smaller one.',
+            'cover_url.max' => 'That image is over 10 MB. Use a smaller one.',
             'logo_url.regex' => 'Upload a PNG, JPG or WebP image.',
             'cover_url.regex' => 'Upload a PNG, JPG or WebP image.',
         ]);

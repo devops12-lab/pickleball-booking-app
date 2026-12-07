@@ -143,8 +143,8 @@ class CommunityController extends Controller
     }
 
     /**
-     * `POST /communities/media` — store a club logo or cover image, up to 20 MB,
-     * and return its public URL for the club forms.
+     * `POST /communities/media` — store a club logo (up to 5 MB) or cover image
+     * (up to 10 MB) and return its public URL for the club forms.
      *
      * A club row keeps a short URL for its logo and cover, so the picture itself
      * lives on the public disk instead of inside the clubs row.
@@ -171,8 +171,9 @@ class CommunityController extends Controller
             : ($request->hasFile('file') ? 'file' : 'image');
 
         $kind = strtolower(trim((string) ($request->input('kind') ?? $request->input('slot') ?? $request->input('type') ?? '')));
-        // Club owners pick photos straight off a phone, so both slots take 20 MB.
-        $maxMegabytes = 20;
+        // The logo is a small badge, the cover is a wide banner, and any other
+        // club picture is treated like a cover.
+        $maxMegabytes = $kind === 'logo' ? 5 : 10;
         $directory = match ($kind) {
             'logo' => 'communities/logos',
             'cover' => 'communities/covers',
@@ -182,7 +183,7 @@ class CommunityController extends Controller
         $request->validate([
             $field => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:'.($maxMegabytes * 1024)],
         ], [
-            $field.'.uploaded' => 'That image is too large for the server to accept. Use one under 20 MB.',
+            $field.'.uploaded' => "That image is too large for the server to accept. Use one under {$maxMegabytes} MB.",
             $field.'.max' => "Keep the image under {$maxMegabytes} MB.",
             $field.'.mimes' => 'Upload a JPG, PNG or WebP image.',
             $field.'.image' => 'That file is not a valid image. Use a JPG, PNG or WebP photo.',
@@ -371,8 +372,10 @@ class CommunityController extends Controller
             'contact_phone' => ['nullable', 'string'],
             'join_policy' => ['required', 'in:open,approval'],
             'cancellation_hours' => ['required', 'integer', 'between:0,72'],
-            'logo_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
-            'cover_url' => ['nullable', 'string', 'max:700000', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
+            // An inline logo may be up to 5 MB (about 6.99M base64 characters);
+            // a cover up to 10 MB (about 13.98M). Stored links are far shorter.
+            'logo_url' => ['nullable', 'string', 'max:6990507', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
+            'cover_url' => ['nullable', 'string', 'max:13981014', 'regex:/^(data:image\/(png|jpeg|webp);base64,|https?:\/\/|\/storage\/)/'],
             'waiver' => ['required', 'string', 'min:40', 'max:6000'],
             'payment_options.in_person' => ['boolean'],
             'payment_options.gcash' => ['nullable', 'array'],

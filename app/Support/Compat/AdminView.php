@@ -173,9 +173,10 @@ class AdminView
                 && $row->tenant->slug !== 'platform-admin'
                 && $row->role !== null);
 
-        $isOrganizer = $venueMemberships->contains(
-            fn ($row): bool => $row->role->name === 'club_manager'
-        );
+        // A sign-up organizer is one from approval onwards, even before they
+        // belong to a venue; being given club_manager later doesn't change that.
+        $isOrganizer = $user->organizer_status === 'approved'
+            || $venueMemberships->contains(fn ($row): bool => $row->role->name === 'club_manager');
 
         if ($isOrganizer) {
             $roles[] = 'organizer';

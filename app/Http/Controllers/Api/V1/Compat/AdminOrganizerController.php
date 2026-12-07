@@ -41,8 +41,14 @@ class AdminOrganizerController extends Controller
         $status = trim((string) $request->query('status', 'pending'));
         $q = mb_strtolower(trim((string) $request->query('q', '')));
 
+        // An application leaves the queue with the account it belongs to.
+        $liveAccount = fn ($query) => $query->where(
+            fn ($row) => $row->whereNull('account_status')->orWhere('account_status', '!=', 'deleted')
+        );
+
         $rows = OrganizerApplication::query()
             ->with(['user', 'reviewer'])
+            ->whereHas('user', $liveAccount)
             ->when(in_array($status, self::STATUSES, true), fn ($query) => $query->where('status', $status))
             ->latest('id')
             ->get()
@@ -63,6 +69,7 @@ class AdminOrganizerController extends Controller
             ->values();
 
         $counts = OrganizerApplication::query()
+            ->whereHas('user', $liveAccount)
             ->selectRaw('status, count(*) as total')
             ->groupBy('status')
             ->pluck('total', 'status');

@@ -158,6 +158,53 @@ describe('System Operations Administrator (sysadmin) Portal', function (): void 
             ->assertJsonPath('data.section', 'mail');
     });
 
+    test('sysadmin can toggle google_auth_enabled true and false at runtime', function (): void {
+        config([
+            'services.google.enabled' => false,
+            'services.google.client_id' => 'test-google-client-id.apps.googleusercontent.com',
+        ]);
+
+        // Enable Google Auth via sysadmin config endpoint
+        $this->actingAs($this->sysadmin)
+            ->patchJson('/api/v1/sysadmin/config', [
+                'google_auth_enabled' => true,
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.editable_overrides.google_auth_enabled', true)
+            ->assertJsonPath('data.runtime.google_auth.enabled', true);
+
+        expect((bool) config('services.google.enabled'))->toBeTrue();
+
+        $this->getJson('/api/v1/public/app-config')
+            ->assertOk()
+            ->assertJsonPath('data.google_auth_enabled', true);
+
+        $enabledTemplate = $this->actingAs($this->sysadmin)
+            ->getJson('/api/v1/sysadmin/config/env-docker-template')
+            ->assertOk();
+        expect((string) $enabledTemplate->json('data.content'))->toContain('GOOGLE_AUTH=true');
+
+        // Disable Google Auth via sysadmin config endpoint
+        $this->actingAs($this->sysadmin)
+            ->patchJson('/api/v1/sysadmin/config', [
+                'google_auth_enabled' => false,
+            ])
+            ->assertOk()
+            ->assertJsonPath('data.editable_overrides.google_auth_enabled', false)
+            ->assertJsonPath('data.runtime.google_auth.enabled', false);
+
+        expect((bool) config('services.google.enabled'))->toBeFalse();
+
+        $this->getJson('/api/v1/public/app-config')
+            ->assertOk()
+            ->assertJsonPath('data.google_auth_enabled', false);
+
+        $disabledTemplate = $this->actingAs($this->sysadmin)
+            ->getJson('/api/v1/sysadmin/config/env-docker-template')
+            ->assertOk();
+        expect((string) $disabledTemplate->json('data.content'))->toContain('GOOGLE_AUTH=false');
+    });
+
     test('sysadmin operations actions execute and record audit logs', function (): void {
         Notification::fake();
         config(['database-backup.notifications.email' => 'ops@courtflex.test']);

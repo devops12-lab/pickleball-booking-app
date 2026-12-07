@@ -504,6 +504,7 @@ function renderConfig(data) {
         ['CACHE_STORE / QUEUE', `${rt.cache_session_queue?.cache_store} · ${rt.cache_session_queue?.queue_connection}`],
         ['SESSION_DRIVER / STORE', `${rt.cache_session_queue?.session_driver} (${rt.cache_session_queue?.session_store ?? 'default'})`],
         ['REDIS_PASSWORD', rt.cache_session_queue?.redis_password_configured ? '•••••••• (configured)' : 'not set'],
+        ['GOOGLE_AUTH', `${rt.google_auth?.enabled ? 'true (enabled)' : 'false (disabled)'} · client_id=${rt.google_auth?.client_id_configured ? 'set' : 'unset'}`],
     ];
     const rtEl = document.querySelector('[data-runtime-config]');
     if (rtEl) {

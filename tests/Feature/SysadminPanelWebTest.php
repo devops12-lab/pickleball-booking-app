@@ -69,6 +69,8 @@ describe('SysAdmin Web Panel (/sysadmin/panel)', function (): void {
             ->assertSee('System Health')
             ->assertSee('Database Backups')
             ->assertSee('Centralized Logs')
+            ->assertSee('name="google_auth_enabled"', false)
+            ->assertSee('Enable Google Auth (GOOGLE_AUTH)')
             ->assertSee('panel.sysadmin@courtflex.test');
 
         expect(strtolower((string) $panel->headers->get('Cache-Control')))->toContain('no-store');
@@ -94,5 +96,17 @@ describe('SysAdmin Web Panel (/sysadmin/panel)', function (): void {
         $this->getJson('http://pickleball-booking-app.test/sysadmin/panel/api/config/env-docker-template')
             ->assertOk()
             ->assertJsonPath('data.filename', '.env');
+
+        $this->patchJson('http://pickleball-booking-app.test/sysadmin/panel/api/config', [
+            'google_auth_enabled' => true,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.editable_overrides.google_auth_enabled', true);
+
+        $this->patchJson('http://pickleball-booking-app.test/sysadmin/panel/api/config', [
+            'google_auth_enabled' => false,
+        ])
+            ->assertOk()
+            ->assertJsonPath('data.editable_overrides.google_auth_enabled', false);
     });
 });

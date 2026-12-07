@@ -30,6 +30,7 @@ class SystemConfigService
         'api_docs_enabled' => ['type' => 'boolean', 'config' => 'api-docs.enabled', 'secret' => false, 'section' => 'general'],
         'data_model_docs_enabled' => ['type' => 'boolean', 'config' => 'data-model-docs.enabled', 'secret' => false, 'section' => 'general'],
         'workflow_docs_enabled' => ['type' => 'boolean', 'config' => 'workflow-docs.enabled', 'secret' => false, 'section' => 'general'],
+        'google_auth_enabled' => ['type' => 'boolean', 'config' => 'services.google.enabled', 'secret' => false, 'section' => 'general'],
         'maintenance_mode' => ['type' => 'boolean', 'config' => 'app.maintenance_flag', 'secret' => false, 'section' => 'general'],
 
         // 2. CORS, Sanctum & Sessions
@@ -223,6 +224,11 @@ class SystemConfigService
                 'data_model_docs_enabled' => (bool) config('data-model-docs.enabled', false),
                 'workflow_docs_enabled' => (bool) config('workflow-docs.enabled', false),
             ],
+            'google_auth' => [
+                'enabled' => (bool) config('services.google.enabled', false),
+                'client_id_configured' => filled(config('services.google.client_id')),
+                'client_secret_configured' => filled(config('services.google.client_secret')),
+            ],
         ];
 
         return [
@@ -396,6 +402,7 @@ class SystemConfigService
             'API_DOCS_ENABLED='.((bool) config('api-docs.enabled', false) ? 'true' : 'false'),
             'DATA_MODEL_DOCS_ENABLED='.((bool) config('data-model-docs.enabled', false) ? 'true' : 'false'),
             'WORKFLOW_DOCS_ENABLED='.((bool) config('workflow-docs.enabled', false) ? 'true' : 'false'),
+            'GOOGLE_AUTH='.((bool) config('services.google.enabled', false) ? 'true' : 'false'),
         ];
 
         return implode("\n", $lines)."\n";

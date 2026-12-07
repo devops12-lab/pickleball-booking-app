@@ -41,6 +41,7 @@ class SystemConfigController extends Controller
             'api_docs_enabled' => ['sometimes', 'boolean'],
             'data_model_docs_enabled' => ['sometimes', 'boolean'],
             'workflow_docs_enabled' => ['sometimes', 'boolean'],
+            'google_auth_enabled' => ['sometimes', 'boolean'],
             'maintenance_mode' => ['sometimes', 'boolean'],
 
             // 2. CORS, Sanctum & Sessions

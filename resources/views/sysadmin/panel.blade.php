@@ -304,6 +304,7 @@
                                 <label class="check-row"><input type="checkbox" name="api_docs_enabled"><span>Enable API Docs portal (/docs-api-endpoints)</span></label>
                                 <label class="check-row"><input type="checkbox" name="data_model_docs_enabled"><span>Enable Data Model Docs (/docs-data-model)</span></label>
                                 <label class="check-row"><input type="checkbox" name="workflow_docs_enabled"><span>Enable Workflow Docs (/docs-work-flow)</span></label>
+                                <label class="check-row"><input type="checkbox" name="google_auth_enabled"><span>Enable Google Auth (GOOGLE_AUTH)</span></label>
                                 <label class="check-row"><input type="checkbox" name="maintenance_mode"><span>Maintenance mode flag</span></label>
                             </div>
                             <div><button type="submit" class="btn btn-primary">Save General Settings</button></div>

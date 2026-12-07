@@ -242,8 +242,8 @@ class AdvertisementController extends Controller
 
             if (! in_array($extension, ['jpg', 'jpeg', 'png', 'webp'], true)) {
                 $errors['image'] = ['Upload a JPG, PNG or WebP photo.'];
-            } elseif ((int) $file?->getSize() > 4 * 1024 * 1024) {
-                $errors['image'] = ['Keep the photo under 4 MB.'];
+            } elseif ((int) $file?->getSize() > 10 * 1024 * 1024) {
+                $errors['image'] = ['Keep the photo under 10 MB.'];
             }
         } elseif ($requireImage && $imageUrl === null) {
             $errors['image'] = ['Add the banner photo.'];

@@ -102,12 +102,12 @@ class CourtController extends Controller
 
         $request->validate([
             'images' => ['required', 'array', 'min:1', 'max:'.CourtImage::MAX_PER_COURT],
-            'images.*' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
+            'images.*' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:10240'],
         ], [
             // PHP drops a file over upload_max_filesize before it reaches any rule,
             // which otherwise reads as the unhelpful "failed to upload".
             'images.*.uploaded' => 'That photo is too large for the server to accept. Resize it to about 1600 × 1200 px (4:3) and try again.',
-            'images.*.max' => 'Each photo must be 5 MB or less. A 1600 × 1200 px JPG is usually well under 1 MB.',
+            'images.*.max' => 'Each photo must be 10 MB or less. A 1600 × 1200 px JPG is usually well under 1 MB.',
             'images.*.mimes' => 'Use a JPG, PNG or WebP photo.',
             'images.*.image' => 'That file is not a photo. Use a JPG, PNG or WebP image.',
         ]);

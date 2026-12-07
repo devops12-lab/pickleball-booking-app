@@ -16,8 +16,10 @@ class UploadCourtFrontImageRequest extends FormRequest
      */
     public function rules(): array
     {
+        $maxKilobytes = $this->routeIs('*.cover') ? 10240 : 5120;
+
         return [
-            'image' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
+            'image' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:'.$maxKilobytes],
         ];
     }
 }

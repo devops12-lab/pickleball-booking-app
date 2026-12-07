@@ -4,12 +4,11 @@ return [
 
     /*
     |--------------------------------------------------------------------------
-    | Trusted Proxies
+    | Trusted Reverse Proxies
     |--------------------------------------------------------------------------
     |
-    | Set TRUSTED_PROXIES to "*" (or a comma-separated list of proxy IPs/CIDRs)
-    | when running behind Docker Nginx, Cloudflare, or a load balancer so
-    | client IPs, rate limiters, and HTTPS scheme detection work accurately.
+    | Set TRUSTED_PROXIES=* when running behind Nginx Proxy Manager, Docker
+    | Nginx, or Cloudflare, or restrict to comma-separated proxy CIDRs.
     |
     */
 

@@ -22,7 +22,7 @@ class UploadAvatarRequest extends FormRequest
                 'file',
                 'image',
                 'mimes:jpeg,jpg,png,webp',
-                'max:2048', // 2MB max
+                'max:5120', // 5MB max
             ],
         ];
     }

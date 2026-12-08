@@ -231,15 +231,8 @@ class GoogleAuthenticationService
         }
 
         if ($user) {
-            // Link Google provider if not yet linked
-            if (! $provider) {
-                UserAuthProvider::create([
-                    'user_id' => $user->id,
-                    'provider' => 'google',
-                    'provider_user_id' => $googleUser['id'],
-                    'provider_email' => $googleUser['email'],
-                    'avatar' => $googleUser['avatar'],
-                ]);
+            if (! $user->isGoogleAuthUser() || ! $provider) {
+                throw new AuthorizationException('This account was registered with email and password. Please sign in with your email and password instead.');
             }
 
             // Verify user is allowed for this role portal

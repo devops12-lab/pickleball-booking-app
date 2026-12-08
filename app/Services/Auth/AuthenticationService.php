@@ -26,6 +26,21 @@ class AuthenticationService
     {
         $user = User::where('email', strtolower(trim($email)))->first();
 
+        if ($user !== null && $user->isGoogleAuthUser()) {
+            $this->auditLogService->log(
+                action: 'auth.provider_mismatch',
+                user: $user,
+                oldValues: [
+                    'email' => $email,
+                    'attempted_role' => $role,
+                    'expected_provider' => User::AUTH_PROVIDER_GOOGLE,
+                    'attempted_provider' => User::AUTH_PROVIDER_PASSWORD,
+                ]
+            );
+
+            throw new AuthorizationException('This account was registered with Google. Please sign in with Google.');
+        }
+
         if (! $user || ! Hash::check($password, $user->password)) {
             $this->auditLogService->log(
                 action: 'auth.failed',

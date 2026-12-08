@@ -141,7 +141,7 @@ class CourtController extends Controller
     }
 
     /**
-     * Remove one photo, keeping at least one on the court.
+     * Remove an uploaded court photo from the gallery.
      */
     public function deleteImage(Tenant $club, Court $court, CourtImage $image): JsonResponse
     {
@@ -153,15 +153,16 @@ class CourtController extends Controller
             return $this->errorResponse('Photo not found on this court.', code: Response::HTTP_NOT_FOUND);
         }
 
-        if ($court->images()->count() <= 1) {
-            return $this->errorResponse(
-                'A court needs at least one photo. Add another before removing this one.',
-                code: Response::HTTP_UNPROCESSABLE_ENTITY
-            );
-        }
-
         app(FileUploadService::class)->delete($image->image_path);
         $image->delete();
+
+        // Re-index remaining photos so sort_order stays sequential starting at 1.
+        $remaining = $court->images()->orderBy('sort_order')->orderBy('id')->get();
+        foreach ($remaining as $index => $row) {
+            if ((int) $row->sort_order !== $index + 1) {
+                $row->update(['sort_order' => $index + 1]);
+            }
+        }
 
         return $this->successResponse(
             data: Contract::court($court->load('images')),
@@ -289,7 +290,7 @@ class CourtController extends Controller
         }
 
         return $this->successResponse(
-            data: Contract::courtDetail($court->load(['operatingHours', 'priceRules'])),
+            data: Contract::courtDetail($court->load(['operatingHours', 'priceRules', 'images'])),
             message: 'Court hours saved.'
         );
     }

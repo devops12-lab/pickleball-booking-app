@@ -164,6 +164,11 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         ->name('compat.auth.verify_resend');
     Route::get('/me', [AuthController::class, 'me'])->name('compat.me');
     Route::patch('/account', [AccountController::class, 'update'])->name('compat.account.update');
+    Route::post('/account/avatar', [AccountController::class, 'uploadAvatar'])
+        ->middleware('throttle:resource-creation')
+        ->name('compat.account.avatar.upload');
+    Route::delete('/account/avatar', [AccountController::class, 'removeAvatar'])
+        ->name('compat.account.avatar.delete');
     Route::post('/account/password', [AccountController::class, 'changePassword'])
         ->middleware('throttle:sensitive')
         ->name('compat.account.password');

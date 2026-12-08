@@ -4,11 +4,14 @@ use App\Models\Role;
 use App\Models\Tenant;
 use App\Models\TenantUser;
 use App\Models\User;
+use App\Models\UserAuthProvider;
 use App\Services\Auth\GoogleAuthenticationService;
 use Database\Seeders\PlatformAdminSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Socialite\Facades\Socialite;
 use Laravel\Socialite\Two\User as SocialiteUser;
 
@@ -76,7 +79,7 @@ test('POST /api/v1/auth/google with intent=register provisions a new player and 
         ->assertJsonPath('errors.code.0', 'google_already_exists');
 });
 
-test('POST /api/v1/auth/google with intent=login signs in an existing owner and links Google provider', function (): void {
+test('POST /api/v1/auth/google with intent=login signs in a Google-registered owner and blocks a password-registered owner', function (): void {
     $tenant = Tenant::create([
         'name' => 'Sunny Courts',
         'slug' => 'sunny-courts',
@@ -85,15 +88,56 @@ test('POST /api/v1/auth/google with intent=login signs in an existing owner and 
     ]);
     $ownerRole = Role::where('name', 'owner')->firstOrFail();
 
-    $owner = User::create([
-        'name' => 'Owner Sam',
-        'email' => 'owner.google@courtflex.test',
+    // 1. Password-registered owner MUST be rejected from Google sign-in (no auto-linking)
+    $passwordOwner = User::create([
+        'name' => 'Password Owner',
+        'email' => 'password.owner@courtflex.test',
         'password' => Hash::make('Password123!'),
+        'auth_provider' => User::AUTH_PROVIDER_PASSWORD,
         'account_status' => 'active',
     ]);
     TenantUser::create([
         'tenant_id' => $tenant->id,
-        'user_id' => $owner->id,
+        'user_id' => $passwordOwner->id,
+        'role_id' => $ownerRole->id,
+        'status' => 'active',
+    ]);
+
+    GoogleAuthenticationService::fake([
+        'sub' => 'google-spa-password-owner',
+        'email' => 'password.owner@courtflex.test',
+        'name' => 'Password Owner',
+    ]);
+
+    $this->postJson('/api/v1/auth/google', [
+        'id_token' => 'mock-google-id-token',
+        'intent' => 'login',
+    ])->assertForbidden()
+        ->assertJsonPath('errors.code.0', 'google_provider_mismatch');
+
+    $this->assertDatabaseMissing('user_auth_providers', [
+        'user_id' => $passwordOwner->id,
+        'provider' => 'google',
+    ]);
+
+    // 2. Google-registered owner signs in cleanly with Google and exposes auth_provider=google
+    $googleOwner = User::create([
+        'name' => 'Owner Sam',
+        'email' => 'owner.google@courtflex.test',
+        'password' => Hash::make('Password123!'),
+        'auth_provider' => User::AUTH_PROVIDER_GOOGLE,
+        'google_id' => 'google-spa-owner-1',
+        'account_status' => 'active',
+    ]);
+    UserAuthProvider::create([
+        'user_id' => $googleOwner->id,
+        'provider' => 'google',
+        'provider_user_id' => 'google-spa-owner-1',
+        'provider_email' => 'owner.google@courtflex.test',
+    ]);
+    TenantUser::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => $googleOwner->id,
         'role_id' => $ownerRole->id,
         'status' => 'active',
     ]);
@@ -104,20 +148,13 @@ test('POST /api/v1/auth/google with intent=login signs in an existing owner and 
         'name' => 'Owner Sam',
     ]);
 
-    $response = $this->postJson('/api/v1/auth/google', [
+    $this->postJson('/api/v1/auth/google', [
         'id_token' => 'mock-google-id-token',
         'intent' => 'login',
-    ]);
-
-    $response->assertOk()
+    ])->assertOk()
         ->assertJsonPath('data.email', 'owner.google@courtflex.test')
+        ->assertJsonPath('data.auth_provider', 'google')
         ->assertJsonPath('data.memberships.0.role_key', 'owner');
-
-    $this->assertDatabaseHas('user_auth_providers', [
-        'user_id' => $owner->id,
-        'provider' => 'google',
-        'provider_user_id' => 'google-spa-owner-1',
-    ]);
 });
 
 test('POST /api/v1/auth/google strictly blocks admin and sysadmin accounts', function (): void {
@@ -276,4 +313,103 @@ test('public app-config exposes google_auth_enabled and google_client_id without
         ->assertOk()
         ->assertJsonPath('data.google_auth_enabled', false)
         ->assertJsonPath('data.google_client_id', null);
+});
+
+test('Google-registered users are strictly blocked from password login, password change, and password reset', function (): void {
+    GoogleAuthenticationService::fake([
+        'sub' => 'google-strict-user-1',
+        'email' => 'strict.google@courtflex.test',
+        'name' => 'Strict Google Player',
+    ]);
+
+    $this->postJson('/api/v1/auth/google', [
+        'credential' => 'mock-google-id-token',
+        'intent' => 'register',
+        'role' => 'player',
+    ])->assertOk()
+        ->assertJsonPath('data.auth_provider', 'google');
+
+    $user = User::where('email', 'strict.google@courtflex.test')->firstOrFail();
+    expect($user->auth_provider)->toBe(User::AUTH_PROVIDER_GOOGLE);
+
+    // 1. Blocked from changing password
+    $this->actingAs($user)
+        ->postJson('/api/v1/account/password', [
+            'current_password' => 'anything',
+            'password' => 'NewPassword123!',
+            'password_confirmation' => 'NewPassword123!',
+        ])
+        ->assertForbidden();
+
+    // 2. Forgot password does NOT generate a reset token for Google accounts
+    $this->postJson('/api/v1/auth/forgot-password', [
+        'email' => 'strict.google@courtflex.test',
+    ])->assertOk();
+    $this->assertDatabaseMissing('password_reset_tokens', [
+        'email' => 'strict.google@courtflex.test',
+    ]);
+
+    // 3. Blocked from email/password login (compat + role endpoint)
+    $this->postJson('/api/v1/auth/login', [
+        'email' => 'strict.google@courtflex.test',
+        'password' => 'Password123!',
+    ])->assertUnprocessable()
+        ->assertJsonPath('errors.code.0', 'auth_provider_google_only');
+
+    $this->postJson('/api/v1/players/auth/login', [
+        'email' => 'strict.google@courtflex.test',
+        'password' => 'Password123!',
+    ])->assertForbidden();
+});
+
+test('owner, staff, organizer, and admin can upload and remove their profile avatar via /api/v1/account/avatar', function (): void {
+    Storage::fake(config('filesystems.upload_disk', 'public'));
+
+    $tenant = Tenant::create([
+        'name' => 'Avatar Venue',
+        'slug' => 'avatar-venue',
+        'business_email' => 'avatar@courtflex.test',
+        'status' => 'active',
+    ]);
+
+    $owner = User::factory()->create(['account_status' => 'active', 'auth_provider' => 'password']);
+    TenantUser::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => $owner->id,
+        'role_id' => Role::where('name', 'owner')->firstOrFail()->id,
+        'status' => 'active',
+    ]);
+
+    $staff = User::factory()->create(['account_status' => 'active', 'auth_provider' => 'password']);
+    TenantUser::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => $staff->id,
+        'role_id' => Role::where('name', 'staff')->firstOrFail()->id,
+        'staff_role' => 'frontdesk',
+        'status' => 'active',
+    ]);
+
+    $organizer = User::factory()->create([
+        'account_status' => 'active',
+        'organizer_status' => 'approved',
+        'auth_provider' => 'google',
+    ]);
+
+    $admin = createSystemAdmin('avatar.admin@courtflex.test', 'Avatar Admin');
+
+    foreach ([$owner, $staff, $organizer, $admin] as $actor) {
+        $file = UploadedFile::fake()->image('avatar.png', 200, 200);
+
+        $upload = $this->actingAs($actor)
+            ->post('/api/v1/account/avatar', ['avatar' => $file], ['Accept' => 'application/json'])
+            ->assertOk()
+            ->assertJsonPath('data.auth_provider', $actor->auth_provider);
+
+        expect($upload->json('data.avatar_url'))->not->toBeNull();
+
+        $this->actingAs($actor)
+            ->deleteJson('/api/v1/account/avatar')
+            ->assertOk()
+            ->assertJsonPath('data.avatar_url', null);
+    }
 });

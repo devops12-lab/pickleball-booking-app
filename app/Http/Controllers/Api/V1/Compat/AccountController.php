@@ -3,8 +3,10 @@
 namespace App\Http\Controllers\Api\V1\Compat;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Uploads\UploadAvatarRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\User;
+use App\Services\FileUploadService;
 use App\Support\Compat\MePayload;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -67,6 +69,13 @@ class AccountController extends Controller
         /** @var User $user */
         $user = $request->user();
 
+        if ($user->isGoogleAuthUser()) {
+            return $this->errorResponse(
+                message: 'Accounts registered with Google do not use a password. Manage your sign-in through Google.',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
         $current = (string) $request->input('current_password', '');
         $password = (string) $request->input('password', '');
         $confirmation = (string) $request->input('password_confirmation', '');
@@ -95,5 +104,45 @@ class AccountController extends Controller
         $user->save();
 
         return $this->successResponse(message: 'Password changed.');
+    }
+
+    /**
+     * Upload or replace the authenticated user's profile avatar (owner, staff, organizer, admin, player).
+     */
+    public function uploadAvatar(UploadAvatarRequest $request, FileUploadService $fileUploadService): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        if ($user->avatar) {
+            $fileUploadService->deleteFromUrl($user->avatar);
+        }
+
+        $path = $fileUploadService->upload($request->file('avatar'), 'avatars');
+        $user->update(['avatar' => $fileUploadService->url($path)]);
+
+        return $this->successResponse(
+            data: MePayload::for($user->refresh()),
+            message: 'Avatar uploaded successfully.',
+        );
+    }
+
+    /**
+     * Remove the authenticated user's profile avatar.
+     */
+    public function removeAvatar(Request $request, FileUploadService $fileUploadService): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        if ($user->avatar) {
+            $fileUploadService->deleteFromUrl($user->avatar);
+            $user->update(['avatar' => null]);
+        }
+
+        return $this->successResponse(
+            data: MePayload::for($user->refresh()),
+            message: 'Avatar removed.',
+        );
     }
 }

@@ -210,6 +210,7 @@ class AdminView
             'name' => (string) $user->name,
             'email' => (string) $user->email,
             'phone' => $user->phone,
+            'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'roles' => $roles,
             'status' => self::userStatus($user),
             'venue_roles' => $venueMemberships

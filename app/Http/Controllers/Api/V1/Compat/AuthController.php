@@ -48,6 +48,32 @@ class AuthController extends Controller
             'password' => ['required', 'string'],
         ]);
 
+        $normalizedEmail = strtolower(trim($validated['email']));
+        $existingUser = User::query()->where('email', $normalizedEmail)->first();
+
+        if ($existingUser !== null && $existingUser->isGoogleAuthUser()) {
+            $this->auditLogs->log(
+                action: 'auth.provider_mismatch',
+                user: $existingUser,
+                oldValues: [
+                    'email' => $normalizedEmail,
+                    'expected_provider' => User::AUTH_PROVIDER_GOOGLE,
+                    'attempted_provider' => User::AUTH_PROVIDER_PASSWORD,
+                ],
+            );
+
+            $message = 'This account was registered with Google. Please sign in with Google.';
+
+            return $this->errorResponse(
+                message: $message,
+                errors: [
+                    'email' => [$message],
+                    'code' => ['auth_provider_google_only'],
+                ],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
         if (! Auth::guard('web')->attempt($validated)) {
             $email = strtolower(trim($validated['email']));
 
@@ -456,14 +482,22 @@ class AuthController extends Controller
                 );
             }
 
-            if ($provider === null) {
-                UserAuthProvider::create([
-                    'user_id' => $user->id,
-                    'provider' => 'google',
-                    'provider_user_id' => $googleUser['id'],
-                    'provider_email' => $googleUser['email'],
-                    'avatar' => $googleUser['avatar'],
-                ]);
+            if (! $user->isGoogleAuthUser() || $provider === null) {
+                $this->auditLogs->log(
+                    action: 'auth.google_provider_mismatch',
+                    user: $user,
+                    oldValues: [
+                        'email' => $googleUser['email'],
+                        'expected_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
+                        'attempted_provider' => User::AUTH_PROVIDER_GOOGLE,
+                    ],
+                );
+
+                return $this->errorResponse(
+                    message: 'This account was registered with email and password. Please sign in with your email and password instead.',
+                    errors: ['code' => ['google_provider_mismatch']],
+                    code: Response::HTTP_FORBIDDEN,
+                );
             }
 
             if ($user->email_verified_at === null) {
@@ -476,6 +510,8 @@ class AuthController extends Controller
                     'email' => $googleUser['email'],
                     'avatar' => $googleUser['avatar'],
                     'password' => Hash::make(Str::random(32)),
+                    'auth_provider' => User::AUTH_PROVIDER_GOOGLE,
+                    'google_id' => $googleUser['id'],
                     'account_status' => 'active',
                     'email_verified_at' => now(),
                     'organizer_status' => 'pending',
@@ -512,6 +548,8 @@ class AuthController extends Controller
                     'email' => $googleUser['email'],
                     'avatar' => $googleUser['avatar'],
                     'password' => Hash::make(Str::random(32)),
+                    'auth_provider' => User::AUTH_PROVIDER_GOOGLE,
+                    'google_id' => $googleUser['id'],
                     'account_status' => 'active',
                     'email_verified_at' => now(),
                 ]);

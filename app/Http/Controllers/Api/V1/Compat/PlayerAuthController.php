@@ -484,7 +484,7 @@ class PlayerAuthController extends Controller
 
         $user = User::query()->where('email', $email)->first();
 
-        if ($user !== null) {
+        if ($user !== null && ! $user->isGoogleAuthUser()) {
             $token = Str::random(64);
 
             DB::table('password_reset_tokens')->updateOrInsert(
@@ -543,6 +543,15 @@ class PlayerAuthController extends Controller
             return $this->errorResponse(
                 message: 'This reset link has expired or was already used. Ask for a new one.',
                 code: Response::HTTP_GONE,
+            );
+        }
+
+        if ($user->isGoogleAuthUser()) {
+            DB::table('password_reset_tokens')->where('email', $record->email)->delete();
+
+            return $this->errorResponse(
+                message: 'Accounts registered with Google cannot reset a password. Please sign in with Google.',
+                code: Response::HTTP_FORBIDDEN,
             );
         }
 

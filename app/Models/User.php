@@ -17,6 +17,10 @@ class User extends Authenticatable
     /** @use HasFactory<UserFactory> */
     use HasApiTokens, HasFactory, Notifiable;
 
+    public const AUTH_PROVIDER_PASSWORD = 'password';
+
+    public const AUTH_PROVIDER_GOOGLE = 'google';
+
     /**
      * The attributes that are mass assignable.
      *
@@ -27,6 +31,7 @@ class User extends Authenticatable
         'email',
         'phone',
         'password',
+        'auth_provider',
         'google_id',
         'avatar',
         'account_status',
@@ -45,6 +50,7 @@ class User extends Authenticatable
     protected $attributes = [
         'phone' => null,
         'avatar' => null,
+        'auth_provider' => self::AUTH_PROVIDER_PASSWORD,
         'google_id' => null,
         'email_verified_at' => null,
         'account_status' => 'active',
@@ -103,6 +109,22 @@ class User extends Authenticatable
     public function authProviders(): HasMany
     {
         return $this->hasMany(UserAuthProvider::class);
+    }
+
+    /**
+     * Whether this account was registered with Google Auth and must sign in via Google only.
+     */
+    public function isGoogleAuthUser(): bool
+    {
+        return ($this->auth_provider ?? self::AUTH_PROVIDER_PASSWORD) === self::AUTH_PROVIDER_GOOGLE;
+    }
+
+    /**
+     * Whether this account was registered with email and password.
+     */
+    public function isPasswordAuthUser(): bool
+    {
+        return ! $this->isGoogleAuthUser();
     }
 
     /**

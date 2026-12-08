@@ -36,7 +36,7 @@ class PasswordResetService
         $normalizedEmail = strtolower(trim($email));
         $user = User::query()->where('email', $normalizedEmail)->first();
 
-        if ($user === null || ! $user->isActive()) {
+        if ($user === null || ! $user->isActive() || $user->isGoogleAuthUser()) {
             return ['reset_token_sent' => true];
         }
 
@@ -85,10 +85,12 @@ class PasswordResetService
         }
 
         $user = User::where('email', $normalizedEmail)->first();
-        if ($user) {
-            $user->update(['password' => Hash::make($newPassword)]);
-            $user->tokens()->delete(); // Revoke all active sessions on password change
+        if (! $user || $user->isGoogleAuthUser()) {
+            return false;
         }
+
+        $user->update(['password' => Hash::make($newPassword)]);
+        $user->tokens()->delete(); // Revoke all active sessions on password change
 
         DB::table('password_reset_tokens')->where('email', $normalizedEmail)->delete();
 

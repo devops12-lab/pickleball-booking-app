@@ -179,6 +179,7 @@ class MePayload
             'email' => $user->email,
             'phone' => $user->phone,
             'avatar_url' => $user->avatar,
+            'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,
             'can_start_club' => $user->canStartClub(),

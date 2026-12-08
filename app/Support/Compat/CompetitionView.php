@@ -746,77 +746,103 @@ class CompetitionView
         $areaId ??= $homeArea['id'] ?? ($scope === 'country' ? 'ph' : null);
         $area = $areaId === null ? null : self::area($scope, $areaId);
 
-        $rows = PlayerProfile::query()
-            ->with(['user.statistics'])
-            ->whereNotNull('barangay_id')
-            ->get()
-            ->filter(function (PlayerProfile $profile) use ($scope, $areaId, $viewerId): bool {
-                if ($profile->user === null || $profile->user->statistics === null) {
-                    return false;
-                }
+        $rules = RatingRules::current();
+        $initialRating = (int) $rules['initial'];
+        $minimum = (int) $rules['provisional_matches'];
 
-                if ($profile->visibility === 'private' && (int) $profile->user_id !== $viewerId) {
-                    return false;
-                }
-
-                $chain = GeoLocation::chain($profile->barangay_id);
-
-                return $chain !== null && (string) $chain[$scope]->id === (string) $areaId;
+        $rows = User::query()
+            ->with(['playerProfile', 'statistics'])
+            ->where('account_status', 'active')
+            ->where(function ($query): void {
+                $query->whereHas('playerProfile')
+                    ->orWhere(function ($sub): void {
+                        $sub->where(function ($org): void {
+                            $org->whereNull('organizer_status')
+                                ->orWhere('organizer_status', '!=', 'approved');
+                        })->whereDoesntHave('tenantUsers', function ($tu): void {
+                            $tu->where('status', 'active')
+                                ->whereHas('role', fn ($r) => $r->whereIn('name', ['owner', 'staff', 'organizer', 'admin', 'sysadmin']));
+                        });
+                    });
             })
-            ->map(function (PlayerProfile $profile) use ($type): array {
-                $stat = $profile->user->statistics;
-                $chain = GeoLocation::chain($profile->barangay_id);
-                $rating = $type === 'singles'
-                    ? ($stat->singles_rating ?? $stat->current_rating)
-                    : ($stat->doubles_rating ?? $stat->current_rating);
+            ->get()
+            ->filter(function (User $user) use ($scope, $areaId, $viewerId): bool {
+                $profile = $user->playerProfile;
+
+                if ($profile !== null && $profile->visibility === 'private' && (int) $user->id !== $viewerId) {
+                    return false;
+                }
+
+                $barangayId = $profile?->barangay_id;
+                $chain = $barangayId === null ? null : GeoLocation::chain($barangayId);
+
+                if ($scope === 'country' && (string) $areaId === 'ph') {
+                    return $chain === null || (string) ($chain['country']->id ?? 'ph') === 'ph';
+                }
+
+                return $chain !== null && isset($chain[$scope]) && (string) $chain[$scope]->id === (string) $areaId;
+            })
+            ->map(function (User $user) use ($type, $initialRating, $minimum): array {
+                $profile = $user->playerProfile;
+                $stat = $user->statistics;
+                $chain = $profile?->barangay_id === null ? null : GeoLocation::chain($profile->barangay_id);
+
+                if ($stat !== null) {
+                    $rating = $type === 'singles'
+                        ? ($stat->singles_rating ?? $stat->current_rating ?? $initialRating)
+                        : ($stat->doubles_rating ?? $stat->current_rating ?? $initialRating);
+                    $games = (int) $stat->matches_played;
+                    $wins = (int) $stat->matches_won;
+                    $losses = (int) $stat->matches_lost;
+                } else {
+                    $rating = $initialRating;
+                    $games = 0;
+                    $wins = 0;
+                    $losses = 0;
+                }
 
                 return [
                     'rank' => null,
                     'player' => [
-                        'id' => (string) $profile->user_id,
-                        'name' => (string) $profile->user->name,
+                        'id' => (string) $user->id,
+                        'name' => (string) $user->name,
                         'city' => $chain === null ? null : $chain['city']->name,
-                        'avatar_url' => $profile->user->avatar,
-                        'avatar_style' => $profile->avatar_style,
-                        'avatar_frame' => $profile->avatar_frame,
+                        'avatar_url' => $user->avatar,
+                        'avatar_style' => $profile?->avatar_style,
+                        'avatar_frame' => $profile?->avatar_frame,
                     ],
                     'rating' => (int) round((float) $rating),
-                    'games' => (int) $stat->matches_played,
-                    'wins' => (int) $stat->matches_won,
-                    'losses' => (int) $stat->matches_lost,
-                    'provisional' => true,
+                    'games' => $games,
+                    'wins' => $wins,
+                    'losses' => $losses,
+                    'provisional' => $games < $minimum,
                     'movement' => null,
                 ];
             })
-            ->filter(fn (array $row): bool => $row['games'] > 0)
-            ->sort(fn (array $a, array $b): int => ($b['rating'] <=> $a['rating'])
+            ->sort(fn (array $a, array $b): int => (($b['games'] >= $minimum) <=> ($a['games'] >= $minimum))
+                ?: ($b['rating'] <=> $a['rating'])
                 ?: ($b['games'] <=> $a['games'])
+                ?: ($b['wins'] <=> $a['wins'])
                 ?: strcmp($a['player']['name'], $b['player']['name']))
             ->values();
 
-        $minimum = RatingRules::current()['provisional_matches'];
-        $ranked = $rows->where('games', '>=', $minimum)->values();
-        $provisional = $rows->where('games', '<', $minimum)->values();
-
-        $ranked = $ranked->map(function (array $row, int $index): array {
+        $ranked = $rows->map(function (array $row, int $index): array {
             $row['rank'] = $index + 1;
-            $row['provisional'] = false;
 
             return $row;
         });
 
         $me = $viewerId === null
             ? null
-            : ($ranked->first(fn (array $row): bool => (int) $row['player']['id'] === $viewerId)
-                ?? $provisional->first(fn (array $row): bool => (int) $row['player']['id'] === $viewerId));
+            : $ranked->first(fn (array $row): bool => (int) $row['player']['id'] === $viewerId);
 
         return [
             'type' => $type,
             'area' => $area,
             'ranked' => $ranked->values()->all(),
-            'provisional' => $provisional->values()->all(),
+            'provisional' => [],
             'me' => $me,
-            'minimum_matches' => RatingRules::current()['provisional_matches'],
+            'minimum_matches' => $minimum,
             'my_areas' => $myAreas,
         ];
     }
@@ -842,13 +868,14 @@ class CompetitionView
             return self::searchAreas($levels, $query);
         }
 
-        // Resolve each rated player's home once, then keep the node id at every level asked for.
+        // Resolve each active player's home once, then keep the node id at every level asked for.
         $barangays = PlayerProfile::query()
-            ->with('user.statistics')
+            ->with('user')
             ->whereNotNull('barangay_id')
             ->get()
-            ->filter(fn (PlayerProfile $profile): bool => $profile->user?->statistics !== null
-                && (int) $profile->user->statistics->matches_played > 0)
+            ->filter(fn (PlayerProfile $profile): bool => $profile->user !== null
+                && $profile->user->account_status === 'active'
+                && $profile->visibility !== 'private')
             ->pluck('barangay_id')
             ->unique();
 

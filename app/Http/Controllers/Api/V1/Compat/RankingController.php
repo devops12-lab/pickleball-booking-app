@@ -49,6 +49,13 @@ class RankingController extends Controller
         $areaId = trim((string) $request->query('area', ''));
         $areaId = $areaId !== '' ? $areaId : ($homeArea['id'] ?? ($scope === 'country' ? 'ph' : null));
 
+        // When a signed-in player has not set a home barangay yet, fall back to the
+        // national leaderboard instead of failing with a 422 "Choose an area" error.
+        if ($areaId === null && $scope !== 'country') {
+            $scope = 'country';
+            $areaId = 'ph';
+        }
+
         if ($areaId === null) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',

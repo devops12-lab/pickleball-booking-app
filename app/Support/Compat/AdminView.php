@@ -496,7 +496,7 @@ class AdminView
         string $type,
         int $id,
         string $name,
-        ?string $reason,
+        ?string $reason = null,
         ?int $tenantId = null,
     ): AuditLog {
         return AuditLog::create([

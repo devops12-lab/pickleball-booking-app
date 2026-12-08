@@ -240,8 +240,9 @@ class AdminRatingController extends Controller
                 action: 'rating.rules_changed',
                 summary: 'Changed rating rules: '.implode(', ', $changes),
                 type: 'settings',
-                id: 'rating-rules',
+                id: 0,
                 name: 'Rating rules',
+                reason: null,
             );
         }
 

@@ -183,3 +183,21 @@ test('changing a staff role is written to the audit log', function (): void {
         )
         ->assertJsonPath('data.entries.0.actor.role', 'Owner');
 });
+
+test('updating rating rules writes an audit log without a TypeError', function (): void {
+    $this->actingAs($this->admin)
+        ->putJson('/api/v1/admin/rating-rules', [
+            'initial' => 1250,
+            'provisional_matches' => 10,
+            'k_provisional' => 40,
+            'k_established' => 20,
+        ])
+        ->assertOk()
+        ->assertJsonPath('data.initial', 1250);
+
+    $this->assertDatabaseHas('audit_logs', [
+        'action' => 'rating.rules_changed',
+        'entity_type' => 'settings',
+        'entity_id' => 0,
+    ]);
+});

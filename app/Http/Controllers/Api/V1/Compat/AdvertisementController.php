@@ -341,7 +341,7 @@ class AdvertisementController extends Controller
     {
         $path = (string) $advertisement->image_path;
 
-        if ($path === '' || str_starts_with($path, 'http://') || str_starts_with($path, 'https://')) {
+        if ($path === '' || str_starts_with($path, 'http://') || str_starts_with($path, 'https://') || str_starts_with($path, '/')) {
             return;
         }
 

@@ -104,6 +104,7 @@ RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh \
     && chmod +x /usr/local/bin/entrypoint.sh \
     && mkdir -p \
         storage/app/public \
+        storage/app/public/advertisements \
         storage/app/private/database-backups \
         storage/app/database-backups-tmp \
         storage/framework/cache/data \
@@ -111,6 +112,7 @@ RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh \
         storage/framework/views \
         storage/logs \
         bootstrap/cache \
+    && ln -sfn ../storage/app/public /var/www/courtflex-backend/public/storage \
     && chown -R www-data:www-data storage bootstrap/cache \
     && chmod -R 775 storage bootstrap/cache
 
@@ -127,5 +129,6 @@ FROM nginx:1.27-alpine AS nginx
 COPY docker/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY docker/nginx/default.conf /etc/nginx/conf.d/default.conf
 COPY --from=app /var/www/courtflex-backend/public /var/www/courtflex-backend/public
+RUN ln -sfn ../storage/app/public /var/www/courtflex-backend/public/storage
 
 EXPOSE 80

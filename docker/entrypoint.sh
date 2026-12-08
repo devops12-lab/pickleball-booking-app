@@ -10,6 +10,7 @@ cd "$APP_DIR"
 # Ensure writable application and shared volume directories exist
 mkdir -p \
     storage/app/public \
+    storage/app/public/advertisements \
     storage/app/private/database-backups \
     storage/app/database-backups-tmp \
     storage/framework/cache/data \
@@ -17,6 +18,9 @@ mkdir -p \
     storage/framework/views \
     storage/logs \
     bootstrap/cache
+
+# Ensure public/storage symlink always points to storage/app/public (relative for shared volumes)
+ln -sfn ../storage/app/public public/storage
 
 # Ensure www-data owns runtime directories when invoked as root
 if [ "$(id -u)" -eq 0 ]; then
@@ -26,9 +30,13 @@ if [ "$(id -u)" -eq 0 ]; then
     chown www-data:www-data \
         storage/app \
         storage/app/public \
+        storage/app/public/advertisements \
         storage/app/private \
         storage/app/private/database-backups \
         storage/app/database-backups-tmp
+    # Ensure nginx (non-www-data) can traverse and read public uploads
+    chmod 755 storage/app storage/app/public storage/app/public/advertisements
+    chmod -R a+rX storage/app/public/advertisements 2>/dev/null || true
 fi
 
 run_as_app_user() {
@@ -45,7 +53,11 @@ if [ "$ROLE" = "migrate" ]; then
     echo "==> [migrate] Syncing canonical roles and permissions..."
     run_as_app_user php artisan db:seed --class=RolesAndPermissionsSeeder --force --no-interaction
     echo "==> [migrate] Ensuring public storage link..."
-    run_as_app_user php artisan storage:link --no-interaction 2>/dev/null || true
+    run_as_app_user php artisan storage:link --relative --no-interaction 2>/dev/null || true
+    if [ -d storage/app/private/advertisements ]; then
+        cp -rn storage/app/private/advertisements/. storage/app/public/advertisements/ 2>/dev/null || true
+        chmod -R a+rX storage/app/public/advertisements 2>/dev/null || true
+    fi
     echo "==> [migrate] Initialization complete."
     exit 0
 fi

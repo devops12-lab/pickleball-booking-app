@@ -25,7 +25,7 @@ return [
     |
     */
 
-    'upload_disk' => env('UPLOADS_DISK', env('FILESYSTEM_DISK', 'public')),
+    'upload_disk' => env('UPLOADS_DISK') ?: 'public',
 
     /*
     |--------------------------------------------------------------------------

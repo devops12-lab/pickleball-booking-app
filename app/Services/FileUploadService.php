@@ -25,7 +25,7 @@ class FileUploadService
         $extension = $file->extension() ?: $file->getClientOriginalExtension() ?: 'bin';
         $safeName = Str::random(40).'.'.$extension;
 
-        return $file->storeAs($directory, $safeName, $targetDisk);
+        return $file->storePubliclyAs($directory, $safeName, $targetDisk);
     }
 
     /**

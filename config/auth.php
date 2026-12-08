@@ -42,6 +42,10 @@ return [
             'driver' => 'session',
             'provider' => 'users',
         ],
+        'sysadmin' => [
+            'driver' => 'session',
+            'provider' => 'users',
+        ],
     ],
 
     /*

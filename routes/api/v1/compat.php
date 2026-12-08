@@ -184,6 +184,9 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
     Route::get('/discovery/clubs', [CommunityController::class, 'index'])->name('compat.community.index');
     Route::get('/venues/{venue}/court-options', [CommunityController::class, 'courtOptions'])->name('compat.venues.court_options');
     Route::get('/venues/{venue}/hours', [CommunityController::class, 'hours'])->name('compat.venues.hours');
+    // Any active member of a club (player, owner, staff, organizer, admin) can read
+    // the active member/admin roster; controller enforces membership and redacts private fields.
+    Route::get('/organizers/{type}/{id}/members', [MembershipController::class, 'members'])->name('compat.membership.members');
 
     // ----------------------------------------------------------------
     // Player-Only Compat Routes (role:player)
@@ -245,7 +248,6 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::patch('/tournaments/{tournament}', [TournamentController::class, 'update'])->name('compat.tournaments.update');
         Route::delete('/tournaments/{tournament}', [TournamentController::class, 'destroy'])->name('compat.tournaments.destroy');
 
-        Route::get('/organizers/{type}/{id}/members', [MembershipController::class, 'members'])->name('compat.membership.members');
         Route::get('/organizers/{type}/{id}/members/{member}', [MembershipController::class, 'member'])->name('compat.membership.member');
         Route::post('/organizers/{type}/{id}/members/{member}/dues', [MembershipController::class, 'dues'])->name('compat.membership.dues');
         Route::post('/organizers/{type}/{id}/members/{member}/{action}', [MembershipController::class, 'action'])->name('compat.membership.action');

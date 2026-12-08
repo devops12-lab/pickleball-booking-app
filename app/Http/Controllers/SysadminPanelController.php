@@ -21,7 +21,7 @@ class SysadminPanelController extends Controller
 
     public function showLogin(Request $request): Response|RedirectResponse
     {
-        $user = Auth::guard('web')->user();
+        $user = Auth::guard('sysadmin')->user();
 
         if ($user instanceof User && $user->isActive() && $user->isSysadmin()) {
             return redirect()->route('sysadmin.panel');
@@ -40,7 +40,7 @@ class SysadminPanelController extends Controller
             'password' => ['required', 'string'],
         ]);
 
-        if (! Auth::guard('web')->attempt($credentials)) {
+        if (! Auth::guard('sysadmin')->attempt($credentials)) {
             $email = strtolower(trim((string) $credentials['email']));
 
             $this->auditLogs->log(
@@ -55,10 +55,10 @@ class SysadminPanelController extends Controller
         }
 
         /** @var User $user */
-        $user = Auth::guard('web')->user();
+        $user = Auth::guard('sysadmin')->user();
 
         if (! $user->isActive() || ! $user->isSysadmin()) {
-            Auth::guard('web')->logout();
+            Auth::guard('sysadmin')->logout();
             $request->session()->invalidate();
             $request->session()->regenerateToken();
 
@@ -79,7 +79,7 @@ class SysadminPanelController extends Controller
 
     public function logout(Request $request): RedirectResponse
     {
-        $user = Auth::guard('web')->user();
+        $user = Auth::guard('sysadmin')->user();
 
         if ($user instanceof User) {
             $this->auditLogs->log(
@@ -88,7 +88,7 @@ class SysadminPanelController extends Controller
             );
         }
 
-        Auth::guard('web')->logout();
+        Auth::guard('sysadmin')->logout();
         $request->session()->invalidate();
         $request->session()->regenerateToken();
 

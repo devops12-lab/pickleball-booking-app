@@ -132,6 +132,11 @@ return [
         Str::slug((string) env('APP_NAME', 'laravel')).'-session'
     ),
 
+    'sysadmin_cookie' => env(
+        'SYSADMIN_SESSION_COOKIE',
+        Str::slug((string) env('APP_NAME', 'laravel')).'-sysadmin-session'
+    ),
+
     /*
     |--------------------------------------------------------------------------
     | Session Cookie Path

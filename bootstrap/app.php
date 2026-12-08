@@ -7,6 +7,7 @@ use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\EnsureTenantAccess;
 use App\Http\Middleware\IdentifyTenant;
 use App\Http\Middleware\RequirePermission;
+use App\Http\Middleware\UseSysadminSession;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -29,6 +30,10 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Isolate /sysadmin/* onto its own session cookie + path before StartSession runs
+        // so sysadmin and SPA admin sessions never conflict in the same browser.
+        $middleware->prepend(UseSysadminSession::class);
+
         // The browser SPA authenticates with Sanctum's session cookie, so the
         // API must accept stateful (cookie + CSRF) requests, not only tokens.
         $middleware->statefulApi();

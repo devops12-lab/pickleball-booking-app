@@ -46,16 +46,16 @@ Route::prefix('sysadmin')->group(function (): void {
         ->middleware('throttle:login')
         ->name('sysadmin.panel.login.submit');
     Route::post('/logout', [SysadminPanelController::class, 'logout'])
-        ->middleware('auth:web')
+        ->middleware('auth:sysadmin')
         ->name('sysadmin.panel.logout');
     Route::get('/panel', [SysadminPanelController::class, 'index'])
-        ->middleware(['auth:web', 'account.active', 'role:sysadmin'])
+        ->middleware(['auth:sysadmin', 'account.active', 'role:sysadmin'])
         ->name('sysadmin.panel');
 
     // Same-origin web-session JSON endpoints used by the Blade panel (works on
     // Herd *.test, localhost, and production without SANCTUM_STATEFUL_DOMAINS).
     Route::prefix('panel/api')
-        ->middleware(['auth:web', 'account.active', 'role:sysadmin', 'throttle:api'])
+        ->middleware(['auth:sysadmin', 'account.active', 'role:sysadmin', 'throttle:api'])
         ->name('sysadmin.panel.api.')
         ->group(function (): void {
             Route::get('/dashboard', [SystemHealthController::class, 'dashboard'])->name('dashboard');

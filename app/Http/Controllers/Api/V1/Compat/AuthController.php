@@ -93,6 +93,26 @@ class AuthController extends Controller
         /** @var User $user */
         $user = $request->user();
 
+        // Sysadmin accounts sign in exclusively through the backend Blade panel (/sysadmin/login),
+        // keeping their session completely isolated from the CourtFlex frontend SPA.
+        if ($user->isSysadmin() && ! $user->isAdmin()) {
+            $this->auditLogs->log(
+                action: 'auth.sysadmin_spa_blocked',
+                user: $user,
+            );
+
+            Auth::guard('web')->logout();
+            if ($request->hasSession()) {
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+            }
+
+            return $this->errorResponse(
+                message: 'System Operations Administrators must sign in at the backend Sysadmin Panel (/sysadmin/login).',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
         // Organizer accounts open only after a Super Admin approves the application.
         if ($user->organizer_status !== null && $user->organizer_status !== 'approved') {
             $this->auditLogs->log(

@@ -215,7 +215,7 @@ class AdminOrganizerController extends Controller
                 'name' => $user?->name,
                 'email' => $user?->email,
                 'phone' => $user?->phone,
-                'avatar_url' => $user?->avatar,
+                'avatar_url' => \App\Support\Compat\Contract::avatarUrl($user?->avatar),
                 'account_status' => $user?->account_status,
             ],
         ];

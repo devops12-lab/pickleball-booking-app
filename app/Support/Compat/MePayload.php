@@ -178,7 +178,7 @@ class MePayload
             'name' => $user->name,
             'email' => $user->email,
             'phone' => $user->phone,
-            'avatar_url' => $user->avatar,
+            'avatar_url' => Contract::avatarUrl($user->avatar),
             'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,

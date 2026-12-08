@@ -470,7 +470,7 @@ class MatchEngine
                 'name' => (string) ($profile->display_name ?: $profile->user->name),
                 'home_city' => $chain === null ? null : $chain['city']->name,
                 'skill' => (string) ($profile->skill_level ?: 'intermediate'),
-                'avatar_url' => $profile->user->avatar,
+                'avatar_url' => Contract::avatarUrl($profile->user->avatar),
                 'avatar_style' => $profile->avatar_style,
                 'avatar_frame' => $profile->avatar_frame,
             ],

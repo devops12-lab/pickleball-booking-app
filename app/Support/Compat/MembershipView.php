@@ -95,7 +95,7 @@ class MembershipView
     /**
      * @return array<string, mixed>
      */
-    public static function member(ClubMember $member): array
+    public static function member(ClubMember $member, bool $includePrivate = true): array
     {
         $member->loadMissing(['user.playerProfile', 'plan', 'payments']);
 
@@ -104,7 +104,12 @@ class MembershipView
         $profile = $member->user?->playerProfile;
         $chain = $profile === null ? null : GeoLocation::chain($profile->barangay_id);
 
-        return self::summary($member) + [
+        $summary = self::summary($member);
+        if (! $includePrivate) {
+            $summary['payment'] = null;
+        }
+
+        return $summary + [
             'organizer_type' => 'community',
             'organizer_id' => (string) $member->club_id,
             'player' => [
@@ -112,16 +117,23 @@ class MembershipView
                 'name' => (string) ($member->user?->name ?? 'Player'),
                 'home_city' => $chain === null ? null : $chain['city']->name,
                 'skill_level' => (string) ($profile?->skill_level ?: 'intermediate'),
+                'avatar_url' => Contract::avatarUrl($member->user?->avatar),
+                'avatar_style' => $profile?->avatar_style,
+                'avatar_frame' => $profile?->avatar_frame,
             ],
             'requested_at' => ($member->requested_at ?? $member->joined_at ?? $member->created_at ?? now())
                 ->toIso8601String(),
-            'dues' => [
+            'dues' => $includePrivate ? [
                 'amount_due' => Contract::money($due),
                 'amount_paid' => Contract::money($paid),
                 'status' => $due <= 0 ? 'not_required' : ($paid >= $due ? 'paid' : 'unpaid'),
+            ] : [
+                'amount_due' => Contract::money(0),
+                'amount_paid' => Contract::money(0),
+                'status' => 'not_required',
             ],
             'sessions_attended' => self::sessionsAttended($member),
-            'application' => is_array($member->application) ? $member->application : null,
+            'application' => $includePrivate && is_array($member->application) ? $member->application : null,
         ];
     }
 

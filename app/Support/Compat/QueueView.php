@@ -121,15 +121,19 @@ class QueueView
     }
 
     /**
-     * @return array{id: string, name: string}
+     * @return array<string, mixed>
      */
     public static function player(OpenPlayParticipant $participant): array
     {
-        $participant->loadMissing('user');
+        $participant->loadMissing('user.playerProfile');
+        $profile = $participant->user?->playerProfile;
 
         return [
             'id' => (string) $participant->user_id,
             'name' => (string) ($participant->user?->name ?? 'Player'),
+            'avatar_url' => Contract::avatarUrl($participant->user?->avatar),
+            'avatar_style' => $profile?->avatar_style,
+            'avatar_frame' => $profile?->avatar_frame,
         ];
     }
 

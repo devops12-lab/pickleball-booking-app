@@ -807,7 +807,7 @@ class CompetitionView
                         'id' => (string) $user->id,
                         'name' => (string) $user->name,
                         'city' => $chain === null ? null : $chain['city']->name,
-                        'avatar_url' => $user->avatar,
+                        'avatar_url' => Contract::avatarUrl($user->avatar),
                         'avatar_style' => $profile?->avatar_style,
                         'avatar_frame' => $profile?->avatar_frame,
                     ],

@@ -11,6 +11,7 @@ cd "$APP_DIR"
 mkdir -p \
     storage/app/public \
     storage/app/public/advertisements \
+    storage/app/public/avatars \
     storage/app/private/database-backups \
     storage/app/database-backups-tmp \
     storage/framework/cache/data \
@@ -31,12 +32,13 @@ if [ "$(id -u)" -eq 0 ]; then
         storage/app \
         storage/app/public \
         storage/app/public/advertisements \
+        storage/app/public/avatars \
         storage/app/private \
         storage/app/private/database-backups \
         storage/app/database-backups-tmp
     # Ensure nginx (non-www-data) can traverse and read public uploads
-    chmod 755 storage/app storage/app/public storage/app/public/advertisements
-    chmod -R a+rX storage/app/public/advertisements 2>/dev/null || true
+    chmod 755 storage/app storage/app/public storage/app/public/advertisements storage/app/public/avatars
+    chmod -R a+rX storage/app/public/advertisements storage/app/public/avatars 2>/dev/null || true
 fi
 
 run_as_app_user() {
@@ -57,6 +59,10 @@ if [ "$ROLE" = "migrate" ]; then
     if [ -d storage/app/private/advertisements ]; then
         cp -rn storage/app/private/advertisements/. storage/app/public/advertisements/ 2>/dev/null || true
         chmod -R a+rX storage/app/public/advertisements 2>/dev/null || true
+    fi
+    if [ -d storage/app/private/avatars ]; then
+        cp -rn storage/app/private/avatars/. storage/app/public/avatars/ 2>/dev/null || true
+        chmod -R a+rX storage/app/public/avatars 2>/dev/null || true
     fi
     echo "==> [migrate] Initialization complete."
     exit 0

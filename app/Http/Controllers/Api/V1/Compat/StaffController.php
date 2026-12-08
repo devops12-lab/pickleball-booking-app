@@ -198,12 +198,17 @@ class StaffController extends Controller
      */
     private function shape(TenantUser $member): array
     {
+        $member->loadMissing('user.playerProfile');
+
         return [
             'membership_id' => (string) $member->id,
             'user' => [
                 'id' => (string) $member->user_id,
                 'name' => (string) ($member->user?->name ?? ''),
                 'email' => (string) ($member->user?->email ?? ''),
+                'avatar_url' => \App\Support\Compat\Contract::avatarUrl($member->user?->avatar),
+                'avatar_style' => $member->user?->playerProfile?->avatar_style,
+                'avatar_frame' => $member->user?->playerProfile?->avatar_frame,
             ],
             'role_key' => $member->role?->name ?? 'staff',
             'staff_role' => $member->staff_role ?: 'frontdesk',

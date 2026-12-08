@@ -89,8 +89,10 @@ class CommunityView
             'cover_url' => $club->cover ?: null,
             'status' => self::communityStatus($club),
             'member_count' => DB::table('club_members')
-                ->where('club_id', $club->id)
-                ->where('status', 'active')
+                ->join('users', 'users.id', '=', 'club_members.user_id')
+                ->where('club_members.club_id', $club->id)
+                ->where('club_members.status', 'active')
+                ->where(fn ($q) => $q->whereNull('users.account_status')->orWhere('users.account_status', '!=', 'deleted'))
                 ->count(),
             'court_count' => null,
             'upcoming_session_count' => $upcoming,
@@ -222,6 +224,25 @@ class CommunityView
             ->whereIn('role', ['owner', 'manager', 'organizer'])
             ->where('status', 'active')
             ->exists();
+    }
+
+    /** Whether the viewer holds an active, non-expired membership in this club. */
+    public static function isActiveCommunityMember(Club $club, ?int $viewerId): bool
+    {
+        if ($viewerId === null) {
+            return false;
+        }
+
+        if ((int) $club->creator_id === $viewerId) {
+            return true;
+        }
+
+        $membership = ClubMember::query()
+            ->where('club_id', $club->id)
+            ->where('user_id', $viewerId)
+            ->first();
+
+        return $membership !== null && MembershipView::status($membership) === 'active';
     }
 
     /**

@@ -293,30 +293,36 @@ class MembershipController extends Controller
             return $this->noClub($type);
         }
 
-        if (! CommunityView::canManageCommunity($club, (int) $request->user()->id)) {
+        $viewerId = (int) $request->user()->id;
+        $canManage = CommunityView::canManageCommunity($club, $viewerId);
+        $isActiveMember = $canManage || CommunityView::isActiveCommunityMember($club, $viewerId);
+
+        if (! $isActiveMember) {
             return $this->errorResponse(
-                message: "Only the club's admins can see the member list.",
+                message: 'Only active club members can see the member list.',
                 code: Response::HTTP_FORBIDDEN,
             );
         }
 
-        $status = trim((string) $request->query('status', ''));
+        $status = $canManage ? trim((string) $request->query('status', '')) : 'active';
         $search = mb_strtolower(trim((string) $request->query('search', '')));
         $order = ['pending' => 0, 'active' => 1, 'suspended' => 2, 'expired' => 3, 'rejected' => 4];
+        $roleOrder = ['owner' => 0, 'admin' => 1, 'member' => 2];
 
         $members = ClubMember::query()
             ->with(['user.playerProfile', 'plan', 'payments'])
             ->where('club_id', $club->id)
+            ->whereHas('user', fn ($u) => $u->where(fn ($q) => $q
+                ->whereNull('account_status')
+                ->orWhere('account_status', '!=', 'deleted')))
             ->get()
-            ->map(fn (ClubMember $member): array => MembershipView::member($member))
+            ->map(fn (ClubMember $member): array => MembershipView::member($member, includePrivate: $canManage))
             ->filter(fn (array $member): bool => $status === '' || $member['status'] === $status)
             ->filter(fn (array $member): bool => $search === ''
                 || str_contains(mb_strtolower($member['player']['name']), $search))
-            ->sortBy(fn (array $member): string => sprintf(
-                '%02d-%s',
-                $order[$member['status']] ?? 9,
-                mb_strtolower($member['player']['name']),
-            ))
+            ->sortBy(fn (array $member): string => $canManage
+                ? sprintf('%02d-%s', $order[$member['status']] ?? 9, mb_strtolower($member['player']['name']))
+                : sprintf('%02d-%s', $roleOrder[$member['role']] ?? 9, mb_strtolower($member['player']['name'])))
             ->values()
             ->all();
 
@@ -344,6 +350,9 @@ class MembershipController extends Controller
         $row = ClubMember::query()
             ->with(['user.playerProfile', 'plan', 'payments', 'events.actor'])
             ->where('club_id', $club->id)
+            ->whereHas('user', fn ($u) => $u->where(fn ($q) => $q
+                ->whereNull('account_status')
+                ->orWhere('account_status', '!=', 'deleted')))
             ->find($member);
 
         if ($row === null) {
@@ -376,6 +385,9 @@ class MembershipController extends Controller
         $row = ClubMember::query()
             ->with(['user.playerProfile', 'plan', 'payments', 'events.actor'])
             ->where('club_id', $club->id)
+            ->whereHas('user', fn ($u) => $u->where(fn ($q) => $q
+                ->whereNull('account_status')
+                ->orWhere('account_status', '!=', 'deleted')))
             ->find($member);
 
         if ($row === null) {
@@ -468,6 +480,9 @@ class MembershipController extends Controller
         $row = ClubMember::query()
             ->with(['user.playerProfile', 'plan', 'payments', 'events.actor'])
             ->where('club_id', $club->id)
+            ->whereHas('user', fn ($u) => $u->where(fn ($q) => $q
+                ->whereNull('account_status')
+                ->orWhere('account_status', '!=', 'deleted')))
             ->find($member);
 
         if ($row === null) {

@@ -152,6 +152,66 @@ class Contract
     }
 
     /**
+     * The avatar photo, illustrated style and frame of a user, for any person shape.
+     *
+     * @return array{avatar_url: ?string, avatar_style: ?string, avatar_frame: ?string}
+     */
+    public static function avatarFields(?User $user): array
+    {
+        $profile = $user?->playerProfile;
+
+        return [
+            'avatar_url' => self::avatarUrl($user?->avatar),
+            'avatar_style' => $profile?->avatar_style,
+            'avatar_frame' => $profile?->avatar_frame,
+        ];
+    }
+
+    /**
+     * Normalize a stored user avatar into a browser-loadable URL.
+     * External URLs (e.g. Google OAuth photos) pass through untouched; local
+     * public-disk paths and same-app /storage/... URLs normalize to root-relative
+     * /storage/... so they work behind Vite proxies, tunnels, and Docker Nginx.
+     */
+    public static function avatarUrl(?string $value): ?string
+    {
+        if ($value === null) {
+            return null;
+        }
+
+        $trimmed = trim($value);
+        if ($trimmed === '') {
+            return null;
+        }
+
+        if (str_starts_with($trimmed, 'http://') || str_starts_with($trimmed, 'https://')) {
+            $path = (string) parse_url($trimmed, PHP_URL_PATH);
+            $host = strtolower((string) parse_url($trimmed, PHP_URL_HOST));
+            $appHost = strtolower((string) parse_url((string) config('app.url', ''), PHP_URL_HOST));
+
+            if (str_starts_with($path, '/storage/') && in_array($host, array_filter([$appHost, 'localhost', '127.0.0.1']), true)) {
+                return $path;
+            }
+
+            return $trimmed;
+        }
+
+        if (str_starts_with($trimmed, '/') && ! str_starts_with($trimmed, '//')) {
+            return $trimmed;
+        }
+
+        if (str_starts_with($trimmed, 'storage/')) {
+            return '/'.$trimmed;
+        }
+
+        if ((string) config('filesystems.upload_disk', 'public') === 'public') {
+            return '/storage/'.ltrim($trimmed, '/');
+        }
+
+        return $trimmed;
+    }
+
+    /**
      * Club operating rules. Stored values win; anything unset falls back to the
      * documented default below (see FIXED.md §6).
      *
@@ -1066,7 +1126,8 @@ class Contract
             ->filter(fn ($p) => in_array($p->status, ['registered', 'checked_in', 'waitlisted'], true))
             ->sortBy(fn ($p) => [$p->waitlist_position ?? 0, $p->created_at?->getTimestamp() ?? 0])
             ->map(fn ($p) => [
-                'player' => self::person($p->user) ?? ['id' => (string) $p->user_id, 'name' => 'Player'],
+                'player' => (self::person($p->user) ?? ['id' => (string) $p->user_id, 'name' => 'Player'])
+                    + self::avatarFields($p->user),
                 'status' => $p->status,
                 'waitlist_position' => $p->waitlist_position,
             ])
@@ -1091,7 +1152,7 @@ class Contract
                             'id' => (string) $p->user_id,
                             'name' => (string) ($p->user?->name ?? 'Player'),
                             'skill_level' => $profile ?: 'intermediate',
-                        ],
+                        ] + self::avatarFields($p->user),
                         'status' => $p->status,
                         'queue_state' => $p->queue_state,
                         'waitlist_position' => $p->waitlist_position,

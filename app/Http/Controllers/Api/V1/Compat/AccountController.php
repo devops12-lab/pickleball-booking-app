@@ -7,6 +7,7 @@ use App\Http\Requests\Uploads\UploadAvatarRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\User;
 use App\Services\FileUploadService;
+use App\Support\Compat\Contract;
 use App\Support\Compat\MePayload;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -119,7 +120,7 @@ class AccountController extends Controller
         }
 
         $path = $fileUploadService->upload($request->file('avatar'), 'avatars');
-        $user->update(['avatar' => $fileUploadService->url($path)]);
+        $user->update(['avatar' => Contract::avatarUrl($path) ?? $fileUploadService->url($path)]);
 
         return $this->successResponse(
             data: MePayload::for($user->refresh()),

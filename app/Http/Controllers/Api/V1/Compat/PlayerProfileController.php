@@ -175,7 +175,7 @@ class PlayerProfileController extends Controller
         return [
             'user_id' => (string) $profile->user_id,
             'display_name' => $profile->display_name,
-            'avatar_url' => $profile->user?->avatar,
+            'avatar_url' => \App\Support\Compat\Contract::avatarUrl($profile->user?->avatar),
             'avatar_style' => $profile->avatar_style,
             'avatar_frame' => $profile->avatar_frame,
             'skill_level' => $profile->skill_level,

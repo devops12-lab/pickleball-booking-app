@@ -395,8 +395,73 @@ class MatchEngine
         }
 
         $profile = $user->playerProfile;
-
+        $chain = $profile === null ? null : GeoLocation::chain($profile->barangay_id);
+        $isOrganizer = $user->isOrganizer();
         $rules = RatingRules::current();
+
+        // When the target user is a club organizer viewed by another member,
+        // avoid creating PlayerStatistic rows or exposing player-only metrics.
+        if ($isOrganizer && $userId !== $viewerId) {
+            $organizerClubs = \App\Models\Club::query()
+                ->where('creator_id', $userId)
+                ->where('status', 'active')
+                ->orderBy('name')
+                ->get()
+                ->filter(fn (\App\Models\Club $club): bool => CommunityView::isActiveCommunityMember($club, $viewerId)
+                    || CommunityView::canManageCommunity($club, $viewerId))
+                ->map(fn (\App\Models\Club $club): array => [
+                    'id' => (string) $club->id,
+                    'name' => (string) $club->name,
+                    'slug' => (string) $club->slug,
+                    'city' => $club->city ?: null,
+                    'contact_email' => $club->contact_email ?: null,
+                    'contact_phone' => $club->contact_phone ?: null,
+                ])
+                ->values()
+                ->all();
+
+            $emptyRating = fn (string $type): array => [
+                'type' => $type,
+                'rating' => (int) $rules['initial'],
+                'provisional' => true,
+                'games' => 0,
+                'wins' => 0,
+                'losses' => 0,
+                'matches_to_rank' => (int) $rules['provisional_matches'],
+            ];
+
+            return [
+                'player' => [
+                    'id' => (string) $userId,
+                    'name' => (string) ($profile?->display_name ?: $user->name),
+                    'home_city' => $chain === null ? null : $chain['city']->name,
+                    'skill' => '',
+                    'avatar_url' => Contract::avatarUrl($user->avatar),
+                    'avatar_style' => $profile?->avatar_style,
+                    'avatar_frame' => $profile?->avatar_frame,
+                    'is_organizer' => true,
+                ],
+                'ratings' => [
+                    'singles' => $emptyRating('singles'),
+                    'doubles' => $emptyRating('doubles'),
+                ],
+                'totals' => [
+                    'played' => 0,
+                    'wins' => 0,
+                    'losses' => 0,
+                    'casual' => 0,
+                ],
+                'form' => [],
+                'history' => [
+                    'singles' => [],
+                    'doubles' => [],
+                ],
+                'recent' => [],
+                'ranks' => [],
+                'organizer_clubs' => $organizerClubs,
+            ];
+        }
+
         $stat = PlayerStatistic::query()->firstOrCreate(
             ['user_id' => $userId],
             [
@@ -418,8 +483,6 @@ class MatchEngine
             && $match->players
                 ->where('side', (int) $match->winner_side)
                 ->contains(fn (MatchPlayer $player): bool => (int) $player->user_id === $userId);
-
-        $chain = $profile === null ? null : GeoLocation::chain($profile->barangay_id);
         $ratingSummary = function (string $type) use ($stat, $rules): array {
             $games = (int) $stat->{$type.'_matches'};
             $rating = (int) round((float) ($stat->{$type.'_rating'} ?? $stat->current_rating ?? $rules['initial']));

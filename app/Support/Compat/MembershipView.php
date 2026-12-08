@@ -120,6 +120,7 @@ class MembershipView
                 'avatar_url' => Contract::avatarUrl($member->user?->avatar),
                 'avatar_style' => $profile?->avatar_style,
                 'avatar_frame' => $profile?->avatar_frame,
+                'is_organizer' => $member->user?->isOrganizer() ?? false,
             ],
             'requested_at' => ($member->requested_at ?? $member->joined_at ?? $member->created_at ?? now())
                 ->toIso8601String(),

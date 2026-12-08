@@ -1,10 +1,13 @@
 <?php
 
+use App\Models\Club;
+use App\Models\ClubMember;
 use App\Models\PlayerProfile;
 use App\Models\Role;
 use App\Models\Tenant;
 use App\Models\TenantUser;
 use App\Models\User;
+use App\Support\Compat\MePayload;
 use Database\Seeders\PlatformAdminSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -295,4 +298,92 @@ test('database backups are strictly sysadmin-only and removed from admin', funct
     foreach (['player', 'owner', 'staff', 'organizer', 'admin'] as $role) {
         $this->actingAs($this->actors[$role])->getJson('/api/v1/sysadmin/database-backups')->assertForbidden();
     }
+});
+
+test('organizer clubs endpoint is strictly organizer-only and player clubs stays player-only', function (): void {
+    $club = Club::create([
+        'tenant_id' => $this->tenant->id,
+        'creator_id' => $this->organizer->id,
+        'name' => 'Metro Dinkers',
+        'slug' => 'metro-dinkers',
+        'privacy' => 'public',
+        'status' => 'active',
+        'max_members' => 100,
+    ]);
+
+    ClubMember::create([
+        'club_id' => $club->id,
+        'user_id' => $this->organizer->id,
+        'role' => 'owner',
+        'status' => 'active',
+        'joined_at' => now(),
+    ]);
+
+    // Organizer reads their managed clubs via /api/v1/organizer/clubs
+    $this->actingAs($this->organizer)
+        ->getJson('/api/v1/organizer/clubs')
+        ->assertOk()
+        ->assertJsonPath('data.0.club.name', 'Metro Dinkers')
+        ->assertJsonPath('data.0.can_manage', true)
+        ->assertJsonPath('data.0.can_host', true);
+
+    // Organizer cannot call /api/v1/player/clubs
+    $this->actingAs($this->organizer)
+        ->getJson('/api/v1/player/clubs')
+        ->assertForbidden();
+
+    // Non-organizers cannot call /api/v1/organizer/clubs
+    foreach (['player', 'owner', 'staff', 'admin', 'sysadmin'] as $denied) {
+        $this->actingAs($this->actors[$denied])
+            ->getJson('/api/v1/organizer/clubs')
+            ->assertForbidden();
+    }
+});
+
+test('staff sub-roles enforce detailed responsibilities across manager, frontdesk, and scorer', function (): void {
+    $clubId = $this->tenant->id;
+    $date = now()->toDateString();
+
+    // Create manager and scorer staff members (frontdesk is $this->staff)
+    $managerRes = $this->actingAs($this->owner)->postJson("/api/v1/clubs/{$clubId}/staff", [
+        'name' => 'Manager Role User',
+        'email' => 'manager.role@courtflex.test',
+        'password' => 'Password123!',
+        'staff_role' => 'manager',
+    ])->assertCreated();
+
+    $scorerRes = $this->actingAs($this->owner)->postJson("/api/v1/clubs/{$clubId}/staff", [
+        'name' => 'Scorer Role User',
+        'email' => 'scorer.role@courtflex.test',
+        'password' => 'Password123!',
+        'staff_role' => 'scorer',
+    ])->assertCreated();
+
+    $manager = User::where('email', 'manager.role@courtflex.test')->firstOrFail();
+    $scorer = User::where('email', 'scorer.role@courtflex.test')->firstOrFail();
+
+    // MePayload emits exact per-sub-role permissions
+    $managerPerms = MePayload::for($manager)['memberships'][0]['permissions'];
+    $frontdeskPerms = MePayload::for($this->staff)['memberships'][0]['permissions'];
+    $scorerPerms = MePayload::for($scorer)['memberships'][0]['permissions'];
+
+    expect($managerPerms)->toContain('viewClubReports', 'manageCourts', 'manageOpenPlay')
+        ->not->toContain('manageClubStaff', 'updateClub', 'manageClubSubscription')
+        ->and($frontdeskPerms)->toContain('createWalkInBooking', 'recordOnsitePayment', 'checkInOpenPlay')
+        ->not->toContain('viewClubReports', 'manageCourts', 'manageOpenPlay')
+        ->and($scorerPerms)->toContain('viewBookings', 'checkInOpenPlay')
+        ->not->toContain('createWalkInBooking', 'recordOnsitePayment', 'viewClubReports');
+
+    // Reports: owner & manager allowed; frontdesk & scorer denied
+    $this->actingAs($this->owner)->getJson("/api/v1/clubs/{$clubId}/reports/daily?date={$date}")->assertOk();
+    $this->actingAs($manager)->getJson("/api/v1/clubs/{$clubId}/reports/daily?date={$date}")->assertOk();
+    $this->actingAs($this->staff)->getJson("/api/v1/clubs/{$clubId}/reports/daily?date={$date}")->assertForbidden();
+    $this->actingAs($scorer)->getJson("/api/v1/clubs/{$clubId}/reports/daily?date={$date}")->assertForbidden();
+
+    // Owner-only settings & staff management stay blocked for manager
+    $this->actingAs($manager)->patchJson("/api/v1/clubs/{$clubId}", ['name' => 'Hijacked'])->assertForbidden();
+    $this->actingAs($manager)->getJson("/api/v1/clubs/{$clubId}/staff")->assertForbidden();
+
+    // Walk-in booking desk mutation blocked for scorer
+    $this->actingAs($scorer)->postJson("/api/v1/clubs/{$clubId}/bookings/walk-in", [])->assertForbidden();
 });

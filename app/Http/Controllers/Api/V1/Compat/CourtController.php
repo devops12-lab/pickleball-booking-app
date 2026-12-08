@@ -43,7 +43,7 @@ class CourtController extends Controller
 
     public function store(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -92,7 +92,7 @@ class CourtController extends Controller
      */
     public function addImages(Request $request, Tenant $club, Court $court): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -145,7 +145,7 @@ class CourtController extends Controller
      */
     public function deleteImage(Tenant $club, Court $court, CourtImage $image): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -174,7 +174,7 @@ class CourtController extends Controller
      */
     public function reorderImages(Request $request, Tenant $club, Court $court): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -217,7 +217,7 @@ class CourtController extends Controller
 
     public function update(Request $request, Tenant $club, Court $court): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -259,7 +259,7 @@ class CourtController extends Controller
 
     public function updateHours(Request $request, Tenant $club, Court $court): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -296,7 +296,7 @@ class CourtController extends Controller
 
     public function updatePriceRules(Request $request, Tenant $club, Court $court): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 

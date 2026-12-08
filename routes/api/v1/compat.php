@@ -212,6 +212,7 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
     // Organizer-Only Compat Routes (role:organizer)
     // ----------------------------------------------------------------
     Route::middleware('role:organizer')->group(function (): void {
+        Route::get('/organizer/clubs', [PlayerClubController::class, 'organizerIndex'])->name('compat.organizer.clubs');
         Route::get('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'index'])->name('compat.organizer.payment_methods.index');
         Route::post('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'store'])->name('compat.organizer.payment_methods.store');
         Route::patch('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'update'])->name('compat.organizer.payment_methods.update');

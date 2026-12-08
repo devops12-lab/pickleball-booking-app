@@ -41,20 +41,59 @@ class MePayload
     ];
 
     /**
-     * Front desk and court staff: run the day, but not the venue's money or people.
+     * Venue manager: runs daily operations, courts, schedules, open play,
+     * tournaments, and financial reports — but not venue settings, staff, or billing.
      *
      * @var list<string>
      */
-    public const STAFF_PERMISSIONS = [
+    public const MANAGER_PERMISSIONS = [
+        'viewClub',
+        'manageCourts',
+        'manageCourtSchedules',
+        'viewBookings',
+        'createWalkInBooking',
+        'recordOnsitePayment',
+        'adjustOnsitePayment',
+        'cancelBooking',
+        'manageOpenPlay',
+        'approvePlayerOpenPlay',
+        'checkInOpenPlay',
+        'viewClubReports',
+    ];
+
+    /**
+     * Front desk staff: bookings, walk-ins, onsite payments, receipt reviews,
+     * cancellations, and open-play check-in / player approvals.
+     *
+     * @var list<string>
+     */
+    public const FRONTDESK_PERMISSIONS = [
         'viewClub',
         'viewBookings',
         'createWalkInBooking',
         'recordOnsitePayment',
         'cancelBooking',
-        'manageOpenPlay',
         'approvePlayerOpenPlay',
         'checkInOpenPlay',
     ];
+
+    /**
+     * Court scorer: live match scoring, viewing bookings/matches, and check-in.
+     *
+     * @var list<string>
+     */
+    public const SCORER_PERMISSIONS = [
+        'viewClub',
+        'viewBookings',
+        'checkInOpenPlay',
+    ];
+
+    /**
+     * Backward-compatible alias for default frontdesk staff permissions.
+     *
+     * @var list<string>
+     */
+    public const STAFF_PERMISSIONS = self::FRONTDESK_PERMISSIONS;
 
     /** Owner or admin of an active community club. */
     private static function runsAClub(User $user): bool
@@ -98,7 +137,6 @@ class MePayload
             ->map(function (TenantUser $row): ?array {
                 $roleKey = match ($row->role->name) {
                     'owner' => 'owner',
-                    'organizer' => 'organizer',
                     'staff' => 'staff',
                     default => null,
                 };
@@ -107,15 +145,24 @@ class MePayload
                     return null;
                 }
 
+                $staffRole = $roleKey === 'staff' ? ($row->staff_role ?: 'frontdesk') : null;
+
+                $permissions = match ($roleKey) {
+                    'owner' => self::OWNER_PERMISSIONS,
+                    'staff' => match ($staffRole) {
+                        'manager' => self::MANAGER_PERMISSIONS,
+                        'scorer' => self::SCORER_PERMISSIONS,
+                        default => self::FRONTDESK_PERMISSIONS,
+                    },
+                };
+
                 return [
                     'club_id' => (string) $row->tenant_id,
                     'club_slug' => $row->tenant->slug,
                     'club_name' => $row->tenant->name,
                     'role_key' => $roleKey,
-                    'staff_role' => $roleKey === 'staff' ? ($row->staff_role ?: 'frontdesk') : null,
-                    'permissions' => $roleKey === 'staff'
-                        ? self::STAFF_PERMISSIONS
-                        : self::OWNER_PERMISSIONS,
+                    'staff_role' => $staffRole,
+                    'permissions' => $permissions,
                 ];
             })
             ->filter()

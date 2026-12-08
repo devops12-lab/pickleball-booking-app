@@ -25,10 +25,49 @@ trait AuthorizesClub
     }
 
     /**
+     * Allow the venue owner or a staff member with staff_role = 'manager'.
+     */
+    protected function denyUnlessOwnerOrManager(Tenant $club): ?JsonResponse
+    {
+        return $this->denyUnlessVenueAccess(
+            $club,
+            allowedRoles: ['owner', 'staff'],
+            allowedStaffRoles: ['manager'],
+            forbiddenMessage: 'Only the venue owner or manager can perform this action.'
+        );
+    }
+
+    /**
+     * Allow the venue owner, manager, or frontdesk staff (blocks scorer from desk mutations).
+     */
+    protected function denyUnlessFrontdeskOrAbove(Tenant $club): ?JsonResponse
+    {
+        return $this->denyUnlessVenueAccess(
+            $club,
+            allowedRoles: ['owner', 'staff'],
+            allowedStaffRoles: ['manager', 'frontdesk'],
+            forbiddenMessage: 'Only the venue owner, manager, or front desk staff can perform this action.'
+        );
+    }
+
+    /**
      * @param  list<string>  $allowedRoles
      */
     protected function denyUnlessVenueRoles(Tenant $club, array $allowedRoles, string $forbiddenMessage): ?JsonResponse
     {
+        return $this->denyUnlessVenueAccess($club, $allowedRoles, null, $forbiddenMessage);
+    }
+
+    /**
+     * @param  list<string>  $allowedRoles
+     * @param  list<string>|null  $allowedStaffRoles
+     */
+    protected function denyUnlessVenueAccess(
+        Tenant $club,
+        array $allowedRoles,
+        ?array $allowedStaffRoles,
+        string $forbiddenMessage,
+    ): ?JsonResponse {
         $user = request()->user();
 
         if (! $user) {
@@ -53,14 +92,28 @@ trait AuthorizesClub
             }
         }
 
-        $isAuthorized = TenantUser::query()
+        $query = TenantUser::query()
             ->where('tenant_id', $club->id)
             ->where('user_id', $user->id)
             ->where('status', 'active')
-            ->whereHas('role', fn ($query) => $query->whereIn('name', $allowedRoles))
-            ->exists();
+            ->whereHas('role', fn ($q) => $q->whereIn('name', $allowedRoles));
 
-        if (! $isAuthorized) {
+        if ($allowedStaffRoles !== null) {
+            $query->where(function ($q) use ($allowedStaffRoles): void {
+                $q->whereHas('role', fn ($r) => $r->where('name', 'owner'))
+                    ->orWhere(function ($staffQuery) use ($allowedStaffRoles): void {
+                        $staffQuery->whereHas('role', fn ($r) => $r->where('name', 'staff'))
+                            ->where(function ($sub) use ($allowedStaffRoles): void {
+                                $sub->whereIn('staff_role', $allowedStaffRoles);
+                                if (in_array('frontdesk', $allowedStaffRoles, true)) {
+                                    $sub->orWhereNull('staff_role');
+                                }
+                            });
+                    });
+            });
+        }
+
+        if (! $query->exists()) {
             return $this->errorResponse(
                 $forbiddenMessage,
                 code: Response::HTTP_FORBIDDEN

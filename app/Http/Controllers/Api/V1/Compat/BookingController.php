@@ -54,7 +54,7 @@ class BookingController extends Controller
 
     public function walkIn(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($club)) {
             return $denied;
         }
 
@@ -140,7 +140,7 @@ class BookingController extends Controller
 
     public function recordPayment(Request $request, Tenant $club, Booking $booking): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($club)) {
             return $denied;
         }
 
@@ -178,7 +178,7 @@ class BookingController extends Controller
 
     public function adjustPayment(Request $request, Tenant $club, Booking $booking, Payment $payment): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 
@@ -262,7 +262,7 @@ class BookingController extends Controller
 
     public function reviewReceipt(Request $request, Tenant $club, Booking $booking, string $action): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($club)) {
             return $denied;
         }
 
@@ -372,7 +372,7 @@ class BookingController extends Controller
 
     public function payAtCourt(Tenant $club, Booking $booking): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($club)) {
             return $denied;
         }
 
@@ -390,7 +390,7 @@ class BookingController extends Controller
 
     public function cancel(Request $request, Tenant $club, Booking $booking): JsonResponse
     {
-        if ($denied = $this->denyUnlessMember($club)) {
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($club)) {
             return $denied;
         }
 

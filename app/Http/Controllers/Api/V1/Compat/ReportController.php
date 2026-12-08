@@ -23,7 +23,7 @@ class ReportController extends Controller
 
     public function show(Request $request, Tenant $club): JsonResponse
     {
-        if ($denied = $this->denyUnlessOwner($club)) {
+        if ($denied = $this->denyUnlessOwnerOrManager($club)) {
             return $denied;
         }
 

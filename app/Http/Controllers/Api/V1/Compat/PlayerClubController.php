@@ -53,4 +53,39 @@ class PlayerClubController extends Controller
 
         return $this->successResponse(data: $clubs);
     }
+
+    /**
+     * `GET /organizer/clubs` — clubs the authenticated organizer owns or administers.
+     */
+    public function organizerIndex(Request $request): JsonResponse
+    {
+        $userId = (int) $request->user()->id;
+
+        $memberships = ClubMember::query()
+            ->with(['club.homeVenue', 'plan', 'payments'])
+            ->where('user_id', $userId)
+            ->where('status', '!=', 'banned')
+            ->get();
+
+        $clubs = $memberships
+            ->filter(function (ClubMember $membership) use ($userId): bool {
+                return $membership->club !== null
+                    && CommunityView::canManageCommunity($membership->club, $userId);
+            })
+            ->map(function (ClubMember $membership): array {
+                $club = $membership->club;
+
+                return [
+                    'club' => CommunityView::communityListing($club),
+                    'membership' => CommunityView::memberSummary($membership),
+                    'can_manage' => true,
+                    'can_host' => $membership->status === 'active'
+                        && ($club->status ?: 'active') === 'active',
+                ];
+            })
+            ->values()
+            ->all();
+
+        return $this->successResponse(data: $clubs);
+    }
 }

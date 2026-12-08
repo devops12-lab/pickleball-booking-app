@@ -81,8 +81,9 @@ class AdvertisementView
             return $path;
         }
 
-        // A pasted link may already be the public storage path; don't prefix it twice.
-        if (str_starts_with($path, '/storage/')) {
+        // Root-relative URLs (such as /storage/... or /admin/samples/ads/...) are already
+        // servable from the app origin; never prefix them with /storage/ a second time.
+        if (str_starts_with($path, '/') && ! str_starts_with($path, '//')) {
             return $path;
         }
 

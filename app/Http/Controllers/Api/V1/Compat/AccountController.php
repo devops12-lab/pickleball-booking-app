@@ -34,6 +34,10 @@ class AccountController extends Controller
         $name = trim((string) $request->input('name', ''));
         $phoneInput = $request->input('phone');
         $phone = is_string($phoneInput) ? trim($phoneInput) : '';
+        $isPlatformAdmin = $user->isAdmin() || $user->isSysadmin();
+        $hasGender = ! $isPlatformAdmin && $request->exists('gender');
+        $genderInput = $request->input('gender');
+        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
 
         $errors = [];
 
@@ -47,6 +51,10 @@ class AccountController extends Controller
             $errors['phone'][] = 'Use digits only, like 0917 123 4567.';
         }
 
+        if ($hasGender && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        }
+
         if ($errors !== []) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',
@@ -57,6 +65,9 @@ class AccountController extends Controller
 
         $user->name = $name;
         $user->phone = $phone === '' ? null : $phone;
+        if ($hasGender) {
+            $user->gender = $gender === '' ? null : $gender;
+        }
         $user->save();
 
         return $this->successResponse(

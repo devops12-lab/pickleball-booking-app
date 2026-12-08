@@ -159,10 +159,11 @@ class Contract
     public static function avatarFields(?User $user): array
     {
         $profile = $user?->playerProfile;
+        $isPlatformAdmin = $user !== null && ($user->isAdmin() || $user->isSysadmin());
 
         return [
             'avatar_url' => self::avatarUrl($user?->avatar),
-            'avatar_style' => $profile?->avatar_style,
+            'avatar_style' => $profile?->avatar_style ?: ($isPlatformAdmin ? null : $user?->gender),
             'avatar_frame' => $profile?->avatar_frame,
         ];
     }

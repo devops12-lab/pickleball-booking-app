@@ -30,6 +30,7 @@ class User extends Authenticatable
         'name',
         'email',
         'phone',
+        'gender',
         'password',
         'auth_provider',
         'google_id',
@@ -49,6 +50,7 @@ class User extends Authenticatable
      */
     protected $attributes = [
         'phone' => null,
+        'gender' => null,
         'avatar' => null,
         'auth_provider' => self::AUTH_PROVIDER_PASSWORD,
         'google_id' => null,

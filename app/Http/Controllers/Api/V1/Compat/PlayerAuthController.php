@@ -53,10 +53,16 @@ class PlayerAuthController extends Controller
         $name = trim((string) $request->input('name', ''));
         $email = Str::lower(trim((string) $request->input('email', '')));
         $phone = preg_replace('/[\s-]/', '', (string) $request->input('phone', ''));
+        $genderInput = $request->input('gender');
+        $gender = is_string($genderInput) ? Str::lower(trim($genderInput)) : '';
         $password = (string) $request->input('password', '');
         $confirmation = (string) $request->input('password_confirmation', '');
 
         $errors = [];
+
+        if ($gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        }
 
         if (mb_strlen($name) < 2) {
             $errors['name'][] = 'Enter your name as other players should see it.';
@@ -94,6 +100,7 @@ class PlayerAuthController extends Controller
             'name' => $name,
             'email' => $email,
             'phone' => $normalizedPhone,
+            'gender' => $gender === '' ? null : $gender,
             'password' => $password,
         ]);
 
@@ -146,10 +153,16 @@ class PlayerAuthController extends Controller
         $name = trim((string) $request->input('name', ''));
         $email = Str::lower(trim((string) $request->input('email', '')));
         $phone = preg_replace('/[\s-]/', '', (string) $request->input('phone', ''));
+        $genderInput = $request->input('gender');
+        $gender = is_string($genderInput) ? Str::lower(trim($genderInput)) : '';
         $password = (string) $request->input('password', '');
         $confirmation = (string) $request->input('password_confirmation', '');
 
         $errors = [];
+
+        if ($gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        }
 
         if (mb_strlen($name) < 2) {
             $errors['name'][] = 'Enter your name as other players should see it.';
@@ -188,6 +201,7 @@ class PlayerAuthController extends Controller
             'name' => $name,
             'email' => $email,
             'phone' => $normalizedPhone,
+            'gender' => $gender === '' ? null : $gender,
             'password' => Crypt::encryptString($password),
             'verification_required' => $verificationRequired,
             'verified' => ! $verificationRequired,
@@ -374,6 +388,7 @@ class PlayerAuthController extends Controller
             'name' => $pending['name'],
             'email' => $pending['email'],
             'phone' => $pending['phone'],
+            'gender' => $pending['gender'] ?? null,
             'password' => $password,
         ]);
 

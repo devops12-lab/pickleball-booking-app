@@ -57,6 +57,11 @@ class PlayerProfileController extends Controller
         $hasAvatarStyle = $request->exists('avatar_style');
         $avatarFrame = $request->input('avatar_frame');
         $hasAvatarFrame = $request->exists('avatar_frame');
+        $user = $request->user();
+        $isPlatformAdmin = $user !== null && ($user->isAdmin() || $user->isSysadmin());
+        $hasGender = ! $isPlatformAdmin && $request->exists('gender');
+        $genderInput = $request->input('gender');
+        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
         $formats = $request->input('play_formats');
         $times = $request->input('preferred_times', []);
 
@@ -90,6 +95,10 @@ class PlayerProfileController extends Controller
             $errors['avatar_frame'][] = 'Choose one of the available avatar frames.';
         }
 
+        if ($hasGender && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        }
+
         if ($errors !== []) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',
@@ -119,6 +128,11 @@ class PlayerProfileController extends Controller
             ['user_id' => $request->user()->id],
             $attributes,
         );
+
+        if ($hasGender && $user !== null) {
+            $user->gender = $gender === '' ? null : $gender;
+            $user->save();
+        }
 
         return $this->successResponse(data: $this->payload($profile->refresh()));
     }
@@ -171,11 +185,14 @@ class PlayerProfileController extends Controller
     private function payload(PlayerProfile $profile): array
     {
         $profile->loadMissing('user');
+        $user = $profile->user;
+        $isPlatformAdmin = $user !== null && ($user->isAdmin() || $user->isSysadmin());
 
         return [
             'user_id' => (string) $profile->user_id,
             'display_name' => $profile->display_name,
-            'avatar_url' => \App\Support\Compat\Contract::avatarUrl($profile->user?->avatar),
+            'gender' => $isPlatformAdmin ? null : $user?->gender,
+            'avatar_url' => \App\Support\Compat\Contract::avatarUrl($user?->avatar),
             'avatar_style' => $profile->avatar_style,
             'avatar_frame' => $profile->avatar_frame,
             'skill_level' => $profile->skill_level,

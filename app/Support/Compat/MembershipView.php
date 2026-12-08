@@ -118,7 +118,7 @@ class MembershipView
                 'home_city' => $chain === null ? null : $chain['city']->name,
                 'skill_level' => (string) ($profile?->skill_level ?: 'intermediate'),
                 'avatar_url' => Contract::avatarUrl($member->user?->avatar),
-                'avatar_style' => $profile?->avatar_style,
+                'avatar_style' => $profile?->avatar_style ?: $member->user?->gender,
                 'avatar_frame' => $profile?->avatar_frame,
                 'is_organizer' => $member->user?->isOrganizer() ?? false,
             ],

@@ -107,11 +107,17 @@ class AdminUserController extends Controller
         $name = trim((string) $request->input('name', ''));
         $email = mb_strtolower(trim((string) $request->input('email', '')));
         $phone = trim((string) $request->input('phone', ''));
+        $genderInput = $request->input('gender');
+        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
         $password = (string) $request->input('password', '');
         $role = strtolower(trim((string) $request->input('role', '')));
         $venueId = filter_var($request->input('venue_id'), FILTER_VALIDATE_INT) ?: null;
 
         $errors = [];
+
+        if ($role !== 'admin' && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        }
 
         if (mb_strlen($name) < 2) {
             $errors['name'][] = 'Enter their full name.';
@@ -153,11 +159,12 @@ class AdminUserController extends Controller
             return $this->validationError($errors);
         }
 
-        $user = DB::transaction(function () use ($name, $email, $phone, $password, $role, $venue): User {
+        $user = DB::transaction(function () use ($name, $email, $phone, $gender, $password, $role, $venue): User {
             $user = User::create([
                 'name' => $name,
                 'email' => $email,
                 'phone' => $phone !== '' ? $phone : null,
+                'gender' => ($role !== 'admin' && $gender !== '') ? $gender : null,
                 'password' => Hash::make($password),
                 'account_status' => 'active',
                 // A Super Admin created the account, so the address is trusted.
@@ -256,8 +263,16 @@ class AdminUserController extends Controller
         $phone = trim((string) $request->input('phone', (string) $user->phone));
         $hasRole = $request->has('role') && trim((string) $request->input('role', '')) !== '';
         $role = $hasRole ? strtolower(trim((string) $request->input('role', ''))) : null;
+        $isTargetPlatformAdmin = $role === 'admin' || ($role === null && ($user->isAdmin() || $user->isSysadmin())) || $user->isSysadmin();
+        $hasGender = ! $isTargetPlatformAdmin && $request->exists('gender');
+        $genderInput = $request->input('gender');
+        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
         $venueId = filter_var($request->input('venue_id'), FILTER_VALIDATE_INT) ?: null;
         $errors = [];
+
+        if ($hasGender && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        }
 
         if (mb_strlen($name) < 2) {
             $errors['name'][] = 'Enter their full name.';
@@ -299,12 +314,18 @@ class AdminUserController extends Controller
             return $this->validationError($errors);
         }
 
-        DB::transaction(function () use ($user, $name, $email, $phone, $role, $venue): void {
+        DB::transaction(function () use ($user, $name, $email, $phone, $role, $venue, $isTargetPlatformAdmin, $hasGender, $gender): void {
             $updates = [
                 'name' => $name,
                 'email' => $email,
                 'phone' => $phone !== '' ? $phone : null,
             ];
+
+            if ($isTargetPlatformAdmin) {
+                $updates['gender'] = null;
+            } elseif ($hasGender) {
+                $updates['gender'] = $gender === '' ? null : $gender;
+            }
 
             if ($role !== null) {
                 // Deactivate prior tenant roles before applying the new role.

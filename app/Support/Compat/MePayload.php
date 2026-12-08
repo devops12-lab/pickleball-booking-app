@@ -178,6 +178,7 @@ class MePayload
             'name' => $user->name,
             'email' => $user->email,
             'phone' => $user->phone,
+            'gender' => ($isAdmin || $isSysadmin) ? null : $user->gender,
             'avatar_url' => Contract::avatarUrl($user->avatar),
             'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'global_roles' => $globalRoles,

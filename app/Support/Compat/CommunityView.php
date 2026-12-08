@@ -157,7 +157,7 @@ class CommunityView
      */
     public static function communityProfile(Club $club, ?int $viewerId): array
     {
-        $club->loadMissing('membershipPlans');
+        $club->loadMissing(['membershipPlans', 'creator.playerProfile']);
 
         $membership = $viewerId === null ? null : ClubMember::query()
             ->with(['plan', 'payments'])
@@ -167,6 +167,20 @@ class CommunityView
 
         $role = $membership === null ? null : self::memberRole((string) $membership->role);
         $status = $membership === null ? null : MembershipView::status($membership);
+        $canManage = self::canManageCommunity($club, $viewerId);
+        $canViewOrganizer = $canManage || self::isActiveCommunityMember($club, $viewerId);
+        $creator = $club->creator;
+        $organizer = ($canViewOrganizer && $creator !== null && $creator->account_status !== 'deleted')
+            ? [
+                'id' => (string) $creator->id,
+                'name' => (string) $creator->name,
+                'avatar_url' => Contract::avatarUrl($creator->avatar),
+                'avatar_style' => $creator->playerProfile?->avatar_style,
+                'avatar_frame' => $creator->playerProfile?->avatar_frame,
+                'contact_email' => (string) ($club->contact_email ?: $creator->email ?: ''),
+                'contact_phone' => (string) ($club->contact_phone ?: $creator->phone ?: ''),
+            ]
+            : null;
 
         return self::communityListing($club) + [
             'description' => (string) ($club->description ?? ''),
@@ -184,10 +198,11 @@ class CommunityView
                 ->all(),
             'waiver' => (string) ($club->waiver ?? ''),
             'payment_options' => self::paymentOptions($club),
+            'organizer' => $organizer,
             'me' => [
                 'membership' => $membership === null ? null : self::memberSummary($membership),
                 'role' => $status === 'active' ? $role : null,
-                'can_manage' => self::canManageCommunity($club, $viewerId),
+                'can_manage' => $canManage,
             ],
             'stats' => self::stats(
                 OpenPlaySession::query()

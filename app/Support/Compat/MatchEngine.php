@@ -388,11 +388,13 @@ class MatchEngine
      */
     public static function stats(int $userId, int $viewerId): ?array
     {
-        $profile = PlayerProfile::query()->with('user')->where('user_id', $userId)->first();
+        $user = User::query()->with('playerProfile')->find($userId);
 
-        if ($profile === null || $profile->user === null) {
+        if ($user === null || $user->account_status === 'deleted') {
             return null;
         }
+
+        $profile = $user->playerProfile;
 
         $rules = RatingRules::current();
         $stat = PlayerStatistic::query()->firstOrCreate(
@@ -417,7 +419,7 @@ class MatchEngine
                 ->where('side', (int) $match->winner_side)
                 ->contains(fn (MatchPlayer $player): bool => (int) $player->user_id === $userId);
 
-        $chain = GeoLocation::chain($profile->barangay_id);
+        $chain = $profile === null ? null : GeoLocation::chain($profile->barangay_id);
         $ratingSummary = function (string $type) use ($stat, $rules): array {
             $games = (int) $stat->{$type.'_matches'};
             $rating = (int) round((float) ($stat->{$type.'_rating'} ?? $stat->current_rating ?? $rules['initial']));
@@ -467,12 +469,13 @@ class MatchEngine
         return [
             'player' => [
                 'id' => (string) $userId,
-                'name' => (string) ($profile->display_name ?: $profile->user->name),
+                'name' => (string) ($profile?->display_name ?: $user->name),
                 'home_city' => $chain === null ? null : $chain['city']->name,
-                'skill' => (string) ($profile->skill_level ?: 'intermediate'),
-                'avatar_url' => Contract::avatarUrl($profile->user->avatar),
-                'avatar_style' => $profile->avatar_style,
-                'avatar_frame' => $profile->avatar_frame,
+                'skill' => (string) ($profile?->skill_level ?: 'intermediate'),
+                'avatar_url' => Contract::avatarUrl($user->avatar),
+                'avatar_style' => $profile?->avatar_style,
+                'avatar_frame' => $profile?->avatar_frame,
+                'is_organizer' => $user->isOrganizer(),
             ],
             'ratings' => [
                 'singles' => $ratingSummary('singles'),

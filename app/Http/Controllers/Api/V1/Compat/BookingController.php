@@ -52,6 +52,27 @@ class BookingController extends Controller
         return $this->successResponse(data: Contract::bookingDetail($booking->refresh()));
     }
 
+    public function lookup(Request $request, Tenant $club): JsonResponse
+    {
+        if ($denied = $this->denyUnlessMember($club)) {
+            return $denied;
+        }
+
+        $data = $request->validate(['code' => ['required', 'string', 'max:20']]);
+
+        $booking = Booking::where('tenant_id', $club->id)
+            ->where('booking_reference', strtoupper(trim($data['code'])))
+            ->first();
+
+        if (! $booking) {
+            return $this->errorResponse('No booking found with that code.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $this->holds->cancelExpired();
+
+        return $this->successResponse(data: Contract::bookingDetail($booking->refresh()));
+    }
+
     public function walkIn(Request $request, Tenant $club): JsonResponse
     {
         if ($denied = $this->denyUnlessFrontdeskOrAbove($club)) {

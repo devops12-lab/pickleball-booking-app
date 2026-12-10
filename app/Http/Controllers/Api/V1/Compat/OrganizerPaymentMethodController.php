@@ -37,6 +37,10 @@ class OrganizerPaymentMethodController extends Controller
 
     public function store(Request $request): JsonResponse
     {
+        if (! $request->hasFile('qr_image')) {
+            $request->request->remove('qr_image');
+        }
+
         $data = $this->validated($request);
 
         $method = new OrganizerPaymentMethod([
@@ -69,6 +73,10 @@ class OrganizerPaymentMethodController extends Controller
     {
         if ((int) $paymentMethod->user_id !== (int) $request->user()->id) {
             return $this->errorResponse('Payment method not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if (! $request->hasFile('qr_image')) {
+            $request->request->remove('qr_image');
         }
 
         $data = $this->validated($request, partial: true);

@@ -18,6 +18,8 @@ class BookingReceipt extends Model
         'booking_id',
         'image_url',
         'reference_number',
+        'receipt_text',
+        'inspection',
         'status',
         'rejection_reason',
         'reviewed_by',
@@ -30,6 +32,7 @@ class BookingReceipt extends Model
     protected function casts(): array
     {
         return [
+            'inspection' => 'array',
             'reviewed_at' => 'datetime',
         ];
     }

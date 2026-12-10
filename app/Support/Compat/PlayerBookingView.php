@@ -139,7 +139,7 @@ class PlayerBookingView
             'payment_status' => $base['payment_status'],
             'starts_at' => $booking->starts_at->toIso8601String(),
             'ends_at' => $booking->ends_at->toIso8601String(),
-            'duration_minutes' => (int) $booking->starts_at->diffInMinutes($booking->ends_at),
+            'duration_minutes' => (int) (($booking->ends_at->getTimestamp() - $booking->starts_at->getTimestamp()) / 60),
             'total' => $base['total'],
             'amount_paid' => $base['amount_paid'],
             'balance_due' => $base['balance_due'],

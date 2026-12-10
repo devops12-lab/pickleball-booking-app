@@ -89,6 +89,12 @@ Route::post('/owner-signup/code', [OwnerSignupController::class, 'code'])
 Route::post('/owner-signup/verify', [OwnerSignupController::class, 'verify'])
     ->middleware('throttle:email-verification')
     ->name('compat.owner_signup.verify');
+Route::post('/owner-signup/google/code', [OwnerSignupController::class, 'googleOwnerCode'])
+    ->middleware('throttle:register')
+    ->name('compat.owner_signup.google_code');
+Route::post('/owner-signup/google/verify', [OwnerSignupController::class, 'googleOwnerVerify'])
+    ->middleware('throttle:email-verification')
+    ->name('compat.owner_signup.google_verify');
 Route::post('/owner-signup', [OwnerSignupController::class, 'store'])
     ->middleware('throttle:resource-creation')
     ->name('compat.owner_signup.store');
@@ -123,6 +129,7 @@ Route::get('/open-play', [OpenPlayController::class, 'index'])->name('compat.ope
 Route::get('/open-play/{session}', [OpenPlayController::class, 'show'])->name('compat.open_play.show');
 Route::get('/rankings', [RankingController::class, 'index'])->name('compat.rankings.index');
 Route::get('/rankings/areas', [RankingController::class, 'areas'])->name('compat.rankings.areas');
+Route::get('/geo/reverse', [GeoController::class, 'reverse'])->name('compat.geo.reverse');
 Route::get('/geo/{level}', [GeoController::class, 'index'])->name('compat.geo.index');
 Route::get('/discovery/amenities', [DiscoveryController::class, 'amenities'])->name('compat.discovery.amenities');
 Route::get('/discovery/courts', [DiscoveryController::class, 'courts'])->name('compat.discovery.courts');
@@ -338,6 +345,7 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
 
         Route::get('/receipts', [BookingController::class, 'receipts'])->name('compat.bookings.receipts');
         Route::post('/bookings/walk-in', [BookingController::class, 'walkIn'])->name('compat.bookings.walk_in');
+        Route::get('/bookings/lookup', [BookingController::class, 'lookup'])->name('compat.bookings.lookup');
         Route::get('/bookings/{booking}', [BookingController::class, 'show'])->name('compat.clubs.bookings.show');
         Route::post('/bookings/{booking}/payments', [BookingController::class, 'recordPayment'])->name('compat.bookings.payments');
         Route::post('/bookings/{booking}/payments/{payment}/adjustments', [BookingController::class, 'adjustPayment'])->name('compat.bookings.payment_adjustments');

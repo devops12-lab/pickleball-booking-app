@@ -345,7 +345,7 @@ class CourtController extends Controller
 
         $validated = $request->validate([
             'date' => ['required', 'date_format:Y-m-d'],
-            'duration_minutes' => ['nullable', 'integer', 'between:15,240'],
+            'duration_minutes' => ['nullable', 'integer', 'between:15,300'],
         ]);
 
         $minutes = (int) ($validated['duration_minutes'] ?? 60);

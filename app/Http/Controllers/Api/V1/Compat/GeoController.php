@@ -35,6 +35,28 @@ class GeoController extends Controller
         'barangays' => 'barangay',
     ];
 
+    public function reverse(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'lat' => ['required', 'numeric', 'between:4.5,21.5'],
+            'lng' => ['required', 'numeric', 'between:116,127'],
+        ]);
+
+        $chain = GeoLocation::nearest((float) $data['lat'], (float) $data['lng']);
+
+        if ($chain === null) {
+            return $this->errorResponse('No nearby barangay found.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        return $this->successResponse(data: array_map(fn (GeoLocation $node): array => [
+            'id' => (string) $node->id,
+            'code' => (string) $node->code,
+            'name' => (string) $node->name,
+            'lat' => $node->lat,
+            'lng' => $node->lng,
+        ], $chain));
+    }
+
     public function index(Request $request, string $level): JsonResponse
     {
         if (! isset(self::PARENTS[$level])) {

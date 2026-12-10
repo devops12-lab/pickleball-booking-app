@@ -14,7 +14,12 @@
       "Bash(xargs grep:*)",
       "Bash(npm run:*)",
       "Bash(find:*)",
-      "Bash(grep -v \"^$\")"
+      "Bash(grep -v \"^$\")",
+      "Read(//c/Users/ec.40021031/Documents/edscodes/myprojects/CourtFlex/**)",
+      "Bash(pnpm --filter player build)",
+      "Bash(pnpm --filter portal build)",
+      "mcp__laravel-boost__read-log-entries",
+      "mcp__laravel-boost__database-query"
     ]
   },
   "enableAllProjectMcpServers": true,

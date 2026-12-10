@@ -22,6 +22,11 @@ class User extends Authenticatable
     public const AUTH_PROVIDER_GOOGLE = 'google';
 
     /**
+     * A Google venue-owner signup that has not submitted its venue yet.
+     */
+    public const SIGNUP_INTENT_OWNER = 'owner';
+
+    /**
      * The attributes that are mass assignable.
      *
      * @var list<string>
@@ -33,6 +38,7 @@ class User extends Authenticatable
         'gender',
         'password',
         'auth_provider',
+        'signup_intent',
         'google_id',
         'avatar',
         'account_status',
@@ -53,6 +59,7 @@ class User extends Authenticatable
         'gender' => null,
         'avatar' => null,
         'auth_provider' => self::AUTH_PROVIDER_PASSWORD,
+        'signup_intent' => null,
         'google_id' => null,
         'email_verified_at' => null,
         'account_status' => 'active',
@@ -276,12 +283,22 @@ class User extends Authenticatable
     }
 
     /**
+     * A Google venue-owner signup that has not submitted its venue yet. Until the
+     * venue is submitted there is no owner membership, so the account must not be
+     * treated as a player either.
+     */
+    public function isPendingOwnerSignup(): bool
+    {
+        return $this->signup_intent === self::SIGNUP_INTENT_OWNER;
+    }
+
+    /**
      * A plain player account: active, and holding no owner, staff, organizer,
      * admin, or sysadmin role anywhere.
      */
     public function isPlayerOnly(): bool
     {
-        if (! $this->isActive() || $this->organizer_status === 'approved') {
+        if (! $this->isActive() || $this->organizer_status === 'approved' || $this->isPendingOwnerSignup()) {
             return false;
         }
 

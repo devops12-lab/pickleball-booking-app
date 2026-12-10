@@ -221,6 +221,10 @@ class AuthController extends Controller
             return 'organizer';
         }
 
+        if (($me['pending_owner'] ?? false) === true) {
+            return 'owner';
+        }
+
         $memberships = is_array($me['memberships'] ?? null) ? $me['memberships'] : [];
         $roles = array_map(
             fn ($membership): string => is_array($membership) ? (string) ($membership['role_key'] ?? '') : '',
@@ -520,7 +524,7 @@ class AuthController extends Controller
                 );
             }
 
-            if ($user->email_verified_at === null) {
+            if ($user->email_verified_at === null && ! $user->isPendingOwnerSignup()) {
                 $user->update(['email_verified_at' => now()]);
             }
         } else {
@@ -569,9 +573,10 @@ class AuthController extends Controller
                     'avatar' => $googleUser['avatar'],
                     'password' => Hash::make(Str::random(32)),
                     'auth_provider' => User::AUTH_PROVIDER_GOOGLE,
+                    'signup_intent' => User::SIGNUP_INTENT_OWNER,
                     'google_id' => $googleUser['id'],
                     'account_status' => 'active',
-                    'email_verified_at' => now(),
+                    // email_verified_at intentionally omitted — owner must verify via 6-digit code
                 ]);
 
                 UserAuthProvider::create([

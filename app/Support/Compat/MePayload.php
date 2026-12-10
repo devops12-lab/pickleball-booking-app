@@ -183,6 +183,7 @@ class MePayload
             'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,
+            'pending_owner' => $user->isPendingOwnerSignup(),
             'can_start_club' => $user->canStartClub(),
             'can_organize' => $isOrganizer || self::runsAClub($user),
             'has_player_profile' => $hasProfile,
@@ -190,6 +191,7 @@ class MePayload
             // Onboarding is for player accounts only: owners, staff, organizers and
             // admins never get it. Registration creates the profile row up front, so
             // a row alone isn't enough: onboarding ends once a home barangay is saved.
+            // A Google owner signup still waiting for its venue is not a player either.
             'needs_onboarding' => $user->isPlayerOnly()
                 && ($profile === null || $profile->onboarded_at === null)
                 && $memberships === [],

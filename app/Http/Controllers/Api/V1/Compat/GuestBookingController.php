@@ -8,6 +8,7 @@ use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
 use App\Services\Mail\BookingMailService;
 use App\Services\Mail\EmailSettingsService;
+use App\Services\Receipts\ReceiptInspector;
 use App\Support\Compat\Contract;
 use App\Support\Compat\PlatformView;
 use App\Support\Compat\PlayerBookingView;
@@ -40,8 +41,9 @@ class GuestBookingController extends PlayerBookingController
         BookingHoldService $holds,
         BookingMailService $bookingMail,
         private readonly EmailSettingsService $mail,
+        ReceiptInspector $receipts,
     ) {
-        parent::__construct($availability, $holds, $bookingMail);
+        parent::__construct($availability, $holds, $bookingMail, $receipts);
     }
 
     /**

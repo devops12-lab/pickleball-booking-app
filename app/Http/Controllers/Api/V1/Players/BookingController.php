@@ -55,7 +55,7 @@ class BookingController extends Controller
 
         $start = Carbon::parse($validated['starts_at']);
         $end = Carbon::parse($validated['ends_at']);
-        $durationHours = max(1, $start->diffInMinutes($end) / 60);
+        $durationHours = max(1, ($end->getTimestamp() - $start->getTimestamp()) / 3600);
         $totalAmount = round($durationHours * (float) $court->hourly_rate, 2);
 
         // Lock the court row to prevent double-booking under concurrency.

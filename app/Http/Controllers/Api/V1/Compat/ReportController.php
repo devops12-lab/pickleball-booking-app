@@ -69,7 +69,7 @@ class ReportController extends Controller
             ->all();
 
         $bookedHours = $bookings->sum(
-            fn (Booking $booking): float => $booking->starts_at->diffInMinutes($booking->ends_at) / 60
+            fn (Booking $booking): float => ($booking->ends_at->getTimestamp() - $booking->starts_at->getTimestamp()) / 3600
         );
 
         $courts = $club->courts()->where('is_active', true)->with('operatingHours')->get();

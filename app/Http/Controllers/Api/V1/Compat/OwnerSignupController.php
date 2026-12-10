@@ -167,6 +167,117 @@ class OwnerSignupController extends Controller
     }
 
     /**
+     * `POST /owner-signup/google/code` — send a verification code to an authenticated
+     * Google owner who has not yet verified their email.
+     */
+    public function googleOwnerCode(Request $request): JsonResponse
+    {
+        /** @var User|null $user */
+        $user = Auth::guard('sanctum')->user() ?? Auth::guard('web')->user();
+
+        if ($user === null || ! $user->isGoogleAuthUser() || ! $user->isPendingOwnerSignup()) {
+            return $this->errorResponse(
+                message: 'This action is only available during Google venue-owner sign-up.',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        if ($user->email_verified_at !== null) {
+            return $this->errorResponse(
+                message: 'Your email is already verified.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $justSent = OwnerSignupCode::query()
+            ->where('email', $user->email)
+            ->whereNull('used_at')
+            ->where('last_sent_at', '>', now()->subSeconds(self::RESEND_SECONDS))
+            ->exists();
+
+        if ($justSent) {
+            return $this->errorResponse(
+                message: 'A code was just sent. Wait a minute before asking for another.',
+                code: Response::HTTP_TOO_MANY_REQUESTS,
+            );
+        }
+
+        $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+        $sentAt = now();
+
+        $row = OwnerSignupCode::create([
+            'name' => $user->name,
+            'email' => $user->email,
+            'code_hash' => hash('sha256', $code),
+            'attempts' => 0,
+            'last_sent_at' => $sentAt,
+            'expires_at' => $sentAt->copy()->addMinutes(self::CODE_TTL_MINUTES),
+        ]);
+
+        $this->mail->trySend(
+            $user->email,
+            'Your CourtFlex venue sign-up code',
+            [
+                "Your venue sign-up code is {$code}.",
+                'It expires in 10 minutes.',
+            ],
+        );
+
+        return $this->successResponse(data: [
+            'verification_id' => (string) $row->id,
+            'email' => $user->email,
+            'expires_at' => $row->expires_at->toIso8601String(),
+            'resend_after' => $sentAt->copy()->addSeconds(self::RESEND_SECONDS)->toIso8601String(),
+        ], code: Response::HTTP_CREATED);
+    }
+
+    /**
+     * `POST /owner-signup/google/verify` — check the six-digit code for an
+     * authenticated Google owner and mark their email as verified.
+     */
+    public function googleOwnerVerify(Request $request): JsonResponse
+    {
+        /** @var User|null $user */
+        $user = Auth::guard('sanctum')->user() ?? Auth::guard('web')->user();
+
+        if ($user === null || ! $user->isGoogleAuthUser() || ! $user->isPendingOwnerSignup()) {
+            return $this->errorResponse(
+                message: 'This action is only available during Google venue-owner sign-up.',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $row = OwnerSignupCode::query()->find((int) $request->input('verification_id', 0));
+
+        if ($row === null || $row->isUsed() || $row->email !== $user->email) {
+            return $this->invalidCode('Ask for a new code.');
+        }
+
+        if ($row->isExpired()) {
+            return $this->invalidCode('That code has expired. Ask for a new one.');
+        }
+
+        if ($row->attempts >= self::MAX_ATTEMPTS) {
+            return $this->invalidCode('Too many wrong codes. Ask for a new one.');
+        }
+
+        $code = trim((string) $request->input('code', ''));
+
+        if (! hash_equals($row->code_hash, hash('sha256', $code))) {
+            $row->increment('attempts');
+
+            return $this->invalidCode(
+                "That code doesn't match. ".max(0, self::MAX_ATTEMPTS - $row->attempts).' tries left.'
+            );
+        }
+
+        $row->forceFill(['verified_at' => now()])->save();
+        $user->forceFill(['email_verified_at' => now()])->save();
+
+        return $this->successResponse(data: ['verified' => true]);
+    }
+
+    /**
      * `POST /owner-signup` — create the venue, its first courts and the owner.
      */
     public function store(Request $request): JsonResponse
@@ -179,6 +290,17 @@ class OwnerSignupController extends Controller
         }
 
         $signedIn = Auth::guard('sanctum')->user() ?? Auth::guard('web')->user();
+
+        if ($signedIn !== null
+            && $signedIn->isGoogleAuthUser()
+            && $signedIn->isPendingOwnerSignup()
+            && $signedIn->email_verified_at === null) {
+            return $this->errorResponse(
+                message: 'Verify your email before creating a venue.',
+                errors: ['owner.email' => ['Confirm your email with the code we sent.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
 
         $venue = (array) $request->input('venue', []);
         $courts = (array) $request->input('courts', []);
@@ -351,6 +473,11 @@ class OwnerSignupController extends Controller
                 ['role_id' => $ownerRole->id, 'status' => 'active'],
             );
 
+            // The venue exists now, so a pending Google owner signup is a real owner.
+            if ($user->signup_intent !== null) {
+                $user->forceFill(['signup_intent' => null])->save();
+            }
+
             $facility = Facility::create([
                 'tenant_id' => $tenant->id,
                 'name' => $name,
@@ -380,7 +507,7 @@ class OwnerSignupController extends Controller
                 'longitude' => (float) $longitude,
                 'amenities' => [],
                 'timezone' => $timezone,
-                'status' => 'pending_review',
+                'status' => 'active',
                 'submitted_at' => now(),
                 'settings' => [
                     'allow_online_booking' => true,
@@ -450,13 +577,12 @@ class OwnerSignupController extends Controller
             }
         }
 
-        // A new venue waits for approval, so the Super Admins get told.
         NotificationService::notifyAdmins(
             null,
             'clubs',
             'venue_signup',
             'New venue signup',
-            "{$result['tenant']->name} signed up and is waiting for review.",
+            "{$result['tenant']->name} signed up and is now live.",
             "/venues/{$result['tenant']->id}",
         );
 
@@ -464,7 +590,7 @@ class OwnerSignupController extends Controller
             'club_id' => (string) $result['tenant']->id,
             'club_slug' => $result['tenant']->slug,
             'club_name' => $result['tenant']->name,
-            'status' => 'pending_review',
+            'status' => 'active',
         ], code: Response::HTTP_CREATED);
     }
 

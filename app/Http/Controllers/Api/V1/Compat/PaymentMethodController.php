@@ -45,6 +45,10 @@ class PaymentMethodController extends Controller
             return $denied;
         }
 
+        if (! $request->hasFile('qr_image')) {
+            $request->request->remove('qr_image');
+        }
+
         $data = $this->validated($request);
 
         $method = new TenantPaymentMethod([
@@ -79,6 +83,13 @@ class PaymentMethodController extends Controller
 
         if (! $this->belongsToClub($club, $paymentMethod->tenant_id)) {
             return $this->errorResponse('Payment method not found in this club.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        // If qr_image arrived as a non-file value (e.g. empty string from a proxy
+        // that could not forward the multipart file), strip it so validation doesn't
+        // reject a perfectly valid update that just included a file field.
+        if (! $request->hasFile('qr_image')) {
+            $request->request->remove('qr_image');
         }
 
         $data = $this->validated($request, partial: true);

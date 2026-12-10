@@ -14,6 +14,7 @@ use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
 use App\Services\FileUploadService;
 use App\Services\Mail\BookingMailService;
+use App\Services\Receipts\ReceiptInspector;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlatformView;
@@ -36,12 +37,13 @@ class PlayerBookingController extends Controller
     use ApiResponse;
 
     /** The durations the app offers. */
-    private const DURATIONS = [60, 90, 120, 180];
+    private const DURATIONS = [60, 90, 120, 150, 180, 210, 240, 270, 300];
 
     public function __construct(
         private readonly BookingAvailabilityService $availability,
         private readonly BookingHoldService $holds,
         protected readonly BookingMailService $bookingMail,
+        private readonly ReceiptInspector $receipts,
     ) {}
 
     public function quote(Request $request): JsonResponse
@@ -239,7 +241,47 @@ class PlayerBookingController extends Controller
             $errors['receipt'][] = 'That image is over 5 MB. Use a smaller screenshot.';
         }
 
+        if ($errors !== []) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $errors,
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $method = (string) $booking->payment_method;
+        $wallet = $booking->tenant !== null
+            ? (Contract::bookingPayments($booking->tenant)[$method] ?? null)
+            : null;
+
+        // The phone reads the screenshot and sends what it found; the server
+        // checks that text before the image is stored, so a chat screenshot or
+        // a photo never reaches the staff queue.
+        $verdict = $this->receipts->inspect(
+            dataUrl: $image,
+            method: $method,
+            reference: (string) preg_replace('/\s/', '', (string) $request->input('reference_number', '')),
+            total: (float) $booking->total_amount,
+            payeeName: is_array($wallet) ? (string) ($wallet['account_name'] ?? '') : null,
+            payeeNumber: is_array($wallet) ? (string) ($wallet['account_number'] ?? '') : null,
+            clientText: (string) $request->input('receipt_text', ''),
+        );
+
+        if ($verdict->failed()) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: ['receipt' => [$verdict->message ?? 'Upload the receipt from your wallet.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
         $reference = preg_replace('/\s/', '', (string) $request->input('reference_number', ''));
+
+        // A player who could not read the number on their phone can leave the
+        // field empty; the number found on the screenshot is used instead.
+        if ((string) $reference === '') {
+            $reference = (string) $verdict->detectedReference;
+        }
 
         if (preg_match('/^[A-Za-z0-9-]{6,30}$/', (string) $reference) !== 1) {
             $errors['reference_number'][] = 'Enter the reference number from the receipt: letters and numbers, at least 6.';
@@ -271,6 +313,8 @@ class PlayerBookingController extends Controller
             'booking_id' => $booking->id,
             'image_url' => $upload->url($path),
             'reference_number' => $reference,
+            'receipt_text' => $verdict->text !== '' ? $verdict->text : null,
+            'inspection' => $verdict->toArray(),
             'status' => 'in_review',
         ]);
 
@@ -611,7 +655,7 @@ class PlayerBookingController extends Controller
         $minutes = (int) ($request->input('duration_minutes') ?? $request->query('duration_minutes') ?? 60);
 
         if (! in_array($minutes, self::DURATIONS, true)) {
-            $errors['duration_minutes'][] = 'Choose 1, 1.5 or 2 hours.';
+            $errors['duration_minutes'][] = 'Choose between 1 and 5 hours.';
         }
 
         $raw = (string) ($request->input('starts_at') ?? $request->query('starts_at') ?? '');

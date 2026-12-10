@@ -274,7 +274,7 @@ class DiscoveryController extends Controller
         }
 
         $length = (int) $request->query('duration_minutes', 60);
-        $length = max(15, min($length, 240));
+        $length = max(15, min($length, 300));
         $windowDays = (int) ($settings['booking_window_days'] ?? 30);
 
         if ($date < $today->toDateString()) {

@@ -146,9 +146,219 @@ class GeoLocation extends Model
     }
 
     /**
-     * The `{id, code, name}` options the pickers render, sorted by name.
+     * Reverse-geocode coordinates via Nominatim and match the returned Philippine
+     * address components against our PSGC hierarchy.
      *
-     * @return list<array{id: string, code: string, name: string}>
+     * @return array{country: GeoLocation, region: GeoLocation, province: GeoLocation, city: GeoLocation, barangay: GeoLocation}|null
+     */
+    public static function nearest(float $lat, float $lng): ?array
+    {
+        $address = self::nominatimReverse($lat, $lng);
+
+        if ($address === null) {
+            return null;
+        }
+
+        return self::resolveFromNames($address);
+    }
+
+    /**
+     * Call Nominatim reverse geocoding and return the address components.
+     *
+     * @return array{suburb?: string, city_district?: string, city?: string, town?: string, municipality?: string, county?: string, state?: string, state_district?: string}|null
+     */
+    private static function nominatimReverse(float $lat, float $lng): ?array
+    {
+        $url = 'https://nominatim.openstreetmap.org/reverse?'.http_build_query([
+            'lat' => $lat,
+            'lon' => $lng,
+            'format' => 'jsonv2',
+            'addressdetails' => 1,
+            'accept-language' => 'en',
+            'zoom' => 18,
+        ]);
+
+        $context = stream_context_create(['http' => [
+            'header' => "User-Agent: CourtFlex/1.0 (pickleball booking app)\r\n",
+            'timeout' => 5,
+        ]]);
+
+        $response = @file_get_contents($url, false, $context);
+
+        if ($response === false) {
+            return null;
+        }
+
+        $data = json_decode($response, true);
+
+        return $data['address'] ?? null;
+    }
+
+    /**
+     * Match Nominatim address components to our PSGC hierarchy by name.
+     *
+     * Nominatim returns Philippine addresses with varying field names:
+     * - suburb / city_district → barangay
+     * - city / town / municipality → city/municipality
+     * - county / state_district → province (sometimes county holds the province)
+     * - state → region
+     *
+     * @param  array<string, string>  $address
+     * @return array{country: GeoLocation, region: GeoLocation, province: GeoLocation, city: GeoLocation, barangay: GeoLocation}|null
+     */
+    private static function resolveFromNames(array $address): ?array
+    {
+        // Candidate names for each level.
+        // In PH Nominatim: region = actual region, state = province (or sometimes region).
+        $regionNames = array_filter([
+            $address['region'] ?? null,
+            $address['state_district'] ?? null,
+        ]);
+        $provinceNames = array_filter([
+            $address['state'] ?? null,
+            $address['county'] ?? null,
+            $address['state_district'] ?? null,
+        ]);
+        $cityNames = array_filter([
+            $address['city'] ?? null,
+            $address['town'] ?? null,
+            $address['municipality'] ?? null,
+            $address['city_district'] ?? null,
+        ]);
+        $barangayNames = array_filter([
+            $address['suburb'] ?? null,
+            $address['city_district'] ?? null,
+            $address['neighbourhood'] ?? null,
+            $address['village'] ?? null,
+            $address['quarter'] ?? null,
+        ]);
+
+        if ($regionNames === [] && $provinceNames === [] && $cityNames === []) {
+            return null;
+        }
+
+        // Try to find a matching city first (most reliable), then walk up and down.
+        $city = self::findByNames('city', $cityNames);
+
+        if ($city === null) {
+            // Fallback: find province, then pick city by name under it.
+            $province = self::findByNames('province', $provinceNames);
+
+            if ($province === null) {
+                return null;
+            }
+
+            $city = self::query()
+                ->where('level', 'city')
+                ->where('parent_id', $province->id)
+                ->when($cityNames !== [], fn ($q) => $q->whereIn('name', $cityNames))
+                ->first();
+
+            if ($city === null) {
+                return null;
+            }
+        }
+
+        // Find the best barangay match under this city.
+        $barangay = null;
+
+        if ($barangayNames !== []) {
+            $barangay = self::query()
+                ->where('level', 'barangay')
+                ->where('parent_id', $city->id)
+                ->where(function ($q) use ($barangayNames): void {
+                    foreach ($barangayNames as $name) {
+                        $q->orWhere('name', 'LIKE', $name.'%');
+                    }
+                })
+                ->first();
+        }
+
+        // If no barangay matched, pick the first one under the city as a reasonable default.
+        if ($barangay === null) {
+            $barangay = self::query()
+                ->where('level', 'barangay')
+                ->where('parent_id', $city->id)
+                ->orderBy('name')
+                ->first();
+        }
+
+        if ($barangay === null) {
+            return null;
+        }
+
+        return self::chain($barangay->id);
+    }
+
+    /**
+     * Find a geo_location by name at a given level, using fuzzy matching.
+     *
+     * Handles PSGC names like "City of Cebu" matching Nominatim's "Cebu City"
+     * or just "Cebu", and "Municipality of X" matching "X".
+     */
+    private static function findByNames(string $level, array $names): ?self
+    {
+        if ($names === []) {
+            return null;
+        }
+
+        // Expand candidate names: "Cebu City" → also try "City of Cebu" and "Cebu".
+        $expanded = [];
+        foreach ($names as $name) {
+            $expanded[] = $name;
+
+            // "Cebu City" → "City of Cebu"
+            if (preg_match('/^(.+)\s+City$/i', $name, $m)) {
+                $expanded[] = 'City of '.$m[1];
+                $expanded[] = $m[1];
+            }
+
+            // "City of Cebu" → "Cebu", "Cebu City"
+            if (preg_match('/^City of\s+(.+)$/i', $name, $m)) {
+                $expanded[] = $m[1];
+                $expanded[] = $m[1].' City';
+            }
+
+            // "Municipality of X" → "X"
+            if (preg_match('/^Municipality of\s+(.+)$/i', $name, $m)) {
+                $expanded[] = $m[1];
+            }
+        }
+
+        $expanded = array_unique($expanded);
+
+        // Try exact match first.
+        $node = self::query()
+            ->where('level', $level)
+            ->whereIn('name', $expanded)
+            ->first();
+
+        if ($node !== null) {
+            return $node;
+        }
+
+        // Try LIKE match (handles partial names).
+        foreach ($expanded as $name) {
+            $node = self::query()
+                ->where('level', $level)
+                ->where(function ($q) use ($name): void {
+                    $q->where('name', 'LIKE', $name.'%')
+                        ->orWhere('name', 'LIKE', '%'.$name);
+                })
+                ->first();
+
+            if ($node !== null) {
+                return $node;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The options the pickers render, sorted by name.
+     *
+     * @return list<array{id: string, code: string, name: string, lat: float|null, lng: float|null}>
      */
     public static function options(?string $parentId, string $level): array
     {
@@ -156,11 +366,13 @@ class GeoLocation extends Model
             ->where('level', $level)
             ->when($parentId !== null, fn ($query) => $query->where('parent_id', $parentId))
             ->orderBy('name')
-            ->get(['id', 'code', 'name'])
+            ->get(['id', 'code', 'name', 'lat', 'lng'])
             ->map(fn (GeoLocation $node): array => [
                 'id' => (string) $node->id,
                 'code' => (string) $node->code,
                 'name' => (string) $node->name,
+                'lat' => $node->lat,
+                'lng' => $node->lng,
             ])
             ->all();
     }

@@ -25,6 +25,15 @@ return [
     */
     'temporary_path' => trim((string) env('DB_BACKUP_TEMP_PATH', 'database-backups-tmp'), '/'),
 
+    /*
+    | Scratch directory used by the PHP process itself while spawning
+    | mysqldump / pg_dump / mysql / sqlite3. Symfony's process pipes create
+    | temporary files in sys_get_temp_dir(), which on some Windows setups
+    | resolves to an unwritable C:\WINDOWS — set DB_BACKUP_PROCESS_TEMP_DIR
+    | to a writable path there. Defaults to the storage framework cache.
+    */
+    'process_temp_dir' => env('DB_BACKUP_PROCESS_TEMP_DIR'),
+
     'binaries' => [
         'mysqldump' => env('DB_BACKUP_MYSQL_DUMP_PATH', 'mysqldump'),
         'mysql' => env('DB_BACKUP_MYSQL_CLIENT_PATH', 'mysql'),

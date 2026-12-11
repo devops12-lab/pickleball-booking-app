@@ -8,6 +8,7 @@ use App\Http\Middleware\EnsureTenantAccess;
 use App\Http\Middleware\IdentifyTenant;
 use App\Http\Middleware\RequirePermission;
 use App\Http\Middleware\UseSysadminSession;
+use App\Services\ErrorLogService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
@@ -55,6 +56,10 @@ return Application::configure(basePath: dirname(__DIR__))
             'api/v1/organizer-signup',
             'api/v1/organizer-signup/*',
             'api/v1/guest/*',
+            // Frontend error ingestion: errors can fire before the SPA has fetched
+            // a CSRF cookie (fresh visitor, hard crash on load), and the endpoint
+            // only writes heavily-throttled log rows — never mutates state.
+            'api/v1/errors',
         ]);
 
         // Prevent browsers, proxies, and CDNs from caching Sanctum CSRF or API
@@ -84,6 +89,12 @@ return Application::configure(basePath: dirname(__DIR__))
         $exceptions->shouldRenderJsonWhen(
             fn (Request $request) => $request->is('api/*') || $request->expectsJson(),
         );
+
+        // Persist every non-noise exception into the `error_logs` table so the
+        // sysadmin panel can list, inspect, and purge errors with stable IDs.
+        $exceptions->reportable(function (Throwable $exception): void {
+            app(ErrorLogService::class)->captureException($exception, request());
+        });
 
         $exceptions->render(function (ValidationException $e, Request $request) {
             if ($request->is('api/*') || $request->expectsJson()) {

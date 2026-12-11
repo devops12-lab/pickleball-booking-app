@@ -1,6 +1,7 @@
 <?php
 
 use App\Http\Controllers\Api\V1\FormDraftController;
+use App\Http\Controllers\Api\V1\Public\ErrorReportController;
 use App\Http\Controllers\Api\V1\Webhooks\TelegramBackupWebhookController;
 use Illuminate\Support\Facades\Route;
 
@@ -34,6 +35,13 @@ Route::prefix('v1')->group(function (): void {
     Route::post('/webhooks/telegram/backup-bot', TelegramBackupWebhookController::class)
         ->middleware('throttle:60,1')
         ->name('webhooks.telegram.backup_bot');
+
+    // --------------------------------------------------------------------
+    // Frontend Error Ingestion (public, CSRF-exempt, heavily throttled)
+    // --------------------------------------------------------------------
+    Route::post('/errors', [ErrorReportController::class, 'store'])
+        ->middleware('throttle:error-reporting')
+        ->name('errors.ingest');
 
     // --------------------------------------------------------------------
     // System Admin API (Business Platform Admin: system_admin / super_admin)

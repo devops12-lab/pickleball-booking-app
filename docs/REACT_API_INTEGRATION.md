@@ -328,3 +328,78 @@ export const logout = async (role = 'players') => {
 | `401 Unauthenticated` | Missing or invalid `Authorization: Bearer <token>` | Verify token is saved in `sessionStorage` and sent in request interceptor. |
 | `403 Forbidden: Missing tenant membership` | Missing `X-Tenant-ID` header on owner/staff route | Pass `X-Tenant-ID: <id_or_slug>` in header for tenant-scoped endpoints. |
 | `419 CSRF Token Mismatch` | Mixing Bearer tokens with stateful cookies unexpectedly | Clear cookies, verify using `Authorization: Bearer` or call `/sanctum/csrf-cookie` first. |
+
+---
+
+## 8. Frontend Error Reporting (Feeds the SysAdmin Panel)
+
+Every uncaught frontend error should be reported to the backend so the System
+Administrator panel (`/sysadmin/panel` → Centralized Logs → App Errors) can
+list, inspect, copy, and purge them. The endpoint is public (errors can fire
+before authentication), CSRF-exempt, and rate limited to 20 reports/minute per
+IP.
+
+### Endpoint
+
+```
+POST /api/v1/errors
+Content-Type: application/json
+```
+
+| Field             | Type    | Required | Notes                                          |
+| :---------------- | :------ | :------- | :--------------------------------------------- |
+| `message`         | string  | Yes      | Max 2000 chars                                 |
+| `level`           | string  | No       | `error` \| `critical` \| `warning` \| `info`   |
+| `exception_class` | string  | No       | e.g. `TypeError`                               |
+| `file`            | string  | No       | Script/bundle where it happened                |
+| `line`            | integer | No       |                                                |
+| `stack`           | string  | No       | Max 20000 chars, server-side secret redaction  |
+| `url`             | string  | No       | Page URL                                       |
+| `request_id`      | string  | No       | Correlate with backend logs                    |
+| `context`         | object  | No       | Max 25 keys; keys matching `password`, `token`, `secret`, `api_key`, `authorization`, `cookie` are redacted server-side |
+
+The response returns the copyable error identifier:
+
+```json
+{ "success": true, "message": "Error report received.", "data": { "public_id": "01JZ..." } }
+```
+
+### Drop-in global reporter (`src/lib/errorReporter.js`)
+
+```javascript
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '/api/v1';
+let lastSent = 0;
+
+export function reportError(message, { level = 'error', stack = null, context = {} } = {}) {
+    // Debounce: never report more than once per 2 seconds (burst loops).
+    const now = Date.now();
+    if (now - lastSent < 2000) return;
+    lastSent = now;
+
+    try {
+        fetch(`${API_BASE}/errors`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            keepalive: true,
+            body: JSON.stringify({
+                message: String(message).slice(0, 2000),
+                level,
+                stack: stack ? String(stack).slice(0, 20000) : null,
+                url: window.location.href,
+                context: { ...context, app: 'react-spa' },
+            }),
+        }).catch(() => {});
+    } catch { /* never surface reporter failures */ }
+}
+
+export function installGlobalErrorReporting() {
+    window.addEventListener('error', (e) =>
+        reportError(e.message, { stack: e.error?.stack ?? null, context: { file: e.filename, line: e.lineno } }));
+    window.addEventListener('unhandledrejection', (e) =>
+        reportError(`Unhandled promise rejection: ${e.reason?.message ?? e.reason}`, { stack: e.reason?.stack ?? null }));
+}
+```
+
+Call `installGlobalErrorReporting()` once in `src/main.jsx` before the app
+mounts, and call `reportError(...)` from React error boundaries for recoverable
+component crashes.

@@ -2,6 +2,7 @@
 
 namespace App\Providers;
 
+use App\Services\ErrorLogService;
 use App\Services\Mail\MailDeliveryLogger;
 use App\Services\Mail\MailProviderConfigValidator;
 use App\Services\Mail\MailProviderHealthMonitor;
@@ -12,7 +13,9 @@ use App\Services\TenantContextService;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
+use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Mail\MailManager;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\URL;
@@ -43,6 +46,18 @@ class AppServiceProvider extends ServiceProvider
         $this->configureProductionUrl();
         $this->configureRateLimiting();
         $this->configureMailFailoverTransport();
+        $this->configureErrorLogCapture();
+    }
+
+    /**
+     * Feed error-severity log writes (Log::error and above) into the unified
+     * `error_logs` store alongside captured exceptions and frontend reports.
+     */
+    protected function configureErrorLogCapture(): void
+    {
+        Log::listen(function (MessageLogged $event): void {
+            app(ErrorLogService::class)->captureLogEntry($event);
+        });
     }
 
     /**
@@ -184,6 +199,13 @@ class AppServiceProvider extends ServiceProvider
             return $request->user()
                 ? Limit::perMinute(15)->by((string) $request->user()->id)
                 : Limit::perMinute(10)->by($request->ip());
+        });
+
+        // Frontend error ingestion: 20 reports/minute per IP so a crashing
+        // client cannot flood the error store, but a burst during a failure
+        // storm still gets through.
+        RateLimiter::for('error-reporting', function (Request $request) {
+            return Limit::perMinute(20)->by($request->ip());
         });
     }
 }

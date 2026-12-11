@@ -106,18 +106,24 @@
                             <span class="nav-label">Centralized Logs</span>
                         </button>
 
+                        <div class="nav-group-label">Access Control</div>
+                        <button type="button" class="nav-item" data-tab="users" title="User Management (3)">
+                            <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" /><circle cx="9" cy="7" r="4" /><path d="M23 21v-2a4 4 0 0 0-3-3.87" /><path d="M16 3.13a4 4 0 0 1 0 7.75" /></svg>
+                            <span class="nav-label">Users</span>
+                        </button>
+
                         <div class="nav-group-label">Disaster Recovery</div>
-                        <button type="button" class="nav-item" data-tab="backups" title="Database Backups (3)">
+                        <button type="button" class="nav-item" data-tab="backups" title="Database Backups (4)">
                             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3" /><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" /><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" /></svg>
                             <span class="nav-label">Database Backups</span>
                         </button>
 
                         <div class="nav-group-label">Infrastructure</div>
-                        <button type="button" class="nav-item" data-tab="config" title="Config &amp; {{ $envFilename }} (4)">
+                        <button type="button" class="nav-item" data-tab="config" title="Config &amp; {{ $envFilename }} (5)">
                             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
                             <span class="nav-label">Config &amp; {{ $envFilename }}</span>
                         </button>
-                        <button type="button" class="nav-item" data-tab="ops" title="Operations &amp; Queues (5)">
+                        <button type="button" class="nav-item" data-tab="ops" title="Operations &amp; Queues (6)">
                             <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><polyline points="4 17 10 11 4 5" /><line x1="12" y1="19" x2="20" y2="19" /></svg>
                             <span class="nav-label">Operations &amp; Queues</span>
                         </button>
@@ -172,7 +178,7 @@
                     <div class="section-head">
                         <div>
                             <h2>Database Backups &amp; Schedules</h2>
-                            <p class="muted">Create immediate snapshots, download or restore dumps, and manage automated schedules.</p>
+                            <p class="muted">Create immediate snapshots, download or restore dumps, track restore operations, and manage automated schedules.</p>
                         </div>
                         <div class="btn-row">
                             <button type="button" class="btn btn-ghost" data-action="sweep-backups">Sweep Stuck</button>
@@ -181,51 +187,86 @@
                         </div>
                     </div>
 
-                    <div class="card">
-                        <div class="card-head">
-                            <h3>Snapshot History</h3>
-                            <span class="muted small" data-backup-count></span>
-                        </div>
-                        <div class="table-wrap">
-                            <table class="table">
-                                <thead>
-                                    <tr>
-                                        <th>Filename</th>
-                                        <th>Type</th>
-                                        <th>Status</th>
-                                        <th>Size</th>
-                                        <th>Duration</th>
-                                        <th>Created</th>
-                                        <th class="text-right">Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody data-backups-body>
-                                    <tr><td colspan="7" class="muted">Loading snapshots…</td></tr>
-                                </tbody>
-                            </table>
-                        </div>
-                        <div class="pager" data-backups-pager hidden></div>
+                    <div class="seg-tabs mb-md" data-backup-tabs>
+                        <button type="button" class="seg-btn is-active" data-backup-tab="backups">Backups</button>
+                        <button type="button" class="seg-btn" data-backup-tab="restore">Restore</button>
                     </div>
 
-                    <div class="card mt-lg">
-                        <div class="card-head">
-                            <h3>Automated Schedules</h3>
+                    <div data-backup-view="backups">
+                        <div class="card">
+                            <div class="card-head">
+                                <h3>Snapshot History</h3>
+                                <span class="muted small" data-backup-count></span>
+                            </div>
+                            <div class="table-wrap">
+                                <table class="table">
+                                    <thead>
+                                        <tr>
+                                            <th>Filename</th>
+                                            <th>Type</th>
+                                            <th>Status</th>
+                                            <th>Size</th>
+                                            <th>Duration</th>
+                                            <th>Created</th>
+                                            <th class="text-right">Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody data-backups-body>
+                                        <tr><td colspan="7" class="muted">Loading snapshots…</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                            <div class="pager" data-backups-pager hidden></div>
                         </div>
-                        <div class="table-wrap">
-                            <table class="table">
-                                <thead>
-                                    <tr>
-                                        <th>Cadence</th>
-                                        <th>Time</th>
-                                        <th>Retention</th>
-                                        <th>Enabled</th>
-                                        <th class="text-right">Action</th>
-                                    </tr>
-                                </thead>
-                                <tbody data-schedules-body>
-                                    <tr><td colspan="5" class="muted">Loading schedules…</td></tr>
-                                </tbody>
-                            </table>
+
+                        <div class="card mt-lg">
+                            <div class="card-head">
+                                <h3>Automated Schedules</h3>
+                            </div>
+                            <div class="table-wrap">
+                                <table class="table">
+                                    <thead>
+                                        <tr>
+                                            <th>Cadence</th>
+                                            <th>Time</th>
+                                            <th>Retention</th>
+                                            <th>Enabled</th>
+                                            <th class="text-right">Action</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody data-schedules-body>
+                                        <tr><td colspan="5" class="muted">Loading schedules…</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div data-backup-view="restore" hidden>
+                        <div class="card">
+                            <div class="card-head">
+                                <h3>Recent Restores</h3>
+                                <span class="muted small" data-restores-count></span>
+                            </div>
+                            <div class="table-wrap">
+                                <table class="table">
+                                    <thead>
+                                        <tr>
+                                            <th>Started</th>
+                                            <th>Backup</th>
+                                            <th>Database</th>
+                                            <th>Status</th>
+                                            <th>Duration</th>
+                                            <th>Triggered By</th>
+                                            <th class="text-right">Details</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody data-restores-body>
+                                        <tr><td colspan="7" class="muted">Loading restore history…</td></tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                            <div class="pager" data-restores-pager hidden></div>
                         </div>
                     </div>
                 </section>
@@ -241,7 +282,8 @@
                             <button type="button" class="seg-btn is-active" data-log-type="audit">Audit Logs</button>
                             <button type="button" class="seg-btn" data-log-type="email">Email Logs</button>
                             <button type="button" class="seg-btn" data-log-type="backups">Backup Logs</button>
-                            <button type="button" class="seg-btn" data-log-type="application">App Error Log</button>
+                            <button type="button" class="seg-btn" data-log-type="errors">App Errors</button>
+                            <button type="button" class="seg-btn" data-log-type="application">Raw Log Tail</button>
                         </div>
                     </div>
 
@@ -251,16 +293,79 @@
                                 <input type="search" class="input input-sm" placeholder="Filter logs…" data-log-search>
                                 <select class="input input-sm" data-log-level hidden>
                                     <option value="">All levels</option>
-                                    <option value="ERROR">ERROR</option>
-                                    <option value="WARNING">WARNING</option>
-                                    <option value="INFO">INFO</option>
+                                    <option value="error">ERROR</option>
+                                    <option value="critical">CRITICAL</option>
+                                    <option value="warning">WARNING</option>
+                                    <option value="info">INFO</option>
+                                </select>
+                                <select class="input input-sm" data-log-source hidden>
+                                    <option value="">All sources</option>
+                                    <option value="backend">Backend</option>
+                                    <option value="frontend">Frontend</option>
                                 </select>
                                 <button type="button" class="btn btn-ghost btn-sm" data-log-reload>Apply</button>
+                                <button type="button" class="btn btn-danger btn-sm" data-action="clear-errors" hidden>Clear Errors</button>
                             </div>
                             <span class="muted small" data-log-meta></span>
                         </div>
                         <div data-log-container class="table-wrap"></div>
                         <div class="pager" data-log-pager hidden></div>
+                    </div>
+                </section>
+
+                <!-- TAB 3: USER MANAGEMENT -->
+                <section class="tab-panel" data-panel="users">
+                    <div class="section-head">
+                        <div>
+                            <h2>User Management</h2>
+                            <p class="muted">Create, inspect, update, and remove accounts across every role — players, owners, staff, organizers, admins, and system admins.</p>
+                        </div>
+                        <div class="btn-row">
+                            <button type="button" class="btn btn-primary" data-action="add-user">Add User</button>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-head">
+                            <div class="btn-row">
+                                <input type="search" class="input input-sm" placeholder="Search name, email, phone…" data-user-search>
+                                <select class="input input-sm" data-user-role-filter>
+                                    <option value="">All roles</option>
+                                    <option value="player">Player</option>
+                                    <option value="owner">Owner</option>
+                                    <option value="staff">Staff</option>
+                                    <option value="organizer">Organizer</option>
+                                    <option value="admin">Admin</option>
+                                    <option value="sysadmin">System Admin</option>
+                                </select>
+                                <select class="input input-sm" data-user-status-filter>
+                                    <option value="">All statuses</option>
+                                    <option value="active">Active</option>
+                                    <option value="suspended">Suspended</option>
+                                    <option value="unverified">Unverified</option>
+                                </select>
+                                <button type="button" class="btn btn-ghost btn-sm" data-user-reload>Apply</button>
+                            </div>
+                            <span class="muted small" data-user-count></span>
+                        </div>
+                        <div class="table-wrap">
+                            <table class="table">
+                                <thead>
+                                    <tr>
+                                        <th>User</th>
+                                        <th>Roles</th>
+                                        <th>Venues</th>
+                                        <th>Status</th>
+                                        <th>Created</th>
+                                        <th class="text-right">Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody data-users-body>
+                                    <tr><td colspan="6" class="muted">Loading users…</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="pager" data-users-pager hidden></div>
                     </div>
                 </section>
 
@@ -577,6 +682,60 @@
                     </div>
                 </section>
             </main>
+        </div>
+
+        <!-- USER CREATE/EDIT MODAL -->
+        <div class="modal-backdrop" data-user-modal hidden>
+            <div class="modal" role="dialog" aria-modal="true" aria-labelledby="user-modal-title">
+                <h3 id="user-modal-title" data-user-modal-title>Add User</h3>
+                <form data-user-form class="form-stack mt-sm" novalidate>
+                    <input type="hidden" data-user-id>
+                    <div class="grid grid-2">
+                        <div class="field"><label>Full Name</label><input type="text" name="name" required maxlength="120"></div>
+                        <div class="field"><label>Email</label><input type="email" name="email" required maxlength="190"></div>
+                        <div class="field"><label>Mobile (optional)</label><input type="text" name="phone" maxlength="50"></div>
+                        <div class="field">
+                            <label>Role</label>
+                            <select name="role" data-user-role-select>
+                                <option value="player">Player</option>
+                                <option value="owner">Owner</option>
+                                <option value="staff">Staff</option>
+                                <option value="organizer">Organizer</option>
+                                <option value="admin">Admin</option>
+                                <option value="sysadmin">System Admin</option>
+                            </select>
+                        </div>
+                        <div class="field" data-user-venue-field hidden>
+                            <label>Venue</label>
+                            <select name="venue_id" data-user-venue-select></select>
+                        </div>
+                        <div class="field">
+                            <label data-user-password-label>Password</label>
+                            <input type="password" name="password" autocomplete="new-password" minlength="8" placeholder="At least 8 chars, letter + number">
+                        </div>
+                    </div>
+                    <p class="small" data-user-form-error hidden></p>
+                    <div class="btn-row justify-end">
+                        <button type="button" class="btn btn-ghost" data-user-cancel>Cancel</button>
+                        <button type="submit" class="btn btn-primary" data-user-save>Save User</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- ERROR DETAIL MODAL -->
+        <div class="modal-backdrop" data-error-modal hidden>
+            <div class="modal" role="dialog" aria-modal="true" aria-labelledby="error-modal-title">
+                <h3 id="error-modal-title">Error Detail</h3>
+                <div class="kv-list mt-sm" data-error-detail></div>
+                <pre class="code-block mono mt-md" data-error-stack hidden></pre>
+                <div class="btn-row mt-md justify-end">
+                    <button type="button" class="btn btn-danger btn-sm" data-error-delete>Delete</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-error-copy-all>Copy Error</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-error-copy-stack>Copy Stack</button>
+                    <button type="button" class="btn btn-primary btn-sm" data-error-close>Close</button>
+                </div>
+            </div>
         </div>
 
         <!-- RESTORE CONFIRMATION MODAL -->

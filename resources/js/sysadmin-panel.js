@@ -5,10 +5,50 @@ const ENV_FILENAME = bootstrap.envFilename || '.env';
 const LOGIN_URL = bootstrap.loginUrl || '/sysadmin/login';
 const CSRF = document.querySelector('meta[name="csrf-token"]')?.getAttribute('content') || '';
 
-const VALID_TABS = ['health', 'logs', 'backups', 'config', 'ops'];
-const VALID_LOG_TYPES = ['audit', 'email', 'backups', 'application'];
+// Self-reporting: uncaught panel errors land in the same `error_logs` store the
+// App Errors tab reads, so the panel watches itself too. Best-effort and
+// fire-and-forget: a failing tracker must never mask the original error.
+(() => {
+    let lastReportedAt = 0;
+    const report = (message, stack) => {
+        const now = Date.now();
+        if (now - lastReportedAt < 2000) return; // avoid burst loops
+        lastReportedAt = now;
+        try {
+            fetch('/api/v1/errors', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+                credentials: 'omit',
+                keepalive: true,
+                body: JSON.stringify({
+                    message: `[sysadmin-panel] ${String(message).slice(0, 1500)}`,
+                    level: 'error',
+                    stack: stack ? String(stack).slice(0, 6000) : null,
+                    url: window.location.href,
+                    context: { surface: 'sysadmin-panel' },
+                }),
+            }).catch(() => {});
+        } catch { /* never surface tracker failures */ }
+    };
+    window.addEventListener('error', (e) => report(e.message, e.error?.stack || null));
+    window.addEventListener('unhandledrejection', (e) => report(
+        `Unhandled promise rejection: ${e.reason?.message || e.reason}`,
+        e.reason?.stack || null,
+    ));
+})();
+
+const VALID_TABS = ['health', 'logs', 'users', 'backups', 'config', 'ops'];
+const VALID_LOG_TYPES = ['audit', 'email', 'backups', 'errors', 'application'];
 const VALID_CFG_SECTIONS = ['general', 'cors_session', 'backups', 'telegram', 'mail', 'storage_audit', 'infra'];
 const VALID_PER_PAGES = [10, 25, 50, 100];
+const ROLE_LABELS = {
+    player: 'Player',
+    owner: 'Owner',
+    staff: 'Staff',
+    organizer: 'Organizer',
+    admin: 'Admin',
+    sysadmin: 'System Admin',
+};
 
 const getStoredPerPage = (key, fallback = 25) => {
     const parsed = Number(localStorage.getItem(key));
@@ -27,8 +67,14 @@ let activeLogType = VALID_LOG_TYPES.includes(storedLogType) ? storedLogType : 'a
 let activeCfgSection = VALID_CFG_SECTIONS.includes(storedCfgSection) ? storedCfgSection : 'general';
 let activeLogPage = 1;
 let logPerPage = getStoredPerPage('sysadmin-log-per-page', 25);
+let userPage = 1;
+let userPerPage = getStoredPerPage('sysadmin-user-per-page', 25);
 let backupPage = 1;
 let backupPerPage = getStoredPerPage('sysadmin-backup-per-page', 25);
+let restorePage = 1;
+let restorePerPage = getStoredPerPage('sysadmin-restore-per-page', 25);
+let activeBackupTab = 'backups';
+let activeError = null;
 let failedJobsPage = 1;
 let failedJobsPerPage = getStoredPerPage('sysadmin-jobs-per-page', 25);
 let pendingRestoreId = null;
@@ -287,6 +333,139 @@ async function loadBackups() {
     }
 }
 
+function rolePills(roles) {
+    if (!roles || roles.length === 0) return '<span class="muted small">player</span>';
+    return roles.map((role) => pill(role === 'sysadmin' ? 'accent' : role === 'admin' ? 'healthy' : 'info', ROLE_LABELS[role] || role)).join(' ');
+}
+
+async function loadUsers() {
+    const search = document.querySelector('[data-user-search]')?.value.trim() || '';
+    const role = document.querySelector('[data-user-role-filter]')?.value || '';
+    const status = document.querySelector('[data-user-status-filter]')?.value || '';
+
+    const params = new URLSearchParams({ page: String(userPage), per_page: String(userPerPage) });
+    if (search) params.set('search', search);
+    if (role) params.set('role', role);
+    if (status) params.set('status', status);
+
+    const res = await api(`/users?${params}`);
+    const items = res.data.items || [];
+    const pagination = res.data.pagination || { current_page: 1, last_page: 1, total: items.length };
+
+    if (pagination.last_page >= 1 && userPage > pagination.last_page) {
+        userPage = pagination.last_page;
+        return loadUsers();
+    }
+
+    const countEl = document.querySelector('[data-user-count]');
+    if (countEl) countEl.textContent = `${pagination.total} account${pagination.total === 1 ? '' : 's'}`;
+
+    const body = document.querySelector('[data-users-body]');
+    if (body) {
+        body.innerHTML = items.length === 0
+            ? '<tr><td colspan="6" class="muted">No accounts match these filters.</td></tr>'
+            : items.map((u) => `
+                <tr>
+                    <td>
+                        <div><strong>${esc(u.name)}</strong></div>
+                        <div class="mono small muted">${esc(u.email)}</div>
+                    </td>
+                    <td>${rolePills(u.roles)}</td>
+                    <td class="small">${esc((u.memberships || []).filter((m) => m.tenant_name).map((m) => m.tenant_name).join(', ') || '—')}</td>
+                    <td>${u.status === 'suspended' ? pill('failed', 'Suspended') : u.status === 'unverified' ? pill('degraded', 'Unverified') : pill('healthy', 'Active')}</td>
+                    <td class="small muted">${esc(u.created_at ? new Date(u.created_at).toLocaleDateString() : '—')}</td>
+                    <td class="text-right">
+                        <div class="btn-row justify-end">
+                            <button type="button" class="btn btn-ghost btn-sm" data-edit-user="${u.id}">Edit</button>
+                            ${u.status === 'suspended'
+                                ? `<button type="button" class="btn btn-ghost btn-sm" data-unsuspend-user="${u.id}">Reactivate</button>`
+                                : `<button type="button" class="btn btn-ghost btn-sm" data-suspend-user="${u.id}">Suspend</button>`}
+                            <button type="button" class="btn btn-danger btn-sm" data-delete-user="${u.id}" data-delete-name="${esc(u.name)}">Delete</button>
+                        </div>
+                    </td>
+                </tr>
+            `).join('');
+    }
+
+    renderPaginationBar(document.querySelector('[data-users-pager]'), pagination, {
+        perPage: userPerPage,
+        onPageChange: (page) => {
+            userPage = page;
+            loadUsers().catch((e) => toast(e.message, 'error'));
+        },
+        onPerPageChange: (nextPerPage) => {
+            userPerPage = nextPerPage;
+            userPage = 1;
+            localStorage.setItem('sysadmin-user-per-page', String(nextPerPage));
+            loadUsers().catch((e) => toast(e.message, 'error'));
+        },
+    });
+}
+
+let venuesCache = null;
+
+async function loadVenues() {
+    if (venuesCache) return venuesCache;
+    const res = await api('/users/venues');
+    venuesCache = res.data || [];
+    return venuesCache;
+}
+
+async function openUserModal(user = null) {
+    const modal = document.querySelector('[data-user-modal]');
+    const form = document.querySelector('[data-user-form]');
+    if (!modal || !form) return;
+
+    form.reset();
+    form.querySelector('[data-user-id]').value = user ? user.id : '';
+    form.querySelector('[data-user-form-error]').hidden = true;
+
+    document.querySelector('[data-user-modal-title]').textContent = user ? `Edit — ${user.name}` : 'Add User';
+    document.querySelector('[data-user-password-label]').textContent = user ? 'New Password (leave blank to keep)' : 'Password';
+    form.elements.namedItem('password').required = !user;
+
+    const venueField = document.querySelector('[data-user-venue-field]');
+    const roleSelect = form.elements.namedItem('role');
+    roleSelect.value = user ? (user.roles.find((r) => r !== 'player') || 'player') : 'player';
+
+    if (user) {
+        form.elements.namedItem('name').value = user.name;
+        form.elements.namedItem('email').value = user.email;
+        form.elements.namedItem('phone').value = user.phone || '';
+    }
+
+    const venueRoles = ['owner', 'staff', 'organizer'];
+    if (venueRoles.includes(roleSelect.value)) {
+        const venues = await loadVenues();
+        const venueSelect = form.elements.namedItem('venue_id');
+        venueSelect.innerHTML = '<option value="">Choose a venue…</option>'
+            + venues.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join('');
+        const current = (user?.memberships || []).find((m) => venueRoles.includes(m.role) && m.tenant_id);
+        if (current) venueSelect.value = String(current.tenant_id);
+        venueField.hidden = false;
+    } else {
+        venueField.hidden = true;
+    }
+
+    modal.hidden = false;
+}
+
+function toggleUserVenueField(role) {
+    const venueField = document.querySelector('[data-user-venue-field]');
+    if (!venueField) return;
+    const needsVenue = ['owner', 'staff', 'organizer'].includes(role);
+    if (needsVenue && venueField.hidden) {
+        loadVenues().then((venues) => {
+            const venueSelect = document.querySelector('[data-user-venue-select]');
+            if (venueSelect && venueSelect.options.length <= 1) {
+                venueSelect.innerHTML = '<option value="">Choose a venue…</option>'
+                    + venues.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join('');
+            }
+        }).catch(() => {});
+    }
+    venueField.hidden = !needsVenue;
+}
+
 function buildPageRange(current, last) {
     if (last <= 7) {
         return Array.from({ length: last }, (_, idx) => idx + 1);
@@ -381,7 +560,13 @@ async function loadLogs() {
     const search = document.querySelector('[data-log-search]')?.value.trim() || '';
     const levelSelect = document.querySelector('[data-log-level]');
     const level = levelSelect?.value || '';
-    if (levelSelect) levelSelect.hidden = activeLogType !== 'application';
+    const sourceSelect = document.querySelector('[data-log-source]');
+    const source = sourceSelect?.value || '';
+    if (levelSelect) levelSelect.hidden = activeLogType !== 'application' && activeLogType !== 'errors';
+    if (sourceSelect) sourceSelect.hidden = activeLogType !== 'errors';
+
+    const clearBtn = document.querySelector('[data-action="clear-errors"]');
+    if (clearBtn) clearBtn.hidden = activeLogType !== 'errors';
 
     const params = new URLSearchParams();
     if (activeLogType !== 'application') {
@@ -392,6 +577,15 @@ async function loadLogs() {
     if (activeLogType === 'email' && search) params.set('recipient', search);
     if (activeLogType === 'application' && search) params.set('search', search);
     if (activeLogType === 'application' && level) params.set('level', level);
+    if (activeLogType === 'errors') {
+        if (search) params.set('search', search);
+        if (level) params.set('level', level);
+        if (source) params.set('source', source);
+    }
+
+    if (activeLogType === 'errors') {
+        return loadErrorLogs(params);
+    }
 
     const res = await api(`/logs/${activeLogType}${params.toString() ? `?${params}` : ''}`);
     const container = document.querySelector('[data-log-container]');
@@ -467,6 +661,86 @@ async function loadLogs() {
             </tr>
         `).join('')
     }</tbody></table>`;
+}
+
+function levelPill(level) {
+    const key = { error: 'failed', critical: 'failed', warning: 'degraded', info: 'info' }[String(level).toLowerCase()] || 'info';
+    return pill(key, String(level).toUpperCase());
+}
+
+async function loadErrorLogs(params) {
+    const res = await api(`/error-logs?${params}`);
+    const items = res.data.items || [];
+    const pagination = res.data.pagination || { current_page: 1, last_page: 1, total: items.length };
+    const stats = res.data.stats || {};
+
+    if (pagination.last_page >= 1 && activeLogPage > pagination.last_page) {
+        activeLogPage = pagination.last_page;
+        const retry = new URLSearchParams(params);
+        retry.set('page', String(activeLogPage));
+        return loadErrorLogs(retry);
+    }
+
+    const container = document.querySelector('[data-log-container]');
+    const meta = document.querySelector('[data-log-meta]');
+    if (!container) return;
+
+    renderPager(pagination);
+    if (meta) {
+        meta.textContent = `${pagination.total} error${pagination.total === 1 ? '' : 's'} · 24h: backend ${stats.backend?.last_24h ?? 0} / frontend ${stats.frontend?.last_24h ?? 0}`;
+    }
+
+    container.innerHTML = `<table class="table"><thead><tr><th>Occurred</th><th>Error ID</th><th>Source</th><th>Level</th><th>Message</th><th>User</th><th class="text-right">Actions</th></tr></thead><tbody>${
+        items.length === 0 ? '<tr><td colspan="7" class="muted">No errors recorded. The app is clean. 🎉</td></tr>' : items.map((l) => `
+            <tr>
+                <td class="small muted">${esc(new Date(l.occurred_at).toLocaleString())}</td>
+                <td class="mono small">
+                    <button type="button" class="btn btn-ghost btn-sm mono" data-copy-error-id="${esc(l.public_id)}" title="Copy error ID">${esc(l.public_id)}</button>
+                </td>
+                <td>${l.source === 'frontend' ? pill('info', 'Frontend') : pill('accent', 'Backend')}</td>
+                <td>${levelPill(l.level)}</td>
+                <td class="small" title="${esc(l.message)}">${esc(l.message.length > 90 ? `${l.message.slice(0, 90)}…` : l.message)}</td>
+                <td class="small muted">${esc(l.user?.email || '—')}</td>
+                <td class="text-right">
+                    <div class="btn-row justify-end">
+                        <button type="button" class="btn btn-ghost btn-sm" data-view-error="${l.id}">View</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-delete-error="${l.id}">Delete</button>
+                    </div>
+                </td>
+            </tr>
+        `).join('')
+    }</tbody></table>`;
+}
+
+async function openErrorModal(id) {
+    const modal = document.querySelector('[data-error-modal]');
+    if (!modal) return;
+    const res = await api(`/error-logs/${id}`);
+    activeError = res.data;
+
+    const detail = document.querySelector('[data-error-detail]');
+    const stackPre = document.querySelector('[data-error-stack]');
+    const rows = [
+        ['Error ID', `<span class="mono">${esc(activeError.public_id)}</span> <button type="button" class="btn btn-ghost btn-sm" data-copy-error-id="${esc(activeError.public_id)}">Copy ID</button>`],
+        ['Source', activeError.source === 'frontend' ? pill('info', 'Frontend') : pill('accent', 'Backend')],
+        ['Level', levelPill(activeError.level)],
+        ['Exception', esc(activeError.exception_class || '—')],
+        ['Location', esc(activeError.file ? `${activeError.file}${activeError.line != null ? `:${activeError.line}` : ''}` : '—')],
+        ['URL', esc(activeError.url || '—')],
+        ['User', esc(activeError.user?.email || '—')],
+        ['IP / Method', `${esc(activeError.ip_address || '—')} · ${esc(activeError.http_method || '—')}`],
+        ['Occurred', esc(new Date(activeError.occurred_at).toLocaleString())],
+        ['Message', esc(activeError.message)],
+        ['Context', `<span class="mono small">${esc(activeError.context ? JSON.stringify(activeError.context, null, 1) : '—')}</span>`],
+    ];
+    if (detail) {
+        detail.innerHTML = rows.map(([k, v]) => `<div class="kv-row"><span class="muted small">${esc(k)}</span><span class="small">${v}</span></div>`).join('');
+    }
+    if (stackPre) {
+        stackPre.hidden = !activeError.stack_trace;
+        stackPre.textContent = activeError.stack_trace || '';
+    }
+    modal.hidden = false;
 }
 
 function renderConfig(data) {
@@ -582,6 +856,64 @@ async function loadFailedJobs() {
     });
 }
 
+async function loadRestores() {
+    const res = await api(`/database-restores?page=${restorePage}&per_page=${restorePerPage}`);
+    const items = res.data || [];
+    const pagination = res.meta || { current_page: 1, per_page: restorePerPage, total: items.length, last_page: 1 };
+
+    if (pagination.last_page >= 1 && restorePage > pagination.last_page) {
+        restorePage = pagination.last_page;
+        return loadRestores();
+    }
+
+    const countEl = document.querySelector('[data-restores-count]');
+    if (countEl) countEl.textContent = `${pagination.total} restore operation${pagination.total === 1 ? '' : 's'}`;
+
+    const body = document.querySelector('[data-restores-body]');
+    if (body) {
+        body.innerHTML = items.length === 0
+            ? '<tr><td colspan="7" class="muted">No restore operations have been run yet.</td></tr>'
+            : items.map((r) => `
+                <tr>
+                    <td class="small muted">${esc(r.started_at ? new Date(r.started_at).toLocaleString() : '—')}</td>
+                    <td class="mono small" title="${esc(r.original_filename || r.backup?.filename || '')}">${esc(r.original_filename || r.backup?.filename || `#${r.database_backup_id ?? '—'}`)}</td>
+                    <td class="mono small">${esc(r.database_name || '—')}</td>
+                    <td>${pill(String(r.restore_status).toLowerCase())}</td>
+                    <td class="mono small">${r.duration_seconds != null ? `${r.duration_seconds}s` : '—'}</td>
+                    <td class="small">${esc(r.executor?.email || 'system')}</td>
+                    <td class="text-right">
+                        ${r.error_message
+                            ? `<button type="button" class="btn btn-ghost btn-sm" data-restore-detail="${esc(JSON.stringify(r.error_message))}">Error</button>`
+                            : '<span class="muted small">—</span>'}
+                    </td>
+                </tr>
+            `).join('');
+    }
+
+    renderPaginationBar(document.querySelector('[data-restores-pager]'), pagination, {
+        perPage: restorePerPage,
+        onPageChange: (page) => {
+            restorePage = page;
+            loadRestores().catch((e) => toast(e.message, 'error'));
+        },
+        onPerPageChange: (nextPerPage) => {
+            restorePerPage = nextPerPage;
+            restorePage = 1;
+            localStorage.setItem('sysadmin-restore-per-page', String(nextPerPage));
+            loadRestores().catch((e) => toast(e.message, 'error'));
+        },
+    });
+}
+
+function switchBackupTab(tab) {
+    if (!['backups', 'restore'].includes(tab)) tab = 'backups';
+    activeBackupTab = tab;
+    localStorage.setItem('sysadmin-active-backup-tab', tab);
+    document.querySelectorAll('[data-backup-tab]').forEach((b) => b.classList.toggle('is-active', b.dataset.backupTab === tab));
+    document.querySelectorAll('[data-backup-view]').forEach((v) => { v.hidden = v.dataset.backupView !== tab; });
+    if (tab === 'restore') loadRestores().catch((e) => toast(e.message, 'error'));
+}
+
 function setDrawer(open) {
     document.querySelector('[data-sidebar]')?.classList.toggle('is-open', open);
     const backdrop = document.querySelector('[data-drawer-backdrop]');
@@ -591,7 +923,11 @@ function setDrawer(open) {
 function refreshActiveTab(silent = false) {
     const onError = (e) => { if (!silent) toast(e.message, 'error'); };
     if (activeTab === 'health') loadHealth().catch(onError);
-    if (activeTab === 'backups') loadBackups().catch(onError);
+    if (activeTab === 'users') loadUsers().catch(onError);
+    if (activeTab === 'backups') {
+        loadBackups().catch(onError);
+        if (activeBackupTab === 'restore') loadRestores().catch(onError);
+    }
     if (activeTab === 'logs') loadLogs().catch(onError);
     if (activeTab === 'config' && !silent) loadConfig().catch(onError);
     if (activeTab === 'ops') loadFailedJobs().catch(onError);
@@ -632,6 +968,9 @@ document.querySelector('[data-sidebar-collapse]')?.addEventListener('click', () 
 document.querySelectorAll('[data-log-type]').forEach((b) => {
     b.classList.toggle('is-active', b.dataset.logType === activeLogType);
 });
+
+// Restore remembered backup sub-tab
+switchBackupTab(localStorage.getItem('sysadmin-active-backup-tab') || 'backups');
 
 // Initial render + restore remembered tab/section + start real-time polling
 renderHealth(bootstrap.health);
@@ -676,18 +1015,78 @@ document.querySelector('[data-theme-toggle]')?.addEventListener('click', () => {
 });
 document.querySelector('[data-refresh-all]')?.addEventListener('click', () => refreshActiveTab(false));
 
-// Keyboard shortcuts (1-5 tabs, R refresh, Esc close modal/drawer)
+// Keyboard shortcuts (1-6 tabs, R refresh, Esc close modal/drawer)
 document.addEventListener('keydown', (e) => {
     if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
-    const tabs = ['health', 'logs', 'backups', 'config', 'ops'];
-    if (e.key >= '1' && e.key <= '5') switchTab(tabs[Number(e.key) - 1]);
+    const tabs = ['health', 'logs', 'users', 'backups', 'config', 'ops'];
+    if (e.key >= '1' && e.key <= '6') switchTab(tabs[Number(e.key) - 1]);
     if (e.key === 'r' || e.key === 'R') refreshActiveTab(false);
     if (e.key === 'Escape') {
         setDrawer(false);
         const modal = document.querySelector('[data-restore-modal]');
         if (modal) modal.hidden = true;
+        const userModal = document.querySelector('[data-user-modal]');
+        if (userModal) userModal.hidden = true;
+        const errorModal = document.querySelector('[data-error-modal]');
+        if (errorModal) errorModal.hidden = true;
     }
 });
+
+// Users controls (debounced search, filters, pagination)
+document.querySelector('[data-user-reload]')?.addEventListener('click', () => { userPage = 1; loadUsers().catch((e) => toast(e.message, 'error')); });
+document.querySelector('[data-user-role-filter]')?.addEventListener('change', () => loadUsers().catch((e) => toast(e.message, 'error')));
+document.querySelector('[data-user-status-filter]')?.addEventListener('change', () => loadUsers().catch((e) => toast(e.message, 'error')));
+document.querySelector('[data-user-search]')?.addEventListener('input', () => {
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => { userPage = 1; loadUsers().catch((e) => toast(e.message, 'error')); }, 300);
+});
+
+// Role select drives the venue field visibility inside the user modal
+document.querySelector('[data-user-role-select]')?.addEventListener('change', (e) => toggleUserVenueField(e.currentTarget.value));
+document.querySelector('[data-user-cancel]')?.addEventListener('click', () => {
+    const modal = document.querySelector('[data-user-modal]');
+    if (modal) modal.hidden = true;
+});
+
+document.querySelector('[data-user-form]')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const submitBtn = form.querySelector('[data-user-save]');
+    const errorEl = form.querySelector('[data-user-form-error]');
+    errorEl.hidden = true;
+
+    const id = form.querySelector('[data-user-id]').value;
+    const payload = {
+        name: form.elements.namedItem('name').value.trim(),
+        email: form.elements.namedItem('email').value.trim(),
+        phone: form.elements.namedItem('phone').value.trim(),
+        role: form.elements.namedItem('role').value,
+    };
+    if (form.elements.namedItem('password').value) payload.password = form.elements.namedItem('password').value;
+    const venueId = form.elements.namedItem('venue_id')?.value;
+    if (['owner', 'staff', 'organizer'].includes(payload.role) && venueId) payload.venue_id = Number(venueId);
+
+    try {
+        await withLoading(submitBtn, async () => {
+            const res = await api(id ? `/users/${id}` : '/users', {
+                method: id ? 'PATCH' : 'POST',
+                body: JSON.stringify(payload),
+            });
+            document.querySelector('[data-user-modal]').hidden = true;
+            toast(res.message || 'Account saved.');
+            await loadUsers();
+        }, 'Saving…');
+    } catch (err) {
+        errorEl.textContent = err.message;
+        errorEl.hidden = false;
+    }
+});
+
+// Backup sub-tabs (Backups / Restore)
+document.querySelectorAll('[data-backup-tab]').forEach((btn) => btn.addEventListener('click', () => switchBackupTab(btn.dataset.backupTab)));
+
+// Error log source select + level select for the errors view
+document.querySelector('[data-log-source]')?.addEventListener('change', () => { activeLogPage = 1; loadLogs().catch((e) => toast(e.message, 'error')); });
 
 // Logs controls (debounced search, level select, pagination)
 document.querySelectorAll('[data-log-type]').forEach((btn) => btn.addEventListener('click', () => {
@@ -894,6 +1293,99 @@ document.addEventListener('click', async (e) => {
                 toast('All failed jobs flushed.');
                 await loadFailedJobs();
             }, 'Flushing…');
+        } else if (target.dataset.action === 'add-user') {
+            await openUserModal();
+        } else if (target.dataset.editUser) {
+            const res = await api(`/users/${target.dataset.editUser}`);
+            await openUserModal(res.data);
+        } else if (target.dataset.suspendUser) {
+            const reason = window.prompt('Why is this account being suspended? (visible to the user, min 10 chars)');
+            if (!reason || reason.trim().length < 10) return;
+            await withLoading(target, async () => {
+                const res = await api(`/users/${target.dataset.suspendUser}/status`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ status: 'suspended', reason: reason.trim() }),
+                });
+                toast(res.message || 'Account suspended.');
+                await loadUsers();
+            }, 'Suspending…');
+        } else if (target.dataset.unsuspendUser) {
+            await withLoading(target, async () => {
+                const res = await api(`/users/${target.dataset.unsuspendUser}/status`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ status: 'active' }),
+                });
+                toast(res.message || 'Account reactivated.');
+                await loadUsers();
+            }, 'Reactivating…');
+        } else if (target.dataset.deleteUser) {
+            if (!window.confirm(`Delete ${target.dataset.deleteName || 'this user'}'s account? Their bookings and payments stay in history under an anonymized name.`)) return;
+            await withLoading(target, async () => {
+                const res = await api(`/users/${target.dataset.deleteUser}`, { method: 'DELETE' });
+                toast(res.message || 'Account deleted.');
+                await loadUsers();
+            }, 'Deleting…');
+        } else if (target.dataset.action === 'clear-errors') {
+            const source = document.querySelector('[data-log-source]')?.value || '';
+            const level = document.querySelector('[data-log-level]')?.value || '';
+            const scope = [source, level].filter(Boolean).join(', ') || 'ALL errors';
+            if (!window.confirm(`Clear ${scope} from the error log? This permanently deletes the matching entries.`)) return;
+            await withLoading(target, async () => {
+                const res = await api('/error-logs/clear', {
+                    method: 'POST',
+                    body: JSON.stringify({ source: source || undefined, level: level || undefined, confirm: true }),
+                });
+                toast(res.message || 'Error log cleared.');
+                await loadLogs();
+            }, 'Clearing…');
+        } else if (target.dataset.viewError) {
+            await openErrorModal(target.dataset.viewError);
+        } else if (target.dataset.copyErrorId) {
+            await navigator.clipboard.writeText(target.dataset.copyErrorId);
+            toast(`Copied error ID ${target.dataset.copyErrorId}.`);
+        } else if (target.dataset.deleteError) {
+            if (!window.confirm('Delete this error entry?')) return;
+            await withLoading(target, async () => {
+                await api(`/error-logs/${target.dataset.deleteError}`, { method: 'DELETE' });
+                document.querySelector('[data-error-modal]').hidden = true;
+                toast('Error entry deleted.');
+                await loadLogs();
+            }, 'Deleting…');
+        } else if (target.hasAttribute('data-error-delete')) {
+            if (!activeError) return;
+            if (!window.confirm(`Delete error ${activeError.public_id}?`)) return;
+            await withLoading(target, async () => {
+                await api(`/error-logs/${activeError.id}`, { method: 'DELETE' });
+                document.querySelector('[data-error-modal]').hidden = true;
+                toast(`Error ${activeError.public_id} deleted.`);
+                activeError = null;
+                await loadLogs();
+            }, 'Deleting…');
+        } else if (target.hasAttribute('data-error-close')) {
+            document.querySelector('[data-error-modal]').hidden = true;
+        } else if (target.hasAttribute('data-error-copy-stack')) {
+            const pre = document.querySelector('[data-error-stack]');
+            await navigator.clipboard.writeText(pre?.textContent || '');
+            toast('Stack trace copied to clipboard.');
+        } else if (target.hasAttribute('data-error-copy-all')) {
+            if (!activeError) return;
+            const text = [
+                `Error ID: ${activeError.public_id}`,
+                `Source: ${activeError.source} · Level: ${String(activeError.level).toUpperCase()}`,
+                `Occurred: ${new Date(activeError.occurred_at).toISOString()}`,
+                `Exception: ${activeError.exception_class || '—'}`,
+                `Location: ${activeError.file || '—'}${activeError.line != null ? `:${activeError.line}` : ''}`,
+                `URL: ${activeError.url || '—'}`,
+                `User: ${activeError.user?.email || '—'}`,
+                '',
+                `Message: ${activeError.message}`,
+                '',
+                activeError.stack_trace || '(no stack trace)',
+            ].join('\n');
+            await navigator.clipboard.writeText(text);
+            toast(`Copied error ${activeError.public_id} to clipboard.`);
+        } else if (target.dataset.restoreDetail) {
+            window.alert(target.dataset.restoreDetail);
         }
     } catch (err) {
         toast(err.message, 'error');

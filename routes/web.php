@@ -1,11 +1,14 @@
 <?php
 
 use App\Http\Controllers\Api\V1\Admin\DatabaseBackupController;
+use App\Http\Controllers\Api\V1\Admin\DatabaseBackupLogController;
 use App\Http\Controllers\Api\V1\Admin\DatabaseBackupScheduleController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemConfigController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemErrorLogController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemHealthController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemLogController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemOperationsController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemUserController;
 use App\Http\Controllers\ApiDocumentationController;
 use App\Http\Controllers\DataModelDocumentationController;
 use App\Http\Controllers\SysadminPanelController;
@@ -66,6 +69,19 @@ Route::prefix('sysadmin')->group(function (): void {
             Route::get('/logs/backups', [SystemLogController::class, 'backups'])->name('logs.backups');
             Route::get('/logs/application', [SystemLogController::class, 'application'])->name('logs.application');
 
+            Route::get('/error-logs', [SystemErrorLogController::class, 'index'])->name('error_logs.index');
+            Route::get('/error-logs/{errorLog}', [SystemErrorLogController::class, 'show'])->whereNumber('errorLog')->name('error_logs.show');
+            Route::delete('/error-logs/{errorLog}', [SystemErrorLogController::class, 'destroy'])->whereNumber('errorLog')->name('error_logs.destroy');
+            Route::post('/error-logs/clear', [SystemErrorLogController::class, 'clear'])->middleware('throttle:sensitive')->name('error_logs.clear');
+
+            Route::get('/users', [SystemUserController::class, 'index'])->name('users.index');
+            Route::get('/users/venues', [SystemUserController::class, 'venues'])->name('users.venues');
+            Route::post('/users', [SystemUserController::class, 'store'])->middleware('throttle:resource-creation')->name('users.store');
+            Route::get('/users/{user}', [SystemUserController::class, 'show'])->whereNumber('user')->name('users.show');
+            Route::patch('/users/{user}', [SystemUserController::class, 'update'])->whereNumber('user')->name('users.update');
+            Route::patch('/users/{user}/status', [SystemUserController::class, 'updateStatus'])->middleware('throttle:sensitive')->whereNumber('user')->name('users.status');
+            Route::delete('/users/{user}', [SystemUserController::class, 'destroy'])->middleware('throttle:sensitive')->whereNumber('user')->name('users.destroy');
+
             Route::get('/config', [SystemConfigController::class, 'show'])->name('config.show');
             Route::patch('/config', [SystemConfigController::class, 'update'])->middleware('throttle:sensitive')->name('config.update');
             Route::post('/config/reset', [SystemConfigController::class, 'reset'])->middleware('throttle:sensitive')->name('config.reset');
@@ -89,5 +105,7 @@ Route::prefix('sysadmin')->group(function (): void {
             Route::get('/backup-schedules', [DatabaseBackupScheduleController::class, 'index'])->name('backup_schedules.index');
             Route::patch('/backup-schedules/{schedule}', [DatabaseBackupScheduleController::class, 'update'])->whereNumber('schedule')->name('backup_schedules.update');
             Route::post('/backup-schedules/{schedule}/run', [DatabaseBackupScheduleController::class, 'run'])->middleware('throttle:resource-creation')->whereNumber('schedule')->name('backup_schedules.run');
+
+            Route::get('/database-restores', [DatabaseBackupLogController::class, 'restores'])->name('database_restores.index');
         });
 });

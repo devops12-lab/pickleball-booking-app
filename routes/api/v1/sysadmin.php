@@ -5,9 +5,11 @@ use App\Http\Controllers\Api\V1\Admin\DatabaseBackupLogController;
 use App\Http\Controllers\Api\V1\Admin\DatabaseBackupScheduleController;
 use App\Http\Controllers\Api\V1\Auth\SysadminAuthController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemConfigController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemErrorLogController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemHealthController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemLogController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemOperationsController;
+use App\Http\Controllers\Api\V1\Sysadmin\SystemUserController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -45,6 +47,23 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:sysadmin', 'throttle:
         Route::get('/email', [SystemLogController::class, 'email'])->name('email');
         Route::get('/backups', [SystemLogController::class, 'backups'])->name('backups');
         Route::get('/application', [SystemLogController::class, 'application'])->name('application');
+    });
+
+    Route::prefix('error-logs')->name('error_logs.')->group(function (): void {
+        Route::get('/', [SystemErrorLogController::class, 'index'])->middleware('permission:system_logs.view')->name('index');
+        Route::get('/{errorLog}', [SystemErrorLogController::class, 'show'])->middleware('permission:system_logs.view')->whereNumber('errorLog')->name('show');
+        Route::delete('/{errorLog}', [SystemErrorLogController::class, 'destroy'])->middleware(['permission:system_logs.view', 'throttle:sensitive'])->whereNumber('errorLog')->name('destroy');
+        Route::post('/clear', [SystemErrorLogController::class, 'clear'])->middleware(['permission:system_logs.view', 'throttle:sensitive'])->name('clear');
+    });
+
+    Route::prefix('users')->name('users.')->group(function (): void {
+        Route::get('/', [SystemUserController::class, 'index'])->name('index');
+        Route::get('/venues', [SystemUserController::class, 'venues'])->name('venues');
+        Route::post('/', [SystemUserController::class, 'store'])->middleware('throttle:resource-creation')->name('store');
+        Route::get('/{user}', [SystemUserController::class, 'show'])->whereNumber('user')->name('show');
+        Route::patch('/{user}', [SystemUserController::class, 'update'])->whereNumber('user')->name('update');
+        Route::patch('/{user}/status', [SystemUserController::class, 'updateStatus'])->middleware('throttle:sensitive')->whereNumber('user')->name('status');
+        Route::delete('/{user}', [SystemUserController::class, 'destroy'])->middleware('throttle:sensitive')->whereNumber('user')->name('destroy');
     });
 
     Route::prefix('config')->name('config.')->group(function (): void {

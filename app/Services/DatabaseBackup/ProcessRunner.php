@@ -35,6 +35,8 @@ class ProcessRunner
             $this->ensureDirectoryExists(dirname($stdoutPath));
         }
 
+        $this->useWritableProcessTempDirectory();
+
         $process = new Process($command, base_path(), $environment, null, $timeout);
         $process->setTimeout($timeout);
 
@@ -120,5 +122,77 @@ class ProcessRunner
         if (! @mkdir($directory, 0755, true) && ! is_dir($directory)) {
             throw new BackupException('The backup directory could not be created.');
         }
+    }
+
+    /**
+     * Point the PHP process temp directory at a guaranteed-writable location
+     * before spawning a process.
+     *
+     * On Windows, Symfony's WindowsPipes creates `sf_proc_XX.lock` files in
+     * `sys_get_temp_dir()`. When the serving PHP process (Herd/service/web
+     * server) has no writable TMP/TEMP, that resolves to C:\WINDOWS and the
+     * dump/restore dies with "A temporary file could not be opened...". PHP
+     * resolves `sys_get_temp_dir()` from the TMP/TEMP environment variables at
+     * call time, so repointing them here fixes every later process spawn.
+     */
+    private function useWritableProcessTempDirectory(): void
+    {
+        $candidates = array_values(array_filter([
+            (string) config('database-backup.process_temp_dir', ''),
+            storage_path('framework/cache/db-processes'),
+            (string) sys_get_temp_dir(),
+        ]));
+
+        foreach ($candidates as $candidate) {
+            try {
+                $this->ensureDirectoryExists($candidate);
+            } catch (BackupException) {
+                continue;
+            }
+
+            if (! $this->isUsableTempDirectory($candidate)) {
+                continue;
+            }
+
+            $normalized = rtrim($candidate, '\\/');
+
+            if ($normalized === rtrim((string) sys_get_temp_dir(), '\\/')) {
+                return; // Already writable; nothing to repoint.
+            }
+
+            // sys_get_temp_dir() honours the sys_temp_dir ini first, then the
+            // TMP/TEMP environment variables — cover both so the Symfony pipes
+            // always resolve to the writable directory.
+            @ini_set('sys_temp_dir', $normalized);
+            putenv('TMP='.$normalized);
+            putenv('TEMP='.$normalized);
+            $_ENV['TMP'] = $normalized;
+            $_ENV['TEMP'] = $normalized;
+            $_SERVER['TMP'] = $normalized;
+            $_SERVER['TEMP'] = $normalized;
+
+            return;
+        }
+    }
+
+    /**
+     * A real write probe: Windows is_writable() can report true for
+     * ACL-restricted directories such as C:\WINDOWS.
+     */
+    private function isUsableTempDirectory(string $directory): bool
+    {
+        if (! is_dir($directory)) {
+            return false;
+        }
+
+        $probe = @tempnam($directory, 'sf_probe');
+
+        if ($probe === false || ! str_starts_with($probe, rtrim($directory, '\\/'))) {
+            return false;
+        }
+
+        @unlink($probe);
+
+        return true;
     }
 }

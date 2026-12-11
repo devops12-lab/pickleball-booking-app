@@ -233,7 +233,9 @@ class DatabaseRestoreService
             $restoredBackup = DatabaseBackup::query()->where('uuid', $backupUuid)->first();
 
             $completedAt = CarbonImmutable::now();
-            $durationSeconds = max(0, $startedAt->diffInSeconds($completedAt));
+            // diffInSeconds() returns a float in Carbon 3; round explicitly so
+            // the int cast never triggers a precision deprecation.
+            $durationSeconds = (int) max(0, round($startedAt->diffInSeconds($completedAt)));
             $completedMetadata = array_merge((array) $log->metadata, [
                 'checksum_verified' => $backup->checksum_sha256 !== null,
                 'database' => $target->database,
@@ -269,7 +271,7 @@ class DatabaseRestoreService
             $log->forceFill([
                 'restore_status' => RestoreStatus::Failed,
                 'completed_at' => CarbonImmutable::now(),
-                'duration_seconds' => max(0, $startedAt->diffInSeconds(CarbonImmutable::now())),
+                'duration_seconds' => (int) max(0, round($startedAt->diffInSeconds(CarbonImmutable::now()))),
                 'error_message' => $this->backups->sanitize($exception->getMessage()),
             ])->save();
 

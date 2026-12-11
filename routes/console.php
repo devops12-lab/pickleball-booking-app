@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\AuditLog;
+use App\Models\ErrorLog;
 use App\Services\Sysadmin\SystemHealthService;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
@@ -21,6 +22,13 @@ Schedule::command('model:prune', ['--model' => [AuditLog::class]])
     ->dailyAt('03:30')
     ->timezone((string) config('database-backup.timezone', 'Asia/Manila'))
     ->when(static fn (): bool => (bool) config('audit.prune_enabled', true))
+    ->withoutOverlapping(30)
+    ->onOneServer();
+
+Schedule::command('model:prune', ['--model' => [ErrorLog::class]])
+    ->dailyAt('03:45')
+    ->timezone((string) config('database-backup.timezone', 'Asia/Manila'))
+    ->when(static fn (): bool => (bool) config('error-log.prune_enabled', true))
     ->withoutOverlapping(30)
     ->onOneServer();
 

@@ -510,7 +510,9 @@ class DatabaseBackupService
 
     private function durationSince(CarbonImmutable $startedAt): int
     {
-        return max(0, $startedAt->diffInSeconds(CarbonImmutable::now()));
+        // diffInSeconds() returns a float in Carbon 3; round explicitly so the
+        // int cast never triggers a precision deprecation.
+        return (int) max(0, round($startedAt->diffInSeconds(CarbonImmutable::now())));
     }
 
     /**

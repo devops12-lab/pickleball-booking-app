@@ -78,6 +78,8 @@ let activeError = null;
 let failedJobsPage = 1;
 let failedJobsPerPage = getStoredPerPage('sysadmin-jobs-per-page', 25);
 let pendingRestoreId = null;
+const selectedBackups = new Set();
+const selectedRestores = new Set();
 let liveEnabled = true;
 let liveIntervalMs = 10000;
 let liveTimer = null;
@@ -277,9 +279,10 @@ async function loadBackups() {
     const body = document.querySelector('[data-backups-body]');
     if (body) {
         body.innerHTML = rows.length === 0
-            ? '<tr><td colspan="7" class="muted">No database snapshots yet.</td></tr>'
+            ? '<tr><td colspan="8" class="muted">No database snapshots yet.</td></tr>'
             : rows.map((b) => `
                 <tr>
+                    <td class="text-center"><input type="checkbox" data-select-backup="${b.id}" ${selectedBackups.has(String(b.id)) ? 'checked' : ''} aria-label="Select ${esc(b.filename)}"></td>
                     <td class="mono small">${esc(b.filename)}</td>
                     <td>${esc(b.backup_type)}</td>
                     <td>${pill(b.status)}</td>
@@ -310,6 +313,8 @@ async function loadBackups() {
             loadBackups().catch((e) => toast(e.message, 'error'));
         },
     });
+
+    syncBulkSelection('backups');
 
     const schedBody = document.querySelector('[data-schedules-body]');
     const schedRows = schedulesRes.data || [];
@@ -872,9 +877,10 @@ async function loadRestores() {
     const body = document.querySelector('[data-restores-body]');
     if (body) {
         body.innerHTML = items.length === 0
-            ? '<tr><td colspan="7" class="muted">No restore operations have been run yet.</td></tr>'
+            ? '<tr><td colspan="8" class="muted">No restore operations have been run yet.</td></tr>'
             : items.map((r) => `
                 <tr>
+                    <td class="text-center"><input type="checkbox" data-select-restore="${r.id}" ${selectedRestores.has(String(r.id)) ? 'checked' : ''} aria-label="Select restore ${esc(r.original_filename || r.backup?.filename || `#${r.database_backup_id ?? ''}`)}"></td>
                     <td class="small muted">${esc(r.started_at ? new Date(r.started_at).toLocaleString() : '—')}</td>
                     <td class="mono small" title="${esc(r.original_filename || r.backup?.filename || '')}">${esc(r.original_filename || r.backup?.filename || `#${r.database_backup_id ?? '—'}`)}</td>
                     <td class="mono small">${esc(r.database_name || '—')}</td>
@@ -903,6 +909,35 @@ async function loadRestores() {
             loadRestores().catch((e) => toast(e.message, 'error'));
         },
     });
+
+    syncBulkSelection('restores');
+}
+
+/**
+ * Reflect the current selection in the UI: row checkboxes, the header
+ * select-all state, and the visibility/label of each "Delete Selected"
+ * button.
+ */
+function syncBulkSelection(kind) {
+    const selected = kind === 'backups' ? selectedBackups : selectedRestores;
+    const rowAttr = kind === 'backups' ? 'data-select-backup' : 'data-select-restore';
+    const selectAll = document.querySelector(`[data-select-all="${kind}"]`);
+    const action = kind === 'backups' ? 'bulk-delete-backups' : 'bulk-delete-restores';
+    const button = document.querySelector(`[data-action="${action}"]`);
+
+    if (selectAll) {
+        const rowBoxes = [...document.querySelectorAll(`[${rowAttr}]`)];
+        const checkedCount = rowBoxes.filter((box) => selected.has(String(box.getAttribute(rowAttr)))).length;
+        selectAll.checked = rowBoxes.length > 0 && checkedCount === rowBoxes.length;
+        selectAll.indeterminate = checkedCount > 0 && checkedCount < rowBoxes.length;
+    }
+
+    if (button) {
+        button.hidden = selected.size === 0;
+        button.textContent = selected.size === 0
+            ? 'Delete Selected'
+            : `Delete Selected (${selected.size})`;
+    }
 }
 
 function switchBackupTab(tab) {
@@ -1157,6 +1192,34 @@ document.addEventListener('change', async (e) => {
     }
 });
 
+// Bulk selection checkboxes for the Backups / Restore tables
+document.addEventListener('change', (e) => {
+    const rowBox = e.target.closest('[data-select-backup],[data-select-restore]');
+    if (rowBox) {
+        const kind = rowBox.hasAttribute('data-select-backup') ? 'backups' : 'restores';
+        const selected = kind === 'backups' ? selectedBackups : selectedRestores;
+        const id = String(rowBox.getAttribute(kind === 'backups' ? 'data-select-backup' : 'data-select-restore'));
+        if (rowBox.checked) selected.add(id);
+        else selected.delete(id);
+        syncBulkSelection(kind);
+        return;
+    }
+
+    const selectAll = e.target.closest('[data-select-all]');
+    if (!selectAll) return;
+    const kind = selectAll.dataset.selectAll;
+    const selected = kind === 'backups' ? selectedBackups : selectedRestores;
+    const rowAttr = kind === 'backups' ? 'data-select-backup' : 'data-select-restore';
+
+    document.querySelectorAll(`[${rowAttr}]`).forEach((box) => {
+        const id = String(box.getAttribute(rowAttr));
+        if (selectAll.checked) selected.add(id);
+        else selected.delete(id);
+        box.checked = selectAll.checked;
+    });
+    syncBulkSelection(kind);
+});
+
 // Click actions
 document.addEventListener('click', async (e) => {
     const target = e.target.closest('button');
@@ -1384,6 +1447,34 @@ document.addEventListener('click', async (e) => {
             ].join('\n');
             await navigator.clipboard.writeText(text);
             toast(`Copied error ${activeError.public_id} to clipboard.`);
+        } else if (target.dataset.action === 'bulk-delete-backups') {
+            const ids = [...selectedBackups];
+            if (ids.length === 0) { toast('Select at least one snapshot first.', 'error'); return; }
+            if (!window.confirm(`Delete ${ids.length} backup snapshot${ids.length === 1 ? '' : 's'} permanently? Their dump files are removed too.`)) return;
+            await withLoading(target, async () => {
+                const res = await api('/database-backups/bulk-delete', {
+                    method: 'POST',
+                    body: JSON.stringify({ ids, confirm: true }),
+                });
+                selectedBackups.clear();
+                const failed = res.data?.failed || [];
+                toast(res.message || 'Backups deleted.');
+                if (failed.length > 0) toast(`${failed.length} could not be deleted (see reasons in the table).`, 'error');
+                await loadBackups();
+            }, 'Deleting…');
+        } else if (target.dataset.action === 'bulk-delete-restores') {
+            const ids = [...selectedRestores];
+            if (ids.length === 0) { toast('Select at least one restore entry first.', 'error'); return; }
+            if (!window.confirm(`Remove ${ids.length} restore log entr${ids.length === 1 ? 'y' : 'ies'} from the history? The backup snapshots stay.`)) return;
+            await withLoading(target, async () => {
+                const res = await api('/database-restores/bulk-delete', {
+                    method: 'POST',
+                    body: JSON.stringify({ ids, confirm: true }),
+                });
+                selectedRestores.clear();
+                toast(res.message || 'Restore logs deleted.');
+                await loadRestores();
+            }, 'Deleting…');
         } else if (target.dataset.restoreDetail) {
             window.alert(target.dataset.restoreDetail);
         }

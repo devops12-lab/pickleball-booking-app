@@ -2,6 +2,7 @@
 
 use App\Jobs\CreateDatabaseBackupJob;
 use App\Models\DatabaseBackup;
+use App\Models\DatabaseRestoreLog;
 use Database\Seeders\PlatformAdminSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Http\UploadedFile;
@@ -271,4 +272,131 @@ test('the audit log for a backup can be listed', function (): void {
         ->getJson('/api/v1/sysadmin/database-backups/audit-logs?backup_id='.$backup->id)
         ->assertOk()
         ->assertJsonPath('data.0.action', 'backup.deleted');
+});
+
+test('an administrator can bulk delete completed backups and their files', function (): void {
+    $paths = [
+        'database-backups/bulk-a.sql',
+        'database-backups/bulk-b.sql',
+    ];
+
+    foreach ($paths as $path) {
+        Storage::disk('local')->put($path, "PRAGMA foreign_keys=OFF;\n");
+    }
+
+    $first = makeDatabaseBackup(['storage_path' => $paths[0], 'filename' => 'bulk-a.sql']);
+    $second = makeDatabaseBackup(['storage_path' => $paths[1], 'filename' => 'bulk-b.sql']);
+
+    $this->actingAs($this->admin)
+        ->postJson('/api/v1/sysadmin/database-backups/bulk-delete', [
+            'ids' => [$first->id, $second->id],
+            'confirm' => true,
+        ])
+        ->assertOk()
+        ->assertJsonPath('data.deleted', 2)
+        ->assertJsonPath('data.failed', []);
+
+    expect($first->fresh()->status->value)->toBe('deleted')
+        ->and($second->fresh()->status->value)->toBe('deleted');
+
+    foreach ($paths as $path) {
+        Storage::disk('local')->assertMissing($path);
+    }
+});
+
+test('bulk delete reports per-item failures instead of aborting the batch', function (): void {
+    $path = 'database-backups/bulk-keep.sql';
+    Storage::disk('local')->put($path, "PRAGMA foreign_keys=OFF;\n");
+
+    $completed = makeDatabaseBackup(['storage_path' => $path, 'filename' => 'bulk-completed.sql']);
+    $running = makeDatabaseBackup(['status' => 'processing', 'filename' => 'bulk-running.sql']);
+
+    $response = $this->actingAs($this->admin)
+        ->postJson('/api/v1/sysadmin/database-backups/bulk-delete', [
+            'ids' => [$completed->id, $running->id, 999999],
+            'confirm' => true,
+        ])
+        ->assertOk()
+        ->assertJsonPath('data.deleted', 1);
+
+    $failed = collect($response->json('data.failed'));
+
+    expect($completed->fresh()->status->value)->toBe('deleted')
+        ->and($running->fresh()->status->value)->toBe('processing')
+        ->and($failed->pluck('id'))->toContain($running->id)
+        ->and($failed->pluck('id'))->toContain(999999);
+
+    Storage::disk('local')->assertMissing($path);
+});
+
+test('bulk delete without confirmation is rejected', function (): void {
+    $backup = makeDatabaseBackup();
+
+    $this->actingAs($this->admin)
+        ->postJson('/api/v1/sysadmin/database-backups/bulk-delete', [
+            'ids' => [$backup->id],
+        ])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('confirm');
+
+    expect($backup->fresh()->status->value)->toBe('completed');
+});
+
+test('bulk delete with an empty id list is rejected', function (): void {
+    $this->actingAs($this->admin)
+        ->postJson('/api/v1/sysadmin/database-backups/bulk-delete', [
+            'ids' => [],
+            'confirm' => true,
+        ])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('ids');
+});
+
+test('a restore log can be deleted without touching the backup snapshot', function (): void {
+    $backup = makeDatabaseBackup();
+    $log = DatabaseRestoreLog::query()->create([
+        'database_backup_id' => $backup->id,
+        'original_filename' => $backup->filename,
+        'database_driver' => 'sqlite',
+        'database_name' => 'testing',
+        'restore_status' => 'completed',
+        'started_at' => now(),
+        'completed_at' => now(),
+        'duration_seconds' => 2,
+        'executed_by' => $this->admin->id,
+    ]);
+
+    $this->actingAs($this->admin)
+        ->deleteJson('/api/v1/sysadmin/database-backups/operations/'.$log->id)
+        ->assertOk()
+        ->assertJsonPath('data.deleted', true);
+
+    expect(DatabaseRestoreLog::query()->find($log->id))->toBeNull()
+        ->and(DatabaseBackup::query()->find($backup->id))->not->toBeNull();
+});
+
+test('restore logs can be bulk deleted while backups stay in place', function (): void {
+    $backup = makeDatabaseBackup();
+    $logs = collect(range(1, 3))->map(fn (int $i): DatabaseRestoreLog => DatabaseRestoreLog::query()->create([
+        'database_backup_id' => $backup->id,
+        'original_filename' => $backup->filename,
+        'database_driver' => 'sqlite',
+        'database_name' => 'testing',
+        'restore_status' => 'completed',
+        'started_at' => now(),
+        'completed_at' => now(),
+        'duration_seconds' => $i,
+        'executed_by' => $this->admin->id,
+    ]));
+
+    $this->actingAs($this->admin)
+        ->postJson('/api/v1/sysadmin/database-backups/operations/bulk-delete', [
+            'ids' => $logs->take(2)->pluck('id')->all(),
+            'confirm' => true,
+        ])
+        ->assertOk()
+        ->assertJsonPath('data.deleted', 2);
+
+    expect(DatabaseRestoreLog::query()->count())->toBe(1)
+        ->and(DatabaseBackup::query()->find($backup->id))->not->toBeNull();
 });

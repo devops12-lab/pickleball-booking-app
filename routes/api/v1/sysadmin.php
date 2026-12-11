@@ -88,10 +88,13 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:sysadmin', 'throttle:
         Route::get('/', [DatabaseBackupController::class, 'index'])->middleware('permission:database_backups.view')->name('index');
         Route::post('/', [DatabaseBackupController::class, 'store'])->middleware(['permission:database_backups.create', 'throttle:resource-creation'])->name('store');
         Route::post('/upload', [DatabaseBackupController::class, 'upload'])->middleware(['permission:database_backups.create', 'throttle:resource-creation'])->name('upload');
+        Route::post('/bulk-delete', [DatabaseBackupController::class, 'bulkDestroy'])->middleware(['permission:database_backups.delete', 'throttle:sensitive'])->name('bulk_destroy');
         Route::post('/restore-upload', [DatabaseBackupController::class, 'restoreUploaded'])->middleware(['permission:database_backups.create', 'permission:database_backups.restore', 'throttle:sensitive'])->name('restore_upload');
         Route::get('/monitoring', [DatabaseBackupController::class, 'monitoring'])->middleware('permission:database_backups.view')->name('monitoring');
         Route::get('/operations', [DatabaseBackupLogController::class, 'restores'])->middleware('permission:database_backups.view')->name('operations.index');
         Route::get('/operations/{restoreLog}', [DatabaseBackupLogController::class, 'showRestore'])->middleware('permission:database_backups.view')->whereNumber('restoreLog')->name('operations.show');
+        Route::post('/operations/bulk-delete', [DatabaseBackupLogController::class, 'bulkDestroyRestores'])->middleware(['permission:database_backups.delete', 'throttle:sensitive'])->name('operations.bulk_destroy');
+        Route::delete('/operations/{restoreLog}', [DatabaseBackupLogController::class, 'destroyRestore'])->middleware(['permission:database_backups.delete', 'throttle:sensitive'])->whereNumber('restoreLog')->name('operations.destroy');
         Route::get('/audit-logs', [DatabaseBackupLogController::class, 'auditLogs'])->middleware('permission:database_backups.view')->name('audit_logs');
         Route::get('/{backup}', [DatabaseBackupController::class, 'show'])->middleware('permission:database_backups.view')->whereNumber('backup')->name('show');
         Route::get('/{backup}/download', [DatabaseBackupController::class, 'download'])->middleware(['permission:database_backups.view', 'throttle:sensitive'])->whereNumber('backup')->name('download');

@@ -284,6 +284,59 @@ class DatabaseBackupController extends Controller
     }
 
     /**
+     * Bulk delete backups. Each selected backup goes through the same
+     * guarded delete path as the single delete, so pending/running
+     * snapshots are reported back as failures instead of aborting the batch.
+     */
+    public function bulkDestroy(Request $request): JsonResponse
+    {
+        Gate::authorize('viewAny', DatabaseBackup::class);
+
+        $validated = $request->validate([
+            'ids' => ['required', 'array', 'min:1', 'max:100'],
+            'ids.*' => ['integer', 'distinct'],
+            'confirm' => ['accepted'],
+        ]);
+
+        $backups = DatabaseBackup::query()
+            ->whereIn('id', $validated['ids'])
+            ->get()
+            ->keyBy('id');
+
+        $deleted = 0;
+        /** @var list<array<string, mixed>> $failed */
+        $failed = [];
+
+        foreach (array_unique($validated['ids']) as $id) {
+            $backup = $backups->get($id);
+
+            if ($backup === null) {
+                $failed[] = ['id' => (int) $id, 'reason' => 'Backup not found.'];
+
+                continue;
+            }
+
+            try {
+                if (! $request->user()->can('delete', $backup)) {
+                    throw new BackupException('You are not allowed to delete this backup.');
+                }
+
+                $this->backups->delete($backup, $request->user(), 'bulk delete');
+                $deleted++;
+            } catch (BackupException $exception) {
+                $failed[] = ['id' => (int) $id, 'reason' => $this->backups->sanitize($exception->getMessage())];
+            }
+        }
+
+        return $this->successResponse(
+            data: ['deleted' => $deleted, 'failed' => $failed],
+            message: $deleted === 0
+                ? 'No backups were deleted.'
+                : sprintf('Deleted %d backup%s.', $deleted, $deleted === 1 ? '' : 's')
+        );
+    }
+
+    /**
      * Backup and restore health for the admin dashboard.
      */
     public function monitoring(): JsonResponse

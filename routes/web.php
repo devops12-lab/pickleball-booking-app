@@ -107,5 +107,9 @@ Route::prefix('sysadmin')->group(function (): void {
             Route::post('/backup-schedules/{schedule}/run', [DatabaseBackupScheduleController::class, 'run'])->middleware('throttle:resource-creation')->whereNumber('schedule')->name('backup_schedules.run');
 
             Route::get('/database-restores', [DatabaseBackupLogController::class, 'restores'])->name('database_restores.index');
+            Route::post('/database-restores/bulk-delete', [DatabaseBackupLogController::class, 'bulkDestroyRestores'])->middleware('throttle:sensitive')->name('database_restores.bulk_destroy');
+            Route::delete('/database-restores/{restoreLog}', [DatabaseBackupLogController::class, 'destroyRestore'])->middleware('throttle:sensitive')->whereNumber('restoreLog')->name('database_restores.destroy');
+
+            Route::post('/database-backups/bulk-delete', [DatabaseBackupController::class, 'bulkDestroy'])->middleware('throttle:sensitive')->name('database_backups.bulk_destroy');
         });
 });

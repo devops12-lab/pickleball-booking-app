@@ -34,6 +34,15 @@ class DatabaseBackupPolicy
     }
 
     /**
+     * Deleting restore history entries (single or bulk) requires the same
+     * delete permission as the backups themselves.
+     */
+    public function deleteRestoreLog(User $user): bool
+    {
+        return $user->isSysadmin() && $user->hasPermission('database_backups.delete');
+    }
+
+    /**
      * Authorize a restore. The backup is optional so the ability can also be
      * checked against the class before a record exists (upload + restore).
      */

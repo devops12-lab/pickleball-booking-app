@@ -196,12 +196,16 @@
                         <div class="card">
                             <div class="card-head">
                                 <h3>Snapshot History</h3>
-                                <span class="muted small" data-backup-count></span>
+                                <div class="btn-row">
+                                    <span class="muted small" data-backup-count></span>
+                                    <button type="button" class="btn btn-danger btn-sm" data-action="bulk-delete-backups" hidden>Delete Selected</button>
+                                </div>
                             </div>
                             <div class="table-wrap">
                                 <table class="table">
                                     <thead>
                                         <tr>
+                                            <th class="text-center"><input type="checkbox" data-select-all="backups" aria-label="Select all snapshots"></th>
                                             <th>Filename</th>
                                             <th>Type</th>
                                             <th>Status</th>
@@ -212,7 +216,7 @@
                                         </tr>
                                     </thead>
                                     <tbody data-backups-body>
-                                        <tr><td colspan="7" class="muted">Loading snapshots…</td></tr>
+                                        <tr><td colspan="8" class="muted">Loading snapshots…</td></tr>
                                     </tbody>
                                 </table>
                             </div>
@@ -246,12 +250,16 @@
                         <div class="card">
                             <div class="card-head">
                                 <h3>Recent Restores</h3>
-                                <span class="muted small" data-restores-count></span>
+                                <div class="btn-row">
+                                    <span class="muted small" data-restores-count></span>
+                                    <button type="button" class="btn btn-danger btn-sm" data-action="bulk-delete-restores" hidden>Delete Selected</button>
+                                </div>
                             </div>
                             <div class="table-wrap">
                                 <table class="table">
                                     <thead>
                                         <tr>
+                                            <th class="text-center"><input type="checkbox" data-select-all="restores" aria-label="Select all restore logs"></th>
                                             <th>Started</th>
                                             <th>Backup</th>
                                             <th>Database</th>
@@ -262,7 +270,7 @@
                                         </tr>
                                     </thead>
                                     <tbody data-restores-body>
-                                        <tr><td colspan="7" class="muted">Loading restore history…</td></tr>
+                                        <tr><td colspan="8" class="muted">Loading restore history…</td></tr>
                                     </tbody>
                                 </table>
                             </div>

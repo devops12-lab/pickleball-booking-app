@@ -59,6 +59,48 @@ class DatabaseBackupLogController extends Controller
     }
 
     /**
+     * Delete one restore-history entry. The log is removed; the backup
+     * snapshot itself is untouched.
+     */
+    public function destroyRestore(Request $request, DatabaseRestoreLog $restoreLog): JsonResponse
+    {
+        Gate::authorize('deleteRestoreLog', DatabaseBackup::class);
+
+        $restoreLog->delete();
+
+        return $this->successResponse(
+            data: ['deleted' => true],
+            message: "Restore log {$restoreLog->uuid} deleted."
+        );
+    }
+
+    /**
+     * Bulk delete restore-history entries. Only the logs are removed — the
+     * backup snapshots they reference stay in place.
+     */
+    public function bulkDestroyRestores(Request $request): JsonResponse
+    {
+        Gate::authorize('deleteRestoreLog', DatabaseBackup::class);
+
+        $validated = $request->validate([
+            'ids' => ['required', 'array', 'min:1', 'max:100'],
+            'ids.*' => ['integer', 'distinct'],
+            'confirm' => ['accepted'],
+        ]);
+
+        $deleted = DatabaseRestoreLog::query()
+            ->whereIn('id', array_unique($validated['ids']))
+            ->delete();
+
+        return $this->successResponse(
+            data: ['deleted' => $deleted, 'failed' => []],
+            message: $deleted === 0
+                ? 'No restore logs were deleted.'
+                : sprintf('Deleted %d restore log%s.', $deleted, $deleted === 1 ? '' : 's')
+        );
+    }
+
+    /**
      * List the dedicated database backup audit trail.
      */
     public function auditLogs(Request $request): JsonResponse

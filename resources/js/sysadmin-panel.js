@@ -39,7 +39,7 @@ const CSRF = document.querySelector('meta[name="csrf-token"]')?.getAttribute('co
 
 const VALID_TABS = ['health', 'logs', 'users', 'backups', 'config', 'ops'];
 const VALID_LOG_TYPES = ['audit', 'email', 'backups', 'errors', 'application'];
-const VALID_CFG_SECTIONS = ['general', 'cors_session', 'backups', 'telegram', 'mail', 'storage_audit', 'infra'];
+const VALID_CFG_SECTIONS = ['general', 'cors_session', 'backups', 'telegram', 'mail', 'storage_audit', 'sync_brackets', 'infra'];
 const VALID_PER_PAGES = [10, 25, 50, 100];
 const ROLE_LABELS = {
     player: 'Player',
@@ -789,6 +789,8 @@ function renderConfig(data) {
         ['SESSION_DRIVER / STORE', `${rt.cache_session_queue?.session_driver} (${rt.cache_session_queue?.session_store ?? 'default'})`],
         ['REDIS_PASSWORD', rt.cache_session_queue?.redis_password_configured ? '•••••••• (configured)' : 'not set'],
         ['GOOGLE_AUTH', `${rt.google_auth?.enabled ? 'true (enabled)' : 'false (disabled)'} · client_id=${rt.google_auth?.client_id_configured ? 'set' : 'unset'}`],
+        ['COURTFLEX_SYNC', `${rt.offline_sync?.enabled ? 'true (enabled)' : 'false (disabled)'} · tracking=${rt.offline_sync?.tracking_enabled ? 'true' : 'false'} · min_ver=${rt.offline_sync?.min_client_version ?? '1.0.0'} · batch=${rt.offline_sync?.max_push_batch_size ?? 50} · pull=${rt.offline_sync?.default_pull_limit ?? 100}/${rt.offline_sync?.max_pull_limit ?? 250}`],
+        ['COURTFLEX_BRACKETS', `${rt.brackets?.enabled ? 'true (enabled)' : 'false (disabled)'}`],
     ];
     const rtEl = document.querySelector('[data-runtime-config]');
     if (rtEl) {

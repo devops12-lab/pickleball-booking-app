@@ -18,6 +18,13 @@ use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function (): void {
     // --------------------------------------------------------------------
+    // Functional Tournament & Open Play Brackets API (Kill-Switch Guarded)
+    // Registered before compat.php so literal /publish, /unpublish, and
+    // /matches/* paths take precedence over compat wildcard {action} routes.
+    // --------------------------------------------------------------------
+    Route::group([], base_path('routes/api/v1/brackets.php'));
+
+    // --------------------------------------------------------------------
     // SPA Compatibility API (/auth/login, /auth/logout, /me)
     // --------------------------------------------------------------------
     Route::group([], base_path('routes/api/v1/compat.php'));
@@ -97,4 +104,11 @@ Route::prefix('v1')->group(function (): void {
             Route::delete('/{formDraft}', [FormDraftController::class, 'destroy'])->name('destroy');
         });
     });
+
+    // ----------------------------------------------------------------
+    // Offline-First Synchronization API (Kill-Switch Guarded)
+    // ----------------------------------------------------------------
+    Route::prefix('sync')
+        ->name('sync.')
+        ->group(base_path('routes/api/v1/sync.php'));
 });

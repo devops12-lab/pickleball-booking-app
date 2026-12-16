@@ -90,6 +90,15 @@ class SystemConfigService
         'uploads_disk' => ['type' => 'string', 'config' => 'filesystems.upload_disk', 'secret' => false, 'section' => 'storage_audit'],
         'audit_log_prune_enabled' => ['type' => 'boolean', 'config' => 'audit.prune_enabled', 'secret' => false, 'section' => 'storage_audit'],
         'audit_log_retention_days' => ['type' => 'integer', 'config' => 'audit.retention_days', 'secret' => false, 'section' => 'storage_audit'],
+
+        // 7. Offline-First PWA Sync & Functional Brackets
+        'sync_enabled' => ['type' => 'boolean', 'config' => 'sync.enabled', 'secret' => false, 'section' => 'sync_brackets'],
+        'sync_tracking_enabled' => ['type' => 'boolean', 'config' => 'sync.tracking_enabled', 'secret' => false, 'section' => 'sync_brackets'],
+        'sync_min_client_version' => ['type' => 'string', 'config' => 'sync.min_client_version', 'secret' => false, 'section' => 'sync_brackets'],
+        'sync_max_push_batch' => ['type' => 'integer', 'config' => 'sync.max_push_batch_size', 'secret' => false, 'section' => 'sync_brackets'],
+        'sync_pull_limit' => ['type' => 'integer', 'config' => 'sync.default_pull_limit', 'secret' => false, 'section' => 'sync_brackets'],
+        'sync_max_pull_limit' => ['type' => 'integer', 'config' => 'sync.max_pull_limit', 'secret' => false, 'section' => 'sync_brackets'],
+        'brackets_enabled' => ['type' => 'boolean', 'config' => 'brackets.enabled', 'secret' => false, 'section' => 'sync_brackets'],
     ];
 
     /**
@@ -228,6 +237,17 @@ class SystemConfigService
                 'enabled' => (bool) config('services.google.enabled', false),
                 'client_id_configured' => filled(config('services.google.client_id')),
                 'client_secret_configured' => filled(config('services.google.client_secret')),
+            ],
+            'offline_sync' => [
+                'enabled' => (bool) config('sync.enabled', false),
+                'tracking_enabled' => (bool) config('sync.tracking_enabled', false),
+                'min_client_version' => (string) config('sync.min_client_version', '1.0.0'),
+                'max_push_batch_size' => (int) config('sync.max_push_batch_size', 50),
+                'default_pull_limit' => (int) config('sync.default_pull_limit', 100),
+                'max_pull_limit' => (int) config('sync.max_pull_limit', 250),
+            ],
+            'brackets' => [
+                'enabled' => (bool) config('brackets.enabled', false),
             ],
         ];
 
@@ -403,6 +423,14 @@ class SystemConfigService
             'DATA_MODEL_DOCS_ENABLED='.((bool) config('data-model-docs.enabled', false) ? 'true' : 'false'),
             'WORKFLOW_DOCS_ENABLED='.((bool) config('workflow-docs.enabled', false) ? 'true' : 'false'),
             'GOOGLE_AUTH='.((bool) config('services.google.enabled', false) ? 'true' : 'false'),
+            '',
+            'COURTFLEX_SYNC_ENABLED='.((bool) config('sync.enabled', false) ? 'true' : 'false'),
+            'COURTFLEX_SYNC_TRACKING_ENABLED='.((bool) config('sync.tracking_enabled', false) ? 'true' : 'false'),
+            'COURTFLEX_SYNC_MIN_CLIENT_VERSION='.(string) config('sync.min_client_version', '1.0.0'),
+            'COURTFLEX_SYNC_MAX_PUSH_BATCH='.(int) config('sync.max_push_batch_size', 50),
+            'COURTFLEX_SYNC_PULL_LIMIT='.(int) config('sync.default_pull_limit', 100),
+            'COURTFLEX_SYNC_MAX_PULL_LIMIT='.(int) config('sync.max_pull_limit', 250),
+            'COURTFLEX_BRACKETS_ENABLED='.((bool) config('brackets.enabled', false) ? 'true' : 'false'),
         ];
 
         return implode("\n", $lines)."\n";

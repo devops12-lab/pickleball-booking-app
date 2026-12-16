@@ -397,6 +397,7 @@
                         <button type="button" class="seg-btn" data-cfg-section="telegram">Telegram Bot</button>
                         <button type="button" class="seg-btn" data-cfg-section="mail">Mail &amp; Failover</button>
                         <button type="button" class="seg-btn" data-cfg-section="storage_audit">Storage &amp; Audit</button>
+                        <button type="button" class="seg-btn" data-cfg-section="sync_brackets">Offline Sync &amp; Brackets</button>
                         <button type="button" class="seg-btn" data-cfg-section="infra">Infrastructure &amp; Export</button>
                     </div>
 
@@ -597,7 +598,27 @@
                         </form>
                     </div>
 
-                    <!-- 7. Infrastructure (Read-Only) & Export -->
+                    <!-- 7. Offline-First PWA Sync & Functional Brackets -->
+                    <div class="card cfg-panel" data-cfg-panel="sync_brackets">
+                        <div class="card-head">
+                            <h3>Offline-First PWA Sync &amp; Functional Brackets</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" data-reset-section="sync_brackets">Reset Section</button>
+                        </div>
+                        <form class="form-stack" data-cfg-form="sync_brackets">
+                            <label class="check-row"><input type="checkbox" name="sync_enabled"><span>Enable Offline-First PWA Synchronization API (<code>COURTFLEX_SYNC_ENABLED</code>)</span></label>
+                            <label class="check-row"><input type="checkbox" name="sync_tracking_enabled"><span>Enable monotonic change-log tracking (<code>COURTFLEX_SYNC_TRACKING_ENABLED</code>)</span></label>
+                            <label class="check-row"><input type="checkbox" name="brackets_enabled"><span>Enable Functional Tournament &amp; Open Play Brackets + Public Sharing (<code>COURTFLEX_BRACKETS_ENABLED</code>)</span></label>
+                            <div class="grid grid-2">
+                                <div class="field"><label>Minimum Client Version</label><input type="text" name="sync_min_client_version" placeholder="1.0.0"></div>
+                                <div class="field"><label>Max Push Batch Size</label><input type="number" name="sync_max_push_batch" min="1" max="250"></div>
+                                <div class="field"><label>Default Pull Limit</label><input type="number" name="sync_pull_limit" min="10" max="500"></div>
+                                <div class="field"><label>Max Pull Limit</label><input type="number" name="sync_max_pull_limit" min="10" max="1000"></div>
+                            </div>
+                            <div><button type="submit" class="btn btn-primary">Save Sync &amp; Brackets Settings</button></div>
+                        </form>
+                    </div>
+
+                    <!-- 8. Infrastructure (Read-Only) & Export -->
                     <div class="cfg-panel" data-cfg-panel="infra">
                         <div class="card">
                             <div class="card-head">

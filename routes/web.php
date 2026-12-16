@@ -11,8 +11,10 @@ use App\Http\Controllers\Api\V1\Sysadmin\SystemOperationsController;
 use App\Http\Controllers\Api\V1\Sysadmin\SystemUserController;
 use App\Http\Controllers\ApiDocumentationController;
 use App\Http\Controllers\DataModelDocumentationController;
+use App\Http\Controllers\PublicBracketShareController;
 use App\Http\Controllers\SysadminPanelController;
 use App\Http\Controllers\WorkflowDocumentationController;
+use App\Http\Middleware\EnsureBracketsEnabled;
 use Illuminate\Support\Facades\Route;
 
 Route::get('/', function () {
@@ -113,3 +115,17 @@ Route::prefix('sysadmin')->group(function (): void {
             Route::post('/database-backups/bulk-delete', [DatabaseBackupController::class, 'bulkDestroy'])->middleware('throttle:sensitive')->name('database_backups.bulk_destroy');
         });
 });
+
+/*
+|--------------------------------------------------------------------------
+| Public Bracket Social Sharing Open Graph Previews (Kill-Switch Guarded)
+|--------------------------------------------------------------------------
+*/
+Route::prefix('share')
+    ->middleware([EnsureBracketsEnabled::class, 'throttle:public-api'])
+    ->group(function (): void {
+        Route::get('/tournaments/{slug}/bracket', [PublicBracketShareController::class, 'tournament'])
+            ->name('share.tournament.bracket');
+        Route::get('/open-play/{slug}/matches', [PublicBracketShareController::class, 'openPlay'])
+            ->name('share.open_play.matches');
+    });

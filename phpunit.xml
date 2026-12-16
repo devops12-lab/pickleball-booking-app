@@ -32,5 +32,8 @@
         <env name="PULSE_ENABLED" value="false"/>
         <env name="TELESCOPE_ENABLED" value="false"/>
         <env name="NIGHTWATCH_ENABLED" value="false"/>
+        <env name="COURTFLEX_SYNC_ENABLED" value="true"/>
+        <env name="COURTFLEX_SYNC_TRACKING_ENABLED" value="true"/>
+        <env name="COURTFLEX_BRACKETS_ENABLED" value="true"/>
     </php>
 </phpunit>

@@ -101,11 +101,6 @@ class OpenPlayController extends Controller
     {
         $viewer = $this->viewerId($request);
 
-        // Explicitly check if session was found via route model binding
-        if ($session === null) {
-            return $this->errorResponse(message: 'Session not found.', code: Response::HTTP_NOT_FOUND);
-        }
-
         $session->load(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user']);
 
         $status = Contract::openPlayStatus($session);
@@ -113,8 +108,9 @@ class OpenPlayController extends Controller
         $member = $viewer !== null && $session->participants
             ->contains(fn ($p) => (int) $p->user_id === $viewer && $p->status !== 'cancelled');
 
-        // Visitors only see sessions that are open; players keep access to their own past games.
-        if (! in_array($status, ['published', 'live'], true) && ! $manage && ! $member) {
+        // Finished and cancelled sessions stay viewable; only sessions awaiting
+        // approval or rejected are hidden from visitors who are not part of them.
+        if (in_array($status, ['pending_approval', 'rejected'], true) && ! $manage && ! $member) {
             return $this->errorResponse(message: 'Session not found.', code: Response::HTTP_NOT_FOUND);
         }
 

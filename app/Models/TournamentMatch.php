@@ -28,6 +28,14 @@ class TournamentMatch extends Model
         'score',
         'status',
         'scheduled_at',
+        'bracket_side',
+        'round_name',
+        'loser_next_match_id',
+        'loser_next_side',
+        'dispute_reason',
+        'disputed_by',
+        'disputed_at',
+        'version',
     ];
 
     protected function casts(): array
@@ -39,6 +47,11 @@ class TournamentMatch extends Model
             'bye' => 'boolean',
             'next_side' => 'integer',
             'scheduled_at' => 'datetime',
+            'loser_next_match_id' => 'integer',
+            'loser_next_side' => 'integer',
+            'disputed_by' => 'integer',
+            'disputed_at' => 'datetime',
+            'version' => 'integer',
         ];
     }
 

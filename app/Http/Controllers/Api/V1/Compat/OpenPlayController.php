@@ -100,6 +100,12 @@ class OpenPlayController extends Controller
     public function show(Request $request, OpenPlaySession $session): JsonResponse
     {
         $viewer = $this->viewerId($request);
+
+        // Explicitly check if session was found via route model binding
+        if ($session === null) {
+            return $this->errorResponse(message: 'Session not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
         $session->load(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user']);
 
         $status = Contract::openPlayStatus($session);

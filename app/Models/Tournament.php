@@ -38,6 +38,11 @@ class Tournament extends Model
         'third_place_participant_id',
         'cancel_reason',
         'status',
+        'visibility',
+        'share_token',
+        'published_at',
+        'seeding_mode',
+        'version',
     ];
 
     protected function casts(): array
@@ -55,6 +60,8 @@ class Tournament extends Model
             'champion_participant_id' => 'integer',
             'runner_up_participant_id' => 'integer',
             'third_place_participant_id' => 'integer',
+            'published_at' => 'datetime',
+            'version' => 'integer',
         ];
     }
 

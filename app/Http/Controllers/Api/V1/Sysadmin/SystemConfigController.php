@@ -119,6 +119,15 @@ class SystemConfigController extends Controller
             'uploads_disk' => ['sometimes', 'in:public,s3,r2'],
             'audit_log_prune_enabled' => ['sometimes', 'boolean'],
             'audit_log_retention_days' => ['sometimes', 'integer', 'min:7', 'max:3650'],
+
+            // 7. Offline-First PWA Sync & Functional Brackets
+            'sync_enabled' => ['sometimes', 'boolean'],
+            'sync_tracking_enabled' => ['sometimes', 'boolean'],
+            'sync_min_client_version' => ['sometimes', 'string', 'min:1', 'max:32'],
+            'sync_max_push_batch' => ['sometimes', 'integer', 'min:1', 'max:250'],
+            'sync_pull_limit' => ['sometimes', 'integer', 'min:10', 'max:500'],
+            'sync_max_pull_limit' => ['sometimes', 'integer', 'min:10', 'max:1000', 'gte:sync_pull_limit'],
+            'brackets_enabled' => ['sometimes', 'boolean'],
         ]);
 
         $snapshot = $this->config->updateOverrides($validated);
@@ -138,7 +147,7 @@ class SystemConfigController extends Controller
     public function reset(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'section' => ['sometimes', 'nullable', 'in:general,cors_session,backups,telegram,mail,storage_audit'],
+            'section' => ['sometimes', 'nullable', 'in:general,cors_session,backups,telegram,mail,storage_audit,sync_brackets'],
         ]);
 
         $section = $validated['section'] ?? null;

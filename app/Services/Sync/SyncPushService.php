@@ -1,0 +1,1308 @@
+<?php
+
+namespace App\Services\Sync;
+
+use App\Models\AuditLog;
+use App\Models\Booking;
+use App\Models\BookingStatusHistory;
+use App\Models\Court;
+use App\Models\GameMatch;
+use App\Models\MatchEvent;
+use App\Models\OpenPlayMatch;
+use App\Models\OpenPlayParticipant;
+use App\Models\OpenPlaySession;
+use App\Models\SyncConflict;
+use App\Models\SyncDevice;
+use App\Models\SyncOperation;
+use App\Models\TenantUser;
+use App\Models\TournamentMatch;
+use App\Models\User;
+use App\Services\BookingAvailabilityService;
+use App\Support\Compat\MatchEngine;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+
+class SyncPushService
+{
+    public function __construct(
+        private readonly BookingAvailabilityService $availability,
+        private readonly SyncChangeTracker $tracker,
+    ) {}
+
+    /**
+     * Process a batch of offline queued operations with per-operation transactions,
+     * idempotency checks, dependency resolution, and conflict detection.
+     *
+     * @param  list<array<string, mixed>>  $operations
+     * @return array<string, mixed>
+     */
+    public function push(User $user, string $deviceId, array $operations, ?string $ipAddress = null, ?string $userAgent = null): array
+    {
+        SyncDevice::query()->updateOrCreate(
+            ['user_id' => $user->id, 'device_id' => $deviceId],
+            ['last_seen_at' => now()],
+        );
+
+        /** @var array<string, string> $tempIdMap */
+        $tempIdMap = [];
+        /** @var array<string, string> $batchOutcomes */
+        $batchOutcomes = [];
+        $results = [];
+
+        foreach ($operations as $op) {
+            $clientOpId = (string) $op['id'];
+            $idempotencyKey = (string) $op['idempotency_key'];
+            $entityType = (string) $op['entity_type'];
+            $operationType = strtoupper((string) $op['operation']);
+            $clientTempId = isset($op['client_temp_id']) && $op['client_temp_id'] !== '' ? (string) $op['client_temp_id'] : null;
+            $dependsOn = isset($op['depends_on_operation_id']) && $op['depends_on_operation_id'] !== ''
+                ? (string) $op['depends_on_operation_id']
+                : null;
+
+            // 1. Idempotency check (must never duplicate previously accepted operations)
+            $existing = SyncOperation::query()->where('idempotency_key', $idempotencyKey)->first();
+            if ($existing !== null) {
+                if ((int) $existing->user_id !== (int) $user->id) {
+                    $results[] = [
+                        'id' => $clientOpId,
+                        'idempotency_key' => $idempotencyKey,
+                        'status' => SyncOperation::STATUS_REJECTED,
+                        'duplicate' => false,
+                        'error_code' => 'idempotency_key_conflict',
+                        'error_message' => 'Idempotency key belongs to another account.',
+                    ];
+                    $batchOutcomes[$clientOpId] = SyncOperation::STATUS_REJECTED;
+
+                    continue;
+                }
+
+                if ($existing->client_temp_id !== null && $existing->entity_id !== null) {
+                    $tempIdMap[$existing->client_temp_id] = $existing->entity_id;
+                }
+
+                $batchOutcomes[$clientOpId] = $existing->status;
+                $results[] = array_merge($existing->result_payload ?? [
+                    'id' => $clientOpId,
+                    'idempotency_key' => $idempotencyKey,
+                    'status' => $existing->status,
+                    'entity_type' => $existing->entity_type,
+                    'entity_id' => $existing->entity_id,
+                    'error_code' => $existing->error_code,
+                    'error_message' => $existing->error_message,
+                ], ['duplicate' => true]);
+
+                continue;
+            }
+
+            // 2. Dependency check: never apply child operation if parent failed
+            if ($dependsOn !== null && $this->hasDependencyFailed($user, $dependsOn, $batchOutcomes)) {
+                $record = $this->storeOperation(
+                    user: $user,
+                    deviceId: $deviceId,
+                    op: $op,
+                    status: SyncOperation::STATUS_FAILED,
+                    entityId: $op['entity_id'] ?? null,
+                    errorCode: 'dependency_failed',
+                    errorMessage: 'Parent operation did not succeed; dependent operation was skipped.',
+                );
+                $batchOutcomes[$clientOpId] = SyncOperation::STATUS_FAILED;
+                $results[] = $this->formatResult($record, $clientOpId);
+
+                continue;
+            }
+
+            // 3. Resolve temp IDs from earlier operations in this batch or prior syncs
+            $resolvedEntityId = $this->resolveTempId($user, isset($op['entity_id']) ? (string) $op['entity_id'] : null, $tempIdMap);
+            $payload = $this->resolvePayloadTempIds($user, is_array($op['payload'] ?? null) ? $op['payload'] : [], $tempIdMap);
+            $baseVersion = isset($op['base_version']) && $op['base_version'] !== null ? (int) $op['base_version'] : null;
+
+            // 4. Execute operation inside its own DB transaction (partial batch success)
+            $outcome = $this->executeOperation(
+                user: $user,
+                deviceId: $deviceId,
+                op: $op,
+                entityType: $entityType,
+                operationType: $operationType,
+                entityId: $resolvedEntityId,
+                clientTempId: $clientTempId,
+                baseVersion: $baseVersion,
+                payload: $payload,
+                ipAddress: $ipAddress,
+                userAgent: $userAgent,
+            );
+
+            if ($outcome['status'] === SyncOperation::STATUS_APPLIED && $clientTempId !== null && ! empty($outcome['entity_id'])) {
+                $tempIdMap[$clientTempId] = (string) $outcome['entity_id'];
+            }
+
+            $batchOutcomes[$clientOpId] = (string) $outcome['status'];
+            $results[] = $outcome;
+        }
+
+        return [
+            'device_id' => $deviceId,
+            'server_time' => now()->toIso8601String(),
+            'latest_sequence' => $this->tracker->latestSequence(),
+            'id_mappings' => $tempIdMap,
+            'results' => $results,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function executeOperation(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $entityType,
+        string $operationType,
+        ?string $entityId,
+        ?string $clientTempId,
+        ?int $baseVersion,
+        array $payload,
+        ?string $ipAddress,
+        ?string $userAgent,
+    ): array {
+        $clientOpId = (string) $op['id'];
+
+        try {
+            return DB::transaction(function () use (
+                $user,
+                $deviceId,
+                $op,
+                $clientOpId,
+                $entityType,
+                $operationType,
+                $entityId,
+                $clientTempId,
+                $baseVersion,
+                $payload,
+                $ipAddress,
+                $userAgent
+            ): array {
+                return match ($entityType) {
+                    'booking' => $this->handleBooking($user, $deviceId, $op, $operationType, $entityId, $clientTempId, $baseVersion, $payload, $ipAddress, $userAgent),
+                    'match' => $this->handleMatch($user, $deviceId, $op, $operationType, $entityId, $clientTempId, $payload),
+                    'match_score_event' => $this->handleMatchScoreEvent($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'match_result' => $this->handleMatchResult($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'open_play_participant' => $this->handleOpenPlayParticipant($user, $deviceId, $op, $operationType, $entityId, $baseVersion, $payload),
+                    'open_play_match' => $this->handleOpenPlayMatch($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'tournament_match' => $this->handleTournamentMatch($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'court' => $this->handleCourt($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'payment', 'subscription' => $this->rejectOfflinePaymentMutation($user, $deviceId, $op, $entityType, $entityId, $ipAddress, $userAgent),
+                    default => $this->rejectUnsupportedEntity($user, $deviceId, $op, $entityType, $entityId, $clientOpId),
+                };
+            });
+        } catch (\Throwable $e) {
+            $record = $this->storeOperation(
+                user: $user,
+                deviceId: $deviceId,
+                op: $op,
+                status: SyncOperation::STATUS_FAILED,
+                entityId: $entityId,
+                errorCode: 'server_error',
+                errorMessage: $e->getMessage(),
+            );
+
+            return $this->formatResult($record, $clientOpId);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleBooking(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $operationType,
+        ?string $entityId,
+        ?string $clientTempId,
+        ?int $baseVersion,
+        array $payload,
+        ?string $ipAddress,
+        ?string $userAgent,
+    ): array {
+        $clientOpId = (string) $op['id'];
+
+        if ($operationType === 'CREATE') {
+            $courtId = (int) ($payload['court_id'] ?? 0);
+            $court = Court::query()->with(['tenant'])->find($courtId);
+
+            if ($court === null || ! $court->is_active) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'court_unavailable', 'Court does not exist or is inactive.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            if (isset($payload['tenant_id']) && (int) $payload['tenant_id'] !== (int) $court->tenant_id) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'unauthorized_club', 'Court does not belong to the specified club.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $startsAt = Carbon::parse((string) ($payload['starts_at'] ?? ''));
+            $endsAt = Carbon::parse((string) ($payload['ends_at'] ?? ''));
+            $timezone = $court->tenant?->getAttributes()['timezone'] ?? 'Asia/Manila';
+
+            // Lock existing bookings on this court inside the transaction to prevent double-booking
+            $existingOverlap = Booking::query()
+                ->where('court_id', $court->id)
+                ->whereIn('status', ['pending', 'confirmed'])
+                ->where('starts_at', '<', $endsAt->copy()->utc())
+                ->where('ends_at', '>', $startsAt->copy()->utc())
+                ->lockForUpdate()
+                ->first();
+
+            $available = $existingOverlap === null
+                && $this->availability->isAvailable($court, $startsAt, $endsAt, null, $timezone);
+
+            if (! $available) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, $clientTempId, 'slot_taken', 'The requested court schedule is no longer available.');
+                $conflict = SyncConflict::query()->create([
+                    'user_id' => $user->id,
+                    'device_id' => $deviceId,
+                    'tenant_id' => $court->tenant_id,
+                    'sync_operation_id' => $record->id,
+                    'entity_type' => 'booking',
+                    'entity_id' => $clientTempId ?? $clientOpId,
+                    'reason' => 'slot_taken',
+                    'local_version' => 1,
+                    'server_version' => (int) ($existingOverlap?->getAttributes()['version'] ?? 1),
+                    'local_payload' => $payload,
+                    'server_payload' => [
+                        'court_id' => (string) $court->id,
+                        'starts_at' => $startsAt->toIso8601String(),
+                        'ends_at' => $endsAt->toIso8601String(),
+                        'available' => false,
+                    ],
+                    'status' => SyncConflict::STATUS_OPEN,
+                ]);
+
+                return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+            }
+
+            $hours = max(0.5, $startsAt->diffInMinutes($endsAt) / 60);
+            $hourlyRate = (float) ($court->hourly_rate ?? 0);
+            $totalAmount = number_format($hours * $hourlyRate, 2, '.', '');
+
+            // Offline booking requests ALWAYS start as provisional 'pending' — never auto-confirmed.
+            $booking = Booking::query()->create([
+                'tenant_id' => $court->tenant_id,
+                'court_id' => $court->id,
+                'user_id' => $user->id,
+                'created_by' => $user->id,
+                'booking_reference' => 'CF-'.strtoupper(Str::random(8)),
+                'starts_at' => $startsAt->copy()->utc(),
+                'ends_at' => $endsAt->copy()->utc(),
+                'total_amount' => $totalAmount,
+                'status' => 'pending',
+                'source' => 'player_app',
+                'payment_method' => in_array($payload['payment_method'] ?? '', ['gcash', 'maya', 'pay_at_court', 'cash'], true)
+                    ? (string) $payload['payment_method']
+                    : 'pay_at_court',
+                'hold_expires_at' => now()->addMinutes(30),
+                'notes' => isset($payload['notes']) ? mb_substr(trim((string) $payload['notes']), 0, 300) : null,
+            ]);
+
+            BookingStatusHistory::query()->create([
+                'booking_id' => $booking->id,
+                'from_status' => null,
+                'to_status' => 'pending',
+                'changed_by' => $user->id,
+                'reason' => 'Created via offline sync (provisional pending confirmation).',
+            ]);
+
+            $this->logAudit($user, $court->tenant_id, 'sync.booking.created', 'booking', $booking->id, null, [
+                'status' => 'pending',
+                'device_id' => $deviceId,
+            ], $ipAddress, $userAgent);
+
+            $snapshot = [
+                'id' => (string) $booking->id,
+                'tenant_id' => (string) $booking->tenant_id,
+                'court_id' => (string) $booking->court_id,
+                'user_id' => (string) $booking->user_id,
+                'booking_reference' => $booking->booking_reference,
+                'starts_at' => $booking->starts_at?->toIso8601String(),
+                'ends_at' => $booking->ends_at?->toIso8601String(),
+                'total_amount' => (string) $booking->total_amount,
+                'status' => $booking->status,
+                'notes' => $booking->notes,
+                'version' => 1,
+            ];
+
+            $this->tracker->recordUpsert('booking', $booking->id, (int) $booking->tenant_id, (int) $user->id, 1, $snapshot, $deviceId);
+
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $booking->id, resultData: $snapshot, serverVersion: 1);
+
+            return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: 1);
+        }
+
+        // UPDATE or DELETE (cancel)
+        $booking = Booking::query()->lockForUpdate()->find((int) $entityId);
+        if ($booking === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, $entityId, 'record_deleted', 'Booking no longer exists on the server.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'booking',
+                'entity_id' => (string) $entityId,
+                'reason' => 'record_deleted',
+                'local_version' => $baseVersion,
+                'server_version' => null,
+                'local_payload' => $payload,
+                'server_payload' => ['deleted' => true],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        if (! $this->canManageBooking($user, $booking)) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $booking->id, 'unauthorized', 'You do not have permission to modify this booking.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($booking->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $booking->id, 'version_mismatch', 'Booking was updated on another device.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $booking->tenant_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'booking',
+                'entity_id' => (string) $booking->id,
+                'reason' => 'version_mismatch',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'id' => (string) $booking->id,
+                    'status' => $booking->status,
+                    'notes' => $booking->notes,
+                    'starts_at' => $booking->starts_at?->toIso8601String(),
+                    'ends_at' => $booking->ends_at?->toIso8601String(),
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        $newVersion = $currentVersion + 1;
+        $oldStatus = $booking->status;
+
+        if ($operationType === 'DELETE' || ($payload['status'] ?? null) === 'cancelled') {
+            if (! in_array($booking->status, ['pending', 'confirmed'], true)) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $booking->id, 'invalid_status', 'This booking can no longer be cancelled.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $booking->status = 'cancelled';
+            $booking->setAttribute('version', $newVersion);
+            $booking->save();
+
+            BookingStatusHistory::query()->create([
+                'booking_id' => $booking->id,
+                'from_status' => $oldStatus,
+                'to_status' => 'cancelled',
+                'changed_by' => $user->id,
+                'reason' => (string) ($payload['reason'] ?? 'Cancelled via offline sync.'),
+            ]);
+        } else {
+            if (array_key_exists('notes', $payload)) {
+                $booking->notes = $payload['notes'] !== null ? mb_substr(trim((string) $payload['notes']), 0, 300) : null;
+            }
+            $booking->setAttribute('version', $newVersion);
+            $booking->save();
+        }
+
+        $snapshot = [
+            'id' => (string) $booking->id,
+            'tenant_id' => (string) $booking->tenant_id,
+            'court_id' => (string) $booking->court_id,
+            'status' => $booking->status,
+            'notes' => $booking->notes,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('booking', $booking->id, (int) $booking->tenant_id, (int) $booking->user_id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $booking->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleMatch(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $operationType,
+        ?string $entityId,
+        ?string $clientTempId,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+
+        if ($operationType !== 'CREATE') {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'unsupported_operation', 'Only match creation is supported on the match entity.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $match = MatchEngine::create($payload, $user);
+        $snapshot = [
+            'id' => (string) $match->id,
+            'status' => $match->status,
+            'score' => $match->score,
+            'version' => 1,
+        ];
+
+        $this->tracker->recordUpsert('match', $match->id, $match->venue_id ? (int) $match->venue_id : null, (int) $user->id, 1, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $match->id, resultData: $snapshot, serverVersion: 1);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: 1);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleMatchScoreEvent(
+        User $user,
+        string $deviceId,
+        array $op,
+        ?string $entityId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $matchId = (int) ($payload['match_id'] ?? $entityId ?? 0);
+        $match = GameMatch::query()->with(['players'])->lockForUpdate()->find($matchId);
+
+        if ($match === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $matchId, 'not_found', 'Match not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if (! $this->canScoreMatch($user, $match)) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $match->id, 'unauthorized', 'You are not authorized to score this match.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $eventUuid = (string) ($payload['event_uuid'] ?? $op['idempotency_key']);
+        $existingEvent = MatchEvent::query()
+            ->where('match_id', $match->id)
+            ->where('event_uuid', $eventUuid)
+            ->first();
+
+        $currentVersion = (int) ($match->getAttributes()['version'] ?? 1);
+
+        // Preserve concurrent score history via conflict instead of blind last-write-wins
+        if ($existingEvent === null && $baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $match->id, 'score_divergence', 'Concurrent score updates detected on this match.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $match->venue_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'match_score_event',
+                'entity_id' => (string) $match->id,
+                'reason' => 'score_divergence',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'match_id' => (string) $match->id,
+                    'score' => $match->score,
+                    'status' => $match->status,
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        if ($match->status === 'scheduled') {
+            $match->status = 'in_progress';
+            $match->started_at = $match->started_at ?? now();
+            $match->save();
+        }
+
+        $type = (string) ($payload['type'] ?? 'rally');
+        $winner = isset($payload['winner']) ? (int) $payload['winner'] : null;
+
+        MatchEngine::recordEvent($match, $eventUuid, $type, $winner, (int) $user->id);
+        $match->refresh();
+
+        $newVersion = $existingEvent === null ? $currentVersion + 1 : $currentVersion;
+        $match->setAttribute('version', $newVersion);
+        $match->save();
+
+        $snapshot = [
+            'id' => (string) $match->id,
+            'status' => $match->status,
+            'score' => $match->score,
+            'winner_side' => $match->winner_side,
+            'event_uuid' => $eventUuid,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('match', $match->id, $match->venue_id ? (int) $match->venue_id : null, (int) $user->id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $match->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleMatchResult(
+        User $user,
+        string $deviceId,
+        array $op,
+        ?string $entityId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $match = GameMatch::query()->with(['players'])->lockForUpdate()->find((int) $entityId);
+
+        if ($match === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Match not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if (! $this->canScoreMatch($user, $match)) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $match->id, 'unauthorized', 'Not authorized to submit match result.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($match->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $match->id, 'version_mismatch', 'Match state changed on the server before result submission.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $match->venue_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'match_result',
+                'entity_id' => (string) $match->id,
+                'reason' => 'version_mismatch',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'id' => (string) $match->id,
+                    'status' => $match->status,
+                    'score' => $match->score,
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        if (method_exists(MatchEngine::class, 'submitResult')) {
+            MatchEngine::submitResult($match, $user);
+        } else {
+            $match->status = 'awaiting_confirmation';
+            $match->save();
+        }
+
+        $match->refresh();
+        $newVersion = $currentVersion + 1;
+        $match->setAttribute('version', $newVersion);
+        $match->save();
+
+        $snapshot = [
+            'id' => (string) $match->id,
+            'status' => $match->status,
+            'score' => $match->score,
+            'winner_side' => $match->winner_side,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('match', $match->id, $match->venue_id ? (int) $match->venue_id : null, (int) $user->id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $match->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleOpenPlayParticipant(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $operationType,
+        ?string $entityId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $sessionId = (int) ($payload['session_id'] ?? 0);
+        $session = OpenPlaySession::query()->lockForUpdate()->find($sessionId);
+
+        if ($session === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Open Play session not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if ($operationType === 'CREATE') {
+            $targetUserId = (int) ($payload['user_id'] ?? $user->id);
+            if ($targetUserId !== (int) $user->id && ! $this->isTenantMember($user, $session->tenant_id)) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'unauthorized', 'Not authorized to register another participant.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $existing = OpenPlayParticipant::query()
+                ->where('session_id', $session->id)
+                ->where('user_id', $targetUserId)
+                ->first();
+
+            if ($existing !== null) {
+                $snapshot = [
+                    'id' => (string) $existing->id,
+                    'session_id' => (string) $session->id,
+                    'user_id' => (string) $targetUserId,
+                    'status' => $existing->status,
+                    'check_in_status' => $existing->check_in_status,
+                    'version' => (int) ($existing->getAttributes()['version'] ?? 1),
+                ];
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $existing->id, resultData: $snapshot, serverVersion: $snapshot['version']);
+
+                return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $snapshot['version']);
+            }
+
+            $activeCount = OpenPlayParticipant::query()
+                ->where('session_id', $session->id)
+                ->where('status', 'registered')
+                ->count();
+
+            $isWaitlisted = $session->max_participants > 0 && $activeCount >= $session->max_participants;
+            $waitlistPosition = $isWaitlisted
+                ? ((int) OpenPlayParticipant::query()->where('session_id', $session->id)->max('waitlist_position')) + 1
+                : null;
+
+            $participant = OpenPlayParticipant::query()->create([
+                'session_id' => $session->id,
+                'user_id' => $targetUserId,
+                'status' => $isWaitlisted ? 'waitlisted' : 'registered',
+                'check_in_status' => 'pending',
+                'waitlist_position' => $waitlistPosition,
+            ]);
+
+            $snapshot = [
+                'id' => (string) $participant->id,
+                'session_id' => (string) $session->id,
+                'user_id' => (string) $targetUserId,
+                'status' => $participant->status,
+                'check_in_status' => $participant->check_in_status,
+                'waitlist_position' => $participant->waitlist_position,
+                'version' => 1,
+            ];
+
+            $this->tracker->recordUpsert('open_play_participant', $participant->id, $session->tenant_id ? (int) $session->tenant_id : null, $targetUserId, 1, $snapshot, $deviceId);
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $participant->id, resultData: $snapshot, serverVersion: 1);
+
+            return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: 1);
+        }
+
+        $participant = OpenPlayParticipant::query()->lockForUpdate()->find((int) $entityId);
+        if ($participant === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Participant record not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if ((int) $participant->user_id !== (int) $user->id && ! $this->isTenantMember($user, $session->tenant_id)) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $participant->id, 'unauthorized', 'Not authorized to update this participant.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($participant->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $participant->id, 'version_mismatch', 'Participant status changed on another device.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $session->tenant_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'open_play_participant',
+                'entity_id' => (string) $participant->id,
+                'reason' => 'version_mismatch',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'id' => (string) $participant->id,
+                    'status' => $participant->status,
+                    'check_in_status' => $participant->check_in_status,
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        $newVersion = $currentVersion + 1;
+        if ($operationType === 'DELETE') {
+            $participant->status = 'withdrawn';
+        } elseif (isset($payload['check_in_status'])) {
+            $participant->check_in_status = (string) $payload['check_in_status'];
+        }
+        $participant->setAttribute('version', $newVersion);
+        $participant->save();
+
+        $snapshot = [
+            'id' => (string) $participant->id,
+            'session_id' => (string) $session->id,
+            'user_id' => (string) $participant->user_id,
+            'status' => $participant->status,
+            'check_in_status' => $participant->check_in_status,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('open_play_participant', $participant->id, $session->tenant_id ? (int) $session->tenant_id : null, (int) $participant->user_id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $participant->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleOpenPlayMatch(
+        User $user,
+        string $deviceId,
+        array $op,
+        ?string $entityId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $match = OpenPlayMatch::query()->with(['session'])->lockForUpdate()->find((int) $entityId);
+
+        if ($match === null || $match->session === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Open Play match not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $session = $match->session;
+        $authorized = $user->hasRole('admin')
+            || $user->hasRole('sysadmin')
+            || (int) $session->host_id === (int) $user->id
+            || $this->isTenantMember($user, $session->tenant_id);
+
+        if (! $authorized) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $match->id, 'unauthorized', 'Not authorized to update Open Play match results.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($match->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $match->id, 'version_mismatch', 'Open Play match result changed on another device.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $session->tenant_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'open_play_match',
+                'entity_id' => (string) $match->id,
+                'reason' => 'version_mismatch',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'id' => (string) $match->id,
+                    'status' => $match->status,
+                    'score' => $match->score,
+                    'winner_side' => $match->winner_side,
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        $newVersion = $currentVersion + 1;
+        if (isset($payload['score'])) {
+            $match->score = trim((string) $payload['score']);
+        }
+        if (isset($payload['winner_side']) && in_array((int) $payload['winner_side'], [0, 1], true)) {
+            $match->winner_side = (int) $payload['winner_side'];
+            $match->status = 'completed';
+            $match->ended_at = now();
+        }
+        $match->version = $newVersion;
+        $match->save();
+
+        $snapshot = [
+            'id' => (string) $match->id,
+            'session_id' => (string) $session->id,
+            'status' => $match->status,
+            'score' => $match->score,
+            'winner_side' => $match->winner_side,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('open_play_match', $match->id, $session->tenant_id ? (int) $session->tenant_id : null, (int) $user->id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $match->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleTournamentMatch(
+        User $user,
+        string $deviceId,
+        array $op,
+        ?string $entityId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $tm = TournamentMatch::query()->with(['tournament'])->lockForUpdate()->find((int) $entityId);
+
+        if ($tm === null || $tm->tournament === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Tournament match not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $tournament = $tm->tournament;
+        $authorized = $user->hasRole('admin')
+            || $user->hasRole('sysadmin')
+            || (int) $tournament->created_by === (int) $user->id
+            || $this->isTenantMember($user, $tournament->tenant_id);
+
+        if (! $authorized) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $tm->id, 'unauthorized', 'Not authorized to update tournament results.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if ($tournament->status !== 'in_progress') {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $tm->id, 'invalid_tournament_status', 'Tournament is not currently in progress.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($tm->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $tm->id, 'version_mismatch', 'Tournament match was updated on another device.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $tournament->tenant_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'tournament_match',
+                'entity_id' => (string) $tm->id,
+                'reason' => 'version_mismatch',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'id' => (string) $tm->id,
+                    'status' => $tm->status,
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        $newVersion = $currentVersion + 1;
+        if (isset($payload['status']) && in_array($payload['status'], ['scheduled', 'in_progress', 'completed'], true)) {
+            $tm->status = (string) $payload['status'];
+        }
+        $tm->setAttribute('version', $newVersion);
+        $tm->save();
+
+        $snapshot = [
+            'id' => (string) $tm->id,
+            'tournament_id' => (string) $tm->tournament_id,
+            'status' => $tm->status,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('tournament_match', $tm->id, $tournament->tenant_id ? (int) $tournament->tenant_id : null, (int) $user->id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $tm->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleCourt(
+        User $user,
+        string $deviceId,
+        array $op,
+        ?string $entityId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $court = Court::query()->lockForUpdate()->find((int) $entityId);
+
+        if ($court === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Court not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if (! $this->isTenantMember($user, $court->tenant_id)) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $court->id, 'unauthorized', 'Not authorized to update this court.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($court->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion < $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $court->id, 'version_mismatch', 'Court configuration changed on another device.');
+            $conflict = SyncConflict::query()->create([
+                'user_id' => $user->id,
+                'device_id' => $deviceId,
+                'tenant_id' => $court->tenant_id,
+                'sync_operation_id' => $record->id,
+                'entity_type' => 'court',
+                'entity_id' => (string) $court->id,
+                'reason' => 'version_mismatch',
+                'local_version' => $baseVersion,
+                'server_version' => $currentVersion,
+                'local_payload' => $payload,
+                'server_payload' => [
+                    'id' => (string) $court->id,
+                    'name' => $court->name,
+                    'is_active' => (bool) $court->is_active,
+                    'version' => $currentVersion,
+                ],
+                'status' => SyncConflict::STATUS_OPEN,
+            ]);
+
+            return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+        }
+
+        $newVersion = $currentVersion + 1;
+        if (isset($payload['name'])) {
+            $court->name = trim((string) $payload['name']);
+        }
+        if (array_key_exists('is_active', $payload)) {
+            $court->is_active = (bool) $payload['is_active'];
+        }
+        $court->setAttribute('version', $newVersion);
+        $court->save();
+
+        $snapshot = [
+            'id' => (string) $court->id,
+            'tenant_id' => (string) $court->tenant_id,
+            'name' => $court->name,
+            'is_active' => (bool) $court->is_active,
+            'version' => $newVersion,
+        ];
+
+        $this->tracker->recordUpsert('court', $court->id, (int) $court->tenant_id, (int) $user->id, $newVersion, $snapshot, $deviceId);
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $court->id, resultData: $snapshot, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId, serverData: $snapshot, serverVersion: $newVersion);
+    }
+
+    /**
+     * Never allow offline fabricated payment confirmations or subscription activations.
+     *
+     * @param  array<string, mixed>  $op
+     * @return array<string, mixed>
+     */
+    private function rejectOfflinePaymentMutation(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $entityType,
+        ?string $entityId,
+        ?string $ipAddress,
+        ?string $userAgent,
+    ): array {
+        $clientOpId = (string) $op['id'];
+        $this->logAudit($user, null, "sync.{$entityType}.rejected_offline", $entityType, is_numeric($entityId) ? (int) $entityId : null, null, [
+            'device_id' => $deviceId,
+            'reason' => 'payment_verification_required',
+        ], $ipAddress, $userAgent);
+
+        $record = $this->storeOperation(
+            user: $user,
+            deviceId: $deviceId,
+            op: $op,
+            status: SyncOperation::STATUS_REJECTED,
+            entityId: $entityId,
+            errorCode: 'payment_verification_required',
+            errorMessage: 'Online verification is required for payment processing and subscription changes.',
+        );
+
+        return $this->formatResult($record, $clientOpId);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @return array<string, mixed>
+     */
+    private function rejectUnsupportedEntity(User $user, string $deviceId, array $op, string $entityType, ?string $entityId, string $clientOpId): array
+    {
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'unsupported_entity', "Unsupported sync entity type: {$entityType}.");
+
+        return $this->formatResult($record, $clientOpId);
+    }
+
+    private function canManageBooking(User $user, Booking $booking): bool
+    {
+        if ($user->hasRole('admin') || $user->hasRole('sysadmin')) {
+            return true;
+        }
+
+        if ((int) $booking->user_id === (int) $user->id || (int) $booking->created_by === (int) $user->id) {
+            return true;
+        }
+
+        return $this->isTenantMember($user, $booking->tenant_id);
+    }
+
+    private function canScoreMatch(User $user, GameMatch $match): bool
+    {
+        if ($user->hasRole('admin') || $user->hasRole('sysadmin')) {
+            return true;
+        }
+
+        if ((int) $match->scorer_id === (int) $user->id || (int) $match->created_by === (int) $user->id) {
+            return true;
+        }
+
+        if ($match->players->contains('user_id', $user->id)) {
+            return true;
+        }
+
+        return $this->isTenantMember($user, $match->venue_id);
+    }
+
+    private function isTenantMember(User $user, ?int $tenantId): bool
+    {
+        if ($tenantId === null) {
+            return false;
+        }
+
+        return TenantUser::query()
+            ->where('user_id', $user->id)
+            ->where('tenant_id', $tenantId)
+            ->where('status', 'active')
+            ->exists();
+    }
+
+    /**
+     * @param  array<string, string>  $batchOutcomes
+     */
+    private function hasDependencyFailed(User $user, string $dependsOnOpId, array $batchOutcomes): bool
+    {
+        if (isset($batchOutcomes[$dependsOnOpId])) {
+            return $batchOutcomes[$dependsOnOpId] !== SyncOperation::STATUS_APPLIED;
+        }
+
+        $prior = SyncOperation::query()
+            ->where('user_id', $user->id)
+            ->where('client_operation_id', $dependsOnOpId)
+            ->latest('id')
+            ->first();
+
+        return $prior === null || $prior->status !== SyncOperation::STATUS_APPLIED;
+    }
+
+    /**
+     * @param  array<string, string>  $tempIdMap
+     */
+    private function resolveTempId(User $user, ?string $id, array $tempIdMap): ?string
+    {
+        if ($id === null || $id === '') {
+            return null;
+        }
+
+        if (isset($tempIdMap[$id])) {
+            return $tempIdMap[$id];
+        }
+
+        if (str_starts_with($id, 'tmp_') || str_starts_with($id, 'local_')) {
+            $prior = SyncOperation::query()
+                ->where('user_id', $user->id)
+                ->where('client_temp_id', $id)
+                ->where('status', SyncOperation::STATUS_APPLIED)
+                ->latest('id')
+                ->first();
+
+            if ($prior?->entity_id !== null) {
+                return $prior->entity_id;
+            }
+        }
+
+        return $id;
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     * @param  array<string, string>  $tempIdMap
+     * @return array<string, mixed>
+     */
+    private function resolvePayloadTempIds(User $user, array $payload, array $tempIdMap): array
+    {
+        foreach (['match_id', 'booking_id', 'session_id'] as $key) {
+            if (isset($payload[$key]) && is_string($payload[$key])) {
+                $payload[$key] = $this->resolveTempId($user, $payload[$key], $tempIdMap) ?? $payload[$key];
+            }
+        }
+
+        return $payload;
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>|null  $resultData
+     */
+    private function storeOperation(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $status,
+        ?string $entityId,
+        ?string $errorCode = null,
+        ?string $errorMessage = null,
+        ?array $resultData = null,
+        ?int $serverVersion = null,
+    ): SyncOperation {
+        $resultPayload = [
+            'id' => (string) $op['id'],
+            'idempotency_key' => (string) $op['idempotency_key'],
+            'entity_type' => (string) $op['entity_type'],
+            'entity_id' => $entityId,
+            'client_temp_id' => isset($op['client_temp_id']) ? (string) $op['client_temp_id'] : null,
+            'status' => $status,
+            'server_version' => $serverVersion,
+            'data' => $resultData,
+            'error_code' => $errorCode,
+            'error_message' => $errorMessage,
+        ];
+
+        return SyncOperation::query()->create([
+            'user_id' => $user->id,
+            'device_id' => $deviceId,
+            'client_operation_id' => (string) $op['id'],
+            'idempotency_key' => (string) $op['idempotency_key'],
+            'entity_type' => (string) $op['entity_type'],
+            'entity_id' => $entityId,
+            'client_temp_id' => isset($op['client_temp_id']) ? (string) $op['client_temp_id'] : null,
+            'operation' => strtoupper((string) $op['operation']),
+            'base_version' => isset($op['base_version']) ? (int) $op['base_version'] : null,
+            'payload' => is_array($op['payload'] ?? null) ? $op['payload'] : [],
+            'status' => $status,
+            'result_payload' => $resultPayload,
+            'error_code' => $errorCode,
+            'error_message' => $errorMessage,
+            'applied_at' => $status === SyncOperation::STATUS_APPLIED ? now() : null,
+        ]);
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $serverData
+     * @return array<string, mixed>
+     */
+    private function formatResult(
+        SyncOperation $record,
+        string $clientOpId,
+        ?array $serverData = null,
+        ?int $serverVersion = null,
+        ?string $conflictId = null,
+    ): array {
+        return [
+            'id' => $clientOpId,
+            'idempotency_key' => $record->idempotency_key,
+            'entity_type' => $record->entity_type,
+            'entity_id' => $record->entity_id,
+            'client_temp_id' => $record->client_temp_id,
+            'status' => $record->status,
+            'duplicate' => false,
+            'server_version' => $serverVersion,
+            'data' => $serverData,
+            'conflict_id' => $conflictId,
+            'error_code' => $record->error_code,
+            'error_message' => $record->error_message,
+        ];
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $oldValues
+     * @param  array<string, mixed>|null  $newValues
+     */
+    private function logAudit(
+        User $user,
+        ?int $tenantId,
+        string $action,
+        string $entityType,
+        ?int $entityId,
+        ?array $oldValues,
+        ?array $newValues,
+        ?string $ipAddress,
+        ?string $userAgent,
+    ): void {
+        AuditLog::query()->create([
+            'tenant_id' => $tenantId,
+            'user_id' => $user->id,
+            'action' => $action,
+            'entity_type' => $entityType,
+            'entity_id' => $entityId,
+            'old_values' => $oldValues,
+            'new_values' => $newValues,
+            'ip_address' => $ipAddress,
+            'user_agent' => $userAgent,
+        ]);
+    }
+}

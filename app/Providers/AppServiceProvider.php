@@ -207,5 +207,12 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('error-reporting', function (Request $request) {
             return Limit::perMinute(20)->by($request->ip());
         });
+
+        // Offline synchronization endpoints: 120 requests/minute per authenticated user
+        RateLimiter::for('sync', function (Request $request) {
+            return $request->user()
+                ? Limit::perMinute(120)->by('sync|'.$request->user()->id)
+                : Limit::perMinute(30)->by('sync-ip|'.$request->ip());
+        });
     }
 }

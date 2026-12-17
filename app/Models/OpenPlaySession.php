@@ -36,6 +36,13 @@ class OpenPlaySession extends Model
         'queue_version',
         'skill_level_min',
         'skill_level_max',
+        'slug',
+        'match_format',
+        'play_mode',
+        'visibility',
+        'share_token',
+        'published_at',
+        'version',
     ];
 
     protected function casts(): array
@@ -52,6 +59,8 @@ class OpenPlaySession extends Model
             'skill_level_max' => 'decimal:1',
             'max_participants' => 'integer',
             'queue_version' => 'integer',
+            'published_at' => 'datetime',
+            'version' => 'integer',
         ];
     }
 

@@ -73,6 +73,16 @@ class AppServiceProvider extends ServiceProvider
      */
     protected function assertProductionUsesServerDatabase(): void
     {
+        $argv = $_SERVER['argv'] ?? [];
+
+        // A Docker build runs Composer, which boots `artisan package:discover`
+        // before the container has its DB_* values and with SQLite by default.
+        // That step never opens the database, so the check waits for the real
+        // boot instead of failing the image build.
+        if (is_array($argv) && ProductionDatabaseGuard::isComposerAutoloadStep($argv)) {
+            return;
+        }
+
         $connection = (string) config('database.default');
         $driver = config("database.connections.{$connection}.driver");
 

@@ -16,6 +16,26 @@ final class ProductionDatabaseGuard
     private const SERVER_DRIVERS = ['mysql', 'mariadb', 'pgsql', 'sqlsrv'];
 
     /**
+     * Composer runs `artisan package:discover` while it builds the autoloader.
+     *
+     * That step happens inside a Docker build, before the container has the
+     * production environment, and it never opens the database. So the check
+     * waits for the real boot instead of failing the build.
+     *
+     * @param  array<int, mixed>  $argv
+     */
+    public static function isComposerAutoloadStep(array $argv): bool
+    {
+        foreach ($argv as $argument) {
+            if ($argument === 'package:discover') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @throws RuntimeException when production is configured with SQLite
      */
     public static function assertSafe(string $environment, ?string $driver): void

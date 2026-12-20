@@ -319,11 +319,11 @@ class OpenPlayQueueController extends Controller
     {
         $now = now();
 
-        if (in_array($session->status, ['completed', 'cancelled', 'rejected'], true)) {
+        if ($session->status->isTerminal()) {
             return false;
         }
 
-        if (in_array($session->status, ['live', 'in_progress'], true)) {
+        if ($session->status->isActive()) {
             return true;
         }
 

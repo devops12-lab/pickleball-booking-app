@@ -1,5 +1,11 @@
 *.log
 .DS_Store
+
+# Local SQLite database (development/tests only; production uses MySQL)
+/database/*.sqlite
+/database/*.sqlite-journal
+/database/*.sqlite-wal
+/database/*.sqlite-shm
 .env
 .env.backup
 .env.docker

@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\Compat;
 
+use App\Enums\ParticipantState;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Club;
@@ -11,6 +12,8 @@ use App\Models\OpenPlayFeeRefund;
 use App\Models\OpenPlaySession;
 use App\Models\Tenant;
 use App\Services\BookingAvailabilityService;
+use App\Services\OpenPlay\AutoPlanner;
+use App\Services\OpenPlay\QueueManager;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlayerBookingView;
@@ -53,7 +56,7 @@ class OpenPlayController extends Controller
         $search = mb_strtolower(trim((string) $request->query('search', '')));
 
         $query = OpenPlaySession::query()
-            ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user'])
+            ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile'])
             ->where('status', '!=', 'cancelled');
 
         // Narrow the window so old completed sessions don't pile up.
@@ -101,7 +104,7 @@ class OpenPlayController extends Controller
     {
         $viewer = $this->viewerId($request);
 
-        $session->load(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user']);
+        $session->load(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile']);
 
         $status = Contract::openPlayStatus($session);
         $manage = $viewer !== null && Contract::canManageOpenPlay($session, $viewer);
@@ -485,7 +488,7 @@ class OpenPlayController extends Controller
                     ->exists()));
 
         $sessions = OpenPlaySession::query()
-            ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user'])
+            ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile'])
             ->where($type === 'venue'
                 ? ['tenant_id' => $id]
                 : ['organizer_type' => 'community', 'organizer_id' => $id])
@@ -578,7 +581,7 @@ class OpenPlayController extends Controller
     public function act(Request $request, OpenPlaySession $session, string $action): JsonResponse
     {
         $viewer = (int) $request->user()->id;
-        $session->load(['participants.user', 'courts', 'court', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub']);
+        $session->load(['participants.user.playerProfile', 'courts', 'court', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub']);
         $status = Contract::openPlayStatus($session);
         $mine = $session->participants
             ->first(fn ($p) => (int) $p->user_id === $viewer && $p->status !== 'cancelled');
@@ -674,6 +677,9 @@ class OpenPlayController extends Controller
 
                     $fields = [
                         'status' => $full ? 'waitlisted' : 'registered',
+                        'participant_state' => $full
+                            ? ParticipantState::Waitlisted->value
+                            : ParticipantState::Registered->value,
                         'waitlist_position' => $full
                             ? $session->participants()->where('status', 'waitlisted')->count() + 1
                             : null,
@@ -893,43 +899,95 @@ class OpenPlayController extends Controller
             );
         }
 
-        $playerId = (int) $request->input('player_id');
-        $exists = DB::table('users')
+        $rawIds = $request->input('player_ids');
+        $isBulk = is_array($rawIds);
+
+        if ($isBulk) {
+            if (count($rawIds) > 50) {
+                return $this->fieldError('player_ids', 'You can add at most 50 players at once.');
+            }
+
+            foreach ($rawIds as $rawId) {
+                if (! is_int($rawId) && ! (is_string($rawId) && ctype_digit($rawId))) {
+                    return $this->fieldError('player_ids', 'Each player ID must be a valid number.');
+                }
+            }
+        }
+
+        $ids = $isBulk
+            ? array_values(array_unique(array_filter(array_map('intval', $rawIds))))
+            : array_filter([(int) $request->input('player_id')]);
+        $errorKey = $isBulk ? 'player_ids' : 'player_id';
+
+        if ($ids === []) {
+            return $this->fieldError($errorKey, $isBulk ? 'Choose at least one player.' : 'Choose a player.');
+        }
+
+        $existingIds = DB::table('users')
             ->join('player_profiles', 'player_profiles.user_id', '=', 'users.id')
-            ->where('users.id', $playerId)
-            ->exists();
+            ->whereIn('users.id', $ids)
+            ->pluck('users.id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
 
-        if (! $exists) {
-            return $this->fieldError('player_id', 'Choose a player.');
-        }
-
-        $name = (string) DB::table('users')->where('id', $playerId)->value('name');
-        $already = $session->participants()
-            ->where('user_id', $playerId)
-            ->where('status', '!=', 'cancelled')
-            ->exists();
-
-        if ($already) {
-            return $this->fieldError('player_id', "{$name} is already on this session's list.");
-        }
-
-        if ($this->activeCount($session) >= (int) $session->max_participants) {
-            return $this->errorResponse(
-                message: 'The session is full. Raise the capacity first.',
-                code: Response::HTTP_CONFLICT,
+        if (array_diff($ids, $existingIds) !== []) {
+            return $this->fieldError(
+                $errorKey,
+                $isBulk ? 'Some of those players were not found.' : 'Choose a player.',
             );
         }
 
-        $member = $this->isMember($session, $playerId);
-        $fee = $member ? (string) $session->member_fee : (string) $session->fee;
+        $alreadyIds = $session->participants()
+            ->whereIn('user_id', $ids)
+            ->where('status', '!=', 'cancelled')
+            ->pluck('user_id')
+            ->map(fn ($id): int => (int) $id)
+            ->all();
 
-        $session->participants()->create([
-            'user_id' => $playerId,
-            'status' => 'registered',
-            'fee_due' => $fee,
-            'fee_status' => (float) $fee <= 0 ? 'free' : 'unpaid',
-            'is_member' => $member,
-        ]);
+        if ($alreadyIds !== []) {
+            $name = (string) DB::table('users')->where('id', $alreadyIds[0])->value('name');
+            $message = $isBulk
+                ? "{$name} or another selected player is already on this session's list."
+                : "{$name} is already on this session's list.";
+
+            return $this->fieldError($errorKey, $message);
+        }
+
+        $result = DB::transaction(function () use ($session, $ids): ?int {
+            $locked = OpenPlaySession::lockForUpdate()->find($session->id);
+
+            $openSeats = max(0, (int) $locked->max_participants - $this->activeCount($locked));
+
+            if (count($ids) > $openSeats) {
+                return $openSeats;
+            }
+
+            foreach ($ids as $playerId) {
+                $member = $this->isMember($locked, $playerId);
+                $fee = $member ? (string) $locked->member_fee : (string) $locked->fee;
+
+                $locked->participants()->create([
+                    'user_id' => $playerId,
+                    'status' => 'registered',
+                    'fee_due' => $fee,
+                    'fee_status' => (float) $fee <= 0 ? 'free' : 'unpaid',
+                    'is_member' => $member,
+                ]);
+            }
+
+            return null;
+        });
+
+        if ($result !== null) {
+            $message = $result === 0
+                ? 'The session is full. Raise the capacity first.'
+                : "Only {$result} seat(s) left. Select fewer players or raise the capacity.";
+
+            return $this->errorResponse(
+                message: $message,
+                code: Response::HTTP_CONFLICT,
+            );
+        }
 
         return $this->successResponse(
             data: Contract::openPlayDetail($session->fresh(), $viewer),
@@ -1274,6 +1332,77 @@ class OpenPlayController extends Controller
     }
 
     /**
+     * Check in every registered player in the session at once.
+     */
+    public function checkInAll(Request $request, OpenPlaySession $session): JsonResponse
+    {
+        $viewer = (int) $request->user()->id;
+
+        if (! Contract::canManageOpenPlay($session, $viewer)) {
+            return $this->errorResponse(
+                message: "Only the session's organizers can manage players.",
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        if (! $session->status->acceptsCheckIn()) {
+            return $this->errorResponse(
+                message: 'Check-in is not open yet. Open check-in for this session first.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        $registered = $session->participants()->where('status', 'registered')->orderBy('id')->get();
+
+        if ($registered->isEmpty()) {
+            $hasCheckedIn = $session->participants()->where('status', 'checked_in')->exists();
+
+            if ($hasCheckedIn) {
+                return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
+            }
+
+            return $this->errorResponse(
+                message: 'There are no registered players to check in.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        DB::transaction(function () use ($session, $registered): void {
+            $isActive = $session->status->isActive();
+            $queue = app(QueueManager::class);
+
+            foreach ($registered as $row) {
+                if ($row->participant_state === null) {
+                    // Legacy rows registered before the state column was filled.
+                    $row->participant_state = ParticipantState::Registered;
+                    $row->save();
+                }
+
+                if ($row->participant_state === ParticipantState::Registered) {
+                    $row->transitionTo(ParticipantState::CheckedIn);
+                }
+
+                $row->checked_in_at ??= now();
+                $row->save();
+
+                if ($isActive && $row->participant_state === ParticipantState::CheckedIn) {
+                    $queue->enqueue($row);
+                }
+            }
+
+            if (! $isActive) {
+                $session->increment('queue_version');
+            }
+        });
+
+        if ($session->fresh()->status->acceptsMatchmaking()) {
+            app(AutoPlanner::class)->plan($session->fresh());
+        }
+
+        return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
+    }
+
+    /**
      * Check-in, undo check-in, no-show and remove.
      */
     public function participantAction(Request $request, OpenPlaySession $session, int $participant, string $action): JsonResponse
@@ -1296,20 +1425,11 @@ class OpenPlayController extends Controller
             );
         }
 
-        $status = Contract::openPlayStatus($session);
-
         switch ($action) {
             case 'check-in':
-                if (! in_array($status, ['published', 'live'], true)) {
+                if (! $session->status->acceptsCheckIn()) {
                     return $this->errorResponse(
-                        message: 'Check-in is only open for upcoming or live sessions.',
-                        code: Response::HTTP_CONFLICT,
-                    );
-                }
-
-                if ($session->starts_at->getTimestamp() - now()->getTimestamp() > 2 * 3600) {
-                    return $this->errorResponse(
-                        message: 'Check-in opens 2 hours before the start.',
+                        message: 'Check-in is not open yet. Open check-in for this session first.',
                         code: Response::HTTP_CONFLICT,
                     );
                 }
@@ -1321,16 +1441,24 @@ class OpenPlayController extends Controller
                     );
                 }
 
-                $row->update([
-                    'status' => 'checked_in',
-                    'checked_in_at' => now(),
-                    'queue_state' => 'waiting',
-                    'queue_position' => (int) $session->participants()
-                        ->where('queue_state', 'waiting')
-                        ->max('queue_position') + 1,
-                    'queue_since' => now(),
-                ]);
-                $session->increment('queue_version');
+                if ($row->participant_state === null) {
+                    // Legacy rows registered before the state column was filled.
+                    $row->participant_state = ParticipantState::Registered;
+                    $row->save();
+                }
+
+                if ($row->participant_state === ParticipantState::Registered) {
+                    $row->transitionTo(ParticipantState::CheckedIn);
+                }
+
+                $row->checked_in_at ??= now();
+                $row->save();
+
+                if ($session->status->isActive() && $row->participant_state === ParticipantState::CheckedIn) {
+                    app(QueueManager::class)->enqueue($row);
+                } else {
+                    $session->increment('queue_version');
+                }
 
                 break;
 
@@ -1344,6 +1472,7 @@ class OpenPlayController extends Controller
 
                 $row->update([
                     'status' => 'registered',
+                    'participant_state' => ParticipantState::Registered->value,
                     'checked_in_at' => null,
                     'queue_state' => null,
                     'queue_position' => null,
@@ -1368,7 +1497,10 @@ class OpenPlayController extends Controller
                     );
                 }
 
-                $row->update(['status' => 'no_show']);
+                $row->update([
+                    'status' => 'no_show',
+                    'participant_state' => ParticipantState::Withdrawn->value,
+                ]);
                 $this->promoteFromWaitlist($session);
 
                 break;
@@ -1380,6 +1512,7 @@ class OpenPlayController extends Controller
 
                 $row->update([
                     'status' => 'cancelled',
+                    'participant_state' => ParticipantState::Withdrawn->value,
                     'waitlist_position' => null,
                     'queue_state' => null,
                     'queue_position' => null,
@@ -1393,6 +1526,10 @@ class OpenPlayController extends Controller
 
             default:
                 return $this->errorResponse(message: 'Unknown action.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if ($action === 'check-in' && $session->fresh()->status->acceptsMatchmaking()) {
+            app(AutoPlanner::class)->plan($session->fresh());
         }
 
         return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));

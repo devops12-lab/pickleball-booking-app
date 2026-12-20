@@ -2,6 +2,7 @@
 
 namespace App\Services\Brackets;
 
+use App\Enums\MatchLifecycleStatus;
 use App\Models\MatchResultAudit;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
@@ -203,7 +204,7 @@ class OpenPlayBracketService
             $lockedMatch = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
             $isCorrection = (bool) ($data['is_correction'] ?? false);
 
-            if ($lockedMatch->status === 'completed' && ! $isCorrection) {
+            if ($lockedMatch->status === MatchLifecycleStatus::Completed && ! $isCorrection) {
                 throw new ConflictHttpException('This Open Play match is already completed.');
             }
 
@@ -227,7 +228,7 @@ class OpenPlayBracketService
             $lockedMatch->save();
 
             // Increment games_played once when first completing
-            if ($prev['status'] !== 'completed') {
+            if ($prev['status'] !== MatchLifecycleStatus::Completed) {
                 $participantIds = array_merge((array) $lockedMatch->team_a, (array) $lockedMatch->team_b);
                 OpenPlayParticipant::query()
                     ->whereIn('id', $participantIds)
@@ -285,7 +286,7 @@ class OpenPlayBracketService
             throw new AccessDeniedHttpException('Not authorized to rotate Open Play courts.');
         }
 
-        if ($match->status !== 'completed' || $match->winner_side === null) {
+        if ($match->status !== MatchLifecycleStatus::Completed || $match->winner_side === null) {
             throw new UnprocessableEntityHttpException('Complete the match result before rotating.');
         }
 

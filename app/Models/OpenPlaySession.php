@@ -2,7 +2,11 @@
 
 namespace App\Models;
 
+use App\Enums\RotationStrategy;
+use App\Enums\SessionStatus;
 use App\Models\Traits\BelongsToTenant;
+use App\Support\OpenPlay\HasStateMachine;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -11,7 +15,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OpenPlaySession extends Model
 {
-    use BelongsToTenant, HasFactory;
+    use BelongsToTenant, HasFactory, HasStateMachine;
 
     protected $fillable = [
         'tenant_id',
@@ -34,6 +38,22 @@ class OpenPlaySession extends Model
         'status_reason',
         'court_fee',
         'queue_version',
+        'queue_config',
+        'settings',
+        'scoring_config',
+        'scoring_rules',
+        'progression_config',
+        'progression_state',
+        'progression_rule',
+        'team_mode',
+        'rounds_planned',
+        'round_count',
+        'current_round',
+        'require_score_verification',
+        'started_at',
+        'paused_at',
+        'completed_at',
+        'dupr_enabled',
         'skill_level_min',
         'skill_level_max',
         'slug',
@@ -59,9 +79,57 @@ class OpenPlaySession extends Model
             'skill_level_max' => 'decimal:1',
             'max_participants' => 'integer',
             'queue_version' => 'integer',
+            'queue_config' => 'array',
+            'settings' => 'array',
+            'scoring_config' => 'array',
+            'scoring_rules' => 'array',
+            'progression_config' => 'array',
+            'progression_state' => 'array',
+            'rounds_planned' => 'integer',
+            'round_count' => 'integer',
+            'current_round' => 'integer',
+            'require_score_verification' => 'boolean',
+            'started_at' => 'datetime',
+            'paused_at' => 'datetime',
+            'completed_at' => 'datetime',
+            'dupr_enabled' => 'boolean',
             'published_at' => 'datetime',
             'version' => 'integer',
         ];
+    }
+
+    /**
+     * Custom accessor/mutator to handle legacy status values (e.g. 'live')
+     * that don't exist in the SessionStatus enum.
+     */
+    protected function status(): Attribute
+    {
+        return Attribute::make(
+            get: fn (mixed $value) => $value instanceof SessionStatus
+                ? $value
+                : SessionStatus::fromLegacy((string) ($value ?? 'draft')),
+            set: fn (mixed $value) => $value instanceof SessionStatus
+                ? $value->value
+                : (string) $value,
+        );
+    }
+
+    protected function stateColumn(): string
+    {
+        return 'status';
+    }
+
+    protected function stateEnumClass(): string
+    {
+        return SessionStatus::class;
+    }
+
+    /**
+     * Get the rotation strategy for this session.
+     */
+    public function rotationStrategy(): RotationStrategy
+    {
+        return RotationStrategy::fromLegacy($this->match_format ?? 'random');
     }
 
     public function court(): BelongsTo
@@ -90,6 +158,11 @@ class OpenPlaySession extends Model
         return $this->hasMany(OpenPlayParticipant::class);
     }
 
+    public function teams(): HasMany
+    {
+        return $this->hasMany(OpenPlayTeam::class, 'open_play_session_id');
+    }
+
     public function feePayments(): HasMany
     {
         return $this->hasMany(OpenPlayFeePayment::class);
@@ -98,5 +171,15 @@ class OpenPlaySession extends Model
     public function queueGames(): HasMany
     {
         return $this->hasMany(OpenPlayQueueGame::class);
+    }
+
+    public function matches(): HasMany
+    {
+        return $this->hasMany(OpenPlayMatch::class);
+    }
+
+    public function courtAllocations(): HasMany
+    {
+        return $this->hasMany(OpenPlayCourtAllocation::class);
     }
 }

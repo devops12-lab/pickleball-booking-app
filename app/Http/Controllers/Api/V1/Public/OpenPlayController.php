@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\Public;
 
+use App\Enums\SessionStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\OpenPlaySessionResource;
 use App\Http\Traits\ApiResponse;
@@ -21,7 +22,7 @@ class OpenPlayController extends Controller
     public function index(Request $request): JsonResponse
     {
         $sessions = OpenPlaySession::with(['court.facility'])
-            ->whereIn('status', ['scheduled', 'in_progress'])
+            ->whereIn('status', ['scheduled', 'in_progress', 'draft', 'published', 'registration_open', 'check_in_open', 'ready', 'live'])
             ->where('starts_at', '>=', now())
             ->orderBy('starts_at')
             ->paginate($request->integer('per_page', 15));
@@ -51,7 +52,7 @@ class OpenPlayController extends Controller
      */
     public function results(OpenPlaySession $session): JsonResponse
     {
-        if ($session->status !== 'completed') {
+        if ($session->status !== SessionStatus::Completed) {
             return $this->errorResponse(
                 'Results are only available for completed sessions.',
                 code: Response::HTTP_NOT_FOUND
@@ -116,7 +117,7 @@ class OpenPlayController extends Controller
                     'id' => $session->id,
                     'title' => $session->title,
                     'starts_at' => $session->starts_at?->toISOString(),
-                    'status' => $session->status,
+                    'status' => $session->status->value,
                 ],
                 'placements' => $placements,
             ],

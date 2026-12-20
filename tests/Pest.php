@@ -58,6 +58,14 @@ function something()
 }
 
 /**
+ * Bearer-token headers for API tests.
+ */
+function apiToken(User $user, string $name): array
+{
+    return ['Authorization' => 'Bearer '.$user->createToken($name)->plainTextToken];
+}
+
+/**
  * Build a database backup record with sensible defaults for tests.
  *
  * @param  array<string, mixed>  $attributes

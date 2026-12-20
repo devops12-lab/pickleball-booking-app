@@ -2,16 +2,19 @@
 
 namespace App\Support\Compat;
 
+use App\Enums\MatchLifecycleStatus;
+use App\Models\Club;
 use App\Models\GameMatch;
 use App\Models\GeoLocation;
 use App\Models\MatchConfirmation;
 use App\Models\MatchEvent;
 use App\Models\MatchPlayer;
 use App\Models\MatchRatingChange;
-use App\Models\PlayerProfile;
+use App\Models\OpenPlayMatch;
 use App\Models\PlayerStatistic;
 use App\Models\TournamentMatch;
 use App\Models\User;
+use App\Services\OpenPlay\PostMatchProcessor;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -226,11 +229,102 @@ class MatchEngine
 
         $match->refresh();
 
+        if ($completed) {
+            self::syncOpenPlayMatch($match, $by);
+        }
+
         if ($completed && $notify) {
             self::notifyOfficial($match);
         }
 
         return $completed;
+    }
+
+    /**
+     * Finish a match with a winner chosen by the scorer. Used when the match
+     * ends early or the scorer decides the winner by hand.
+     */
+    public static function completeWithWinner(
+        GameMatch $match,
+        ?int $by,
+        int $winnerSide,
+        ?string $score = null,
+    ): bool {
+        if (! in_array($winnerSide, [0, 1], true)) {
+            return false;
+        }
+
+        $completed = DB::transaction(function () use ($match, $by, $winnerSide, $score): bool {
+            $row = GameMatch::query()
+                ->with(['players.user', 'events'])
+                ->lockForUpdate()
+                ->find($match->id);
+
+            if ($row === null || in_array($row->status, ['completed', 'voided'], true)) {
+                return false;
+            }
+
+            $scoreText = $score !== null && trim($score) !== ''
+                ? trim($score)
+                : (self::scoreText($row) !== '' ? self::scoreText($row) : (string) ($row->score ?? ''));
+
+            $row->status = 'completed';
+            $row->score = $scoreText;
+            $row->winner_side = $winnerSide;
+            $row->submitted_by = $by;
+            $row->submitted_at = now();
+            $row->ended_at ??= now();
+            $row->verified_at = now();
+            $row->verified_by = $by;
+            $row->save();
+
+            if ($row->category !== 'casual') {
+                self::applyRatings($row);
+            }
+
+            self::applyTotals($row);
+
+            if ($row->tournament_id !== null) {
+                TournamentDraw::applyResult($row);
+            }
+
+            return true;
+        });
+
+        $match->refresh();
+
+        if ($completed) {
+            self::syncOpenPlayMatch($match, $by);
+            self::notifyOfficial($match);
+        }
+
+        return $completed;
+    }
+
+    /**
+     * Push a finished scoring match back into its Open Play match, court, and queue.
+     */
+    private static function syncOpenPlayMatch(GameMatch $match, ?int $actorId): void
+    {
+        $openPlayMatch = OpenPlayMatch::query()
+            ->where('match_id', $match->id)
+            ->first();
+
+        if ($openPlayMatch === null || $openPlayMatch->status === MatchLifecycleStatus::Completed) {
+            return;
+        }
+
+        $openPlayMatch->score = $match->score;
+        $openPlayMatch->winner_side = $match->winner_side;
+        $openPlayMatch->ended_at = $match->ended_at ?? now();
+        $openPlayMatch->save();
+
+        $openPlayMatch->transitionThroughTo(MatchLifecycleStatus::Completed, $actorId);
+
+        app(PostMatchProcessor::class)->process(
+            $openPlayMatch->fresh(),
+            $actorId ?? (int) ($openPlayMatch->session?->host_id ?? 0),
+        );
     }
 
     private static function notifyOfficial(GameMatch $match): void
@@ -402,14 +496,14 @@ class MatchEngine
         // When the target user is a club organizer viewed by another member,
         // avoid creating PlayerStatistic rows or exposing player-only metrics.
         if ($isOrganizer && $userId !== $viewerId) {
-            $organizerClubs = \App\Models\Club::query()
+            $organizerClubs = Club::query()
                 ->where('creator_id', $userId)
                 ->where('status', 'active')
                 ->orderBy('name')
                 ->get()
-                ->filter(fn (\App\Models\Club $club): bool => CommunityView::isActiveCommunityMember($club, $viewerId)
+                ->filter(fn (Club $club): bool => CommunityView::isActiveCommunityMember($club, $viewerId)
                     || CommunityView::canManageCommunity($club, $viewerId))
-                ->map(fn (\App\Models\Club $club): array => [
+                ->map(fn (Club $club): array => [
                     'id' => (string) $club->id,
                     'name' => (string) $club->name,
                     'slug' => (string) $club->slug,

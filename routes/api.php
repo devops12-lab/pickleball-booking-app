@@ -25,6 +25,13 @@ Route::prefix('v1')->group(function (): void {
     Route::group([], base_path('routes/api/v1/brackets.php'));
 
     // --------------------------------------------------------------------
+    // Open Play v2 REST API (new service-layer endpoints)
+    // Registered before compat.php so literal paths take precedence
+    // over compat wildcard {action} routes.
+    // --------------------------------------------------------------------
+    Route::group([], base_path('routes/api/v1/open-play.php'));
+
+    // --------------------------------------------------------------------
     // SPA Compatibility API (/auth/login, /auth/logout, /me)
     // --------------------------------------------------------------------
     Route::group([], base_path('routes/api/v1/compat.php'));

@@ -5,6 +5,7 @@ use App\Models\Court;
 use App\Models\CourtOperatingHour;
 use App\Models\Facility;
 use App\Models\OpenPlayFeePayment;
+use App\Models\OpenPlayParticipant;
 use App\Models\PlayerProfile;
 use App\Models\Tenant;
 use App\Models\TenantPaymentMethod;
@@ -198,6 +199,12 @@ test('a hosted session shows the organizer channels and accepts them on join', f
         ])
         ->assertCreated()
         ->assertJsonPath('data.my_registration.fee_status', 'pending');
+
+    // The join path must fill the state column too, not only the legacy status.
+    expect(OpenPlayParticipant::query()
+        ->where('open_play_session_id', $session['id'])
+        ->where('user_id', $this->player->id)
+        ->first()?->participant_state?->value)->toBe('registered');
 });
 
 /** @param array<string, mixed> $overrides */

@@ -10,7 +10,10 @@ use App\Services\Mail\ResilientFailoverTransport;
 use App\Services\Mail\SmtpErrorClassifier;
 use App\Services\Sysadmin\SystemConfigService;
 use App\Services\TenantContextService;
+use App\Support\Database\ProductionDatabaseGuard;
 use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Contracts\Database\ConcurrencyErrorDetector as ConcurrencyErrorDetectorContract;
+use Illuminate\Database\ConcurrencyErrorDetector;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Log\Events\MessageLogged;
@@ -32,6 +35,19 @@ class AppServiceProvider extends ServiceProvider
         $this->app->singleton(TenantContextService::class, function () {
             return new TenantContextService;
         });
+
+        // SQLite on Windows reports a short file lock as "unable to open
+        // database file". Treat it as a concurrency error so transactions retry.
+        $this->app->bind(ConcurrencyErrorDetectorContract::class, function () {
+            return new class extends ConcurrencyErrorDetector
+            {
+                public function causedByConcurrencyError(\Throwable $e): bool
+                {
+                    return parent::causedByConcurrencyError($e)
+                        || str_contains($e->getMessage(), 'unable to open database file');
+                }
+            };
+        });
     }
 
     /**
@@ -41,12 +57,29 @@ class AppServiceProvider extends ServiceProvider
     {
         Model::shouldBeStrict(! $this->app->isProduction());
 
+        $this->assertProductionUsesServerDatabase();
+
         $this->app->make(SystemConfigService::class)->applyRuntimeOverrides();
 
         $this->configureProductionUrl();
         $this->configureRateLimiting();
         $this->configureMailFailoverTransport();
         $this->configureErrorLogCapture();
+    }
+
+    /**
+     * SQLite is for local development only. A production boot must point at a
+     * server database so a stray .env copy cannot silently lose data.
+     */
+    protected function assertProductionUsesServerDatabase(): void
+    {
+        $connection = (string) config('database.default');
+        $driver = config("database.connections.{$connection}.driver");
+
+        ProductionDatabaseGuard::assertSafe(
+            (string) $this->app->environment(),
+            is_string($driver) ? $driver : null,
+        );
     }
 
     /**

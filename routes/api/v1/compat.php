@@ -124,9 +124,9 @@ Route::get('/announcements', [PlatformController::class, 'publicAnnouncements'])
 // The player home carousel: only the ads showing right now, in the order the Super Admin set.
 Route::get('/advertisements', [AdvertisementController::class, 'index'])->name('compat.advertisements');
 Route::get('/tournaments', [TournamentController::class, 'index'])->name('compat.tournaments.index');
-// Open play is browsable by visitors; joining still runs through the signed-in action routes.
-Route::get('/open-play', [OpenPlayController::class, 'index'])->name('compat.open_play.index');
-Route::get('/open-play/{session}', [OpenPlayController::class, 'show'])->name('compat.open_play.show');
+// Open play browsing moved to the v2 controller (routes/api/v1/open-play.php):
+// GET /open-play and GET /open-play/{session} are served there now. Joining
+// still runs through the signed-in action routes below.
 Route::get('/rankings', [RankingController::class, 'index'])->name('compat.rankings.index');
 Route::get('/rankings/areas', [RankingController::class, 'areas'])->name('compat.rankings.areas');
 Route::get('/geo/reverse', [GeoController::class, 'reverse'])->name('compat.geo.reverse');
@@ -265,10 +265,10 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::get('/organizers/{type}/{id}/reports/revenue', [OrganizerMoneyController::class, 'revenue'])->name('compat.organizers.revenue');
 
         Route::post('/open-play/{session}/queue/{command}', [OpenPlayQueueController::class, 'command'])->name('compat.open_play.queue.command');
-        Route::post('/open-play', [OpenPlayController::class, 'store'])->name('compat.open_play.store');
-        Route::patch('/open-play/{session}', [OpenPlayController::class, 'update'])->name('compat.open_play.update');
-        Route::delete('/open-play/{session}', [OpenPlayController::class, 'destroy'])->name('compat.open_play.destroy');
+        // Session create/update/delete moved to the v2 controller
+        // (routes/api/v1/open-play.php): POST /open-play, PATCH/DELETE /open-play/{session}.
         Route::post('/open-play/{session}/participants', [OpenPlayController::class, 'addParticipant'])->name('compat.open_play.add_participant');
+        Route::post('/open-play/{session}/participants/check-in-all', [OpenPlayController::class, 'checkInAll'])->name('compat.open_play.check_in_all');
         Route::post('/open-play/{session}/participants/{participant}/payments', [OpenPlayController::class, 'participantPayment'])->name('compat.open_play.participant_payments');
         Route::post('/open-play/{session}/participants/{participant}/payment/{decision}', [OpenPlayController::class, 'participantPaymentDecision'])->name('compat.open_play.participant_payment_decision');
         Route::post('/open-play/{session}/participants/{participant}/refund', [OpenPlayController::class, 'participantRefund'])->name('compat.open_play.participant_refund');

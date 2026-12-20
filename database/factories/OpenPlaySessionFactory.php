@@ -35,7 +35,9 @@ class OpenPlaySessionFactory extends Factory
             'ends_at' => (clone $startsAt)->modify('+2 hours'),
             'max_participants' => fake()->numberBetween(8, 32),
             'fee' => fake()->randomFloat(2, 0, 300),
-            'status' => 'upcoming',
+            'status' => 'draft',
+            'match_format' => 'random',
+            'play_mode' => 'doubles',
         ];
     }
 
@@ -53,5 +55,24 @@ class OpenPlaySessionFactory extends Factory
     public function completed(): static
     {
         return $this->state(fn () => ['status' => 'completed']);
+    }
+
+    /**
+     * Indicate the session is published and accepting registrations.
+     */
+    public function published(): static
+    {
+        return $this->state(fn () => [
+            'status' => 'published',
+            'published_at' => now(),
+        ]);
+    }
+
+    /**
+     * Indicate the session is ready to start.
+     */
+    public function ready(): static
+    {
+        return $this->state(fn () => ['status' => 'ready']);
     }
 }

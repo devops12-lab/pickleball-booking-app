@@ -912,7 +912,13 @@ class Contract
      */
     public static function openPlayStatus(OpenPlaySession|string $session): string
     {
-        $stored = $session instanceof OpenPlaySession ? (string) $session->status : (string) $session;
+        if ($session instanceof OpenPlaySession) {
+            $stored = $session->status instanceof \BackedEnum
+                ? $session->status->value
+                : (string) $session->status;
+        } else {
+            $stored = (string) $session;
+        }
 
         $status = match ($stored) {
             'scheduled', 'published' => 'published',
@@ -921,6 +927,9 @@ class Contract
             'cancelled' => 'cancelled',
             'rejected' => 'rejected',
             'pending_approval' => 'pending_approval',
+            'draft' => 'published',
+            'registration_open', 'check_in_open' => 'published',
+            'ready', 'paused', 'completing' => 'live',
             default => 'published',
         };
 
@@ -1041,7 +1050,7 @@ class Contract
     {
         $session->loadMissing([
             'court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription',
-            'organizerClub', 'participants.user', 'feePayments.refunds',
+            'organizerClub', 'participants.user.playerProfile', 'feePayments.refunds',
         ]);
 
         $tenant = $session->tenant;
@@ -1109,7 +1118,25 @@ class Contract
                 'cancel_until' => $session->starts_at->toImmutable()->subHours($hours)->toIso8601String(),
             ],
             'can_manage' => self::canManageOpenPlay($session, $viewerId),
+            // Where the session sits in the v2 lifecycle (draft → published →
+            // registration_open → check_in_open → ready). Null for sessions in
+            // legacy-only states (live, completed, ...).
+            'lifecycle_stage' => self::lifecycleStage($session),
         ];
+    }
+
+    /**
+     * The v2 lifecycle stage for a session, read from the raw status column.
+     * Legacy stored values that only the v2 state machine produces map to
+     * their stage; anything else (live, completed, rejected, ...) is null.
+     */
+    public static function lifecycleStage(OpenPlaySession $session): ?string
+    {
+        $raw = $session->getRawOriginal('status');
+
+        return in_array($raw, ['draft', 'published', 'registration_open', 'check_in_open', 'ready'], true)
+            ? $raw
+            : null;
     }
 
     /**

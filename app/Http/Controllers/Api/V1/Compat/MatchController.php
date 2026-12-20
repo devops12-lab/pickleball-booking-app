@@ -327,8 +327,36 @@ class MatchController extends Controller
             return $this->errorResponse("This match isn't being played.", code: Response::HTTP_CONFLICT);
         }
 
+        $manualWinner = $request->input('winner');
+
+        if ($manualWinner !== null && $manualWinner !== '') {
+            if (! in_array((string) $manualWinner, ['0', '1'], true)) {
+                return $this->validationError(['winner' => ['Choose which side won.']]);
+            }
+
+            $score = $request->input('score');
+
+            if (is_string($score) && strlen($score) > 100) {
+                return $this->validationError(['score' => ['Score text is too long.']]);
+            }
+
+            if (! MatchEngine::completeWithWinner(
+                $match,
+                (int) $user->id,
+                (int) $manualWinner,
+                is_string($score) ? $score : null,
+            )) {
+                return $this->errorResponse('This result can no longer be saved.', code: Response::HTTP_CONFLICT);
+            }
+
+            return $this->detailResponse($match, $request);
+        }
+
         if (MatchEngine::state($match)['winner'] === null) {
-            return $this->errorResponse("The match isn't over yet.", code: Response::HTTP_CONFLICT);
+            return $this->errorResponse(
+                "The match isn't over yet. Keep scoring, or pick the winner to end it early.",
+                code: Response::HTTP_CONFLICT,
+            );
         }
 
         if (! MatchEngine::submit($match, (int) $user->id)) {

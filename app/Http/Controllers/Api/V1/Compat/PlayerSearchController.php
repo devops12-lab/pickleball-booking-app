@@ -10,7 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 /**
- * `GET /players?search=` — name search for hosts adding someone to a session.
+ * `GET /players?search=` — name or email search for hosts adding someone to a session.
  *
  * Only accounts with a player profile are listed, capped at eight, matching
  * the SPA's search. The endpoint returns no phone digits: `phone_last4` stays
@@ -32,7 +32,9 @@ class PlayerSearchController extends Controller
         $players = User::query()
             ->with('playerProfile')
             ->whereHas('playerProfile')
-            ->whereRaw('lower(name) like ?', ['%'.$search.'%'])
+            ->where(fn ($query) => $query
+                ->whereRaw('lower(name) like ?', ['%'.$search.'%'])
+                ->orWhereRaw('lower(email) like ?', ['%'.$search.'%']))
             ->orderBy('name')
             ->limit(8)
             ->get();

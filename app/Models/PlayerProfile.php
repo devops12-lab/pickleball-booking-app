@@ -26,6 +26,7 @@ class PlayerProfile extends Model
         'visibility',
         'avatar_style',
         'avatar_frame',
+        'dupr_id',
         'location_verified',
         'barangay_id',
         'onboarded_at',

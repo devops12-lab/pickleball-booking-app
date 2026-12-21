@@ -21,6 +21,14 @@ class TournamentDraw
 
     private static bool $drawing = false;
 
+    private static ?Tournament $activeTournament = null;
+
+    /** @var array<int, TournamentParticipant> */
+    private static array $activeParticipants = [];
+
+    /** @var list<int>|null */
+    private static ?array $activeCourtIds = null;
+
     /**
      * @param  Collection<int, TournamentParticipant>  $entries
      */
@@ -29,6 +37,19 @@ class TournamentDraw
         self::$courtCursor = 0;
         $seeded = $entries->values();
         self::$drawing = true;
+        self::$activeTournament = $tournament;
+        self::$activeParticipants = [];
+        foreach ($seeded as $entry) {
+            self::$activeParticipants[(int) $entry->id] = $entry;
+        }
+        $rawCourts = is_array($tournament->court_ids) ? array_values($tournament->court_ids) : [];
+        if ($rawCourts === []) {
+            $rawCourts = Court::query()
+                ->where('tenant_id', $tournament->venue_id ?? $tournament->tenant_id)
+                ->pluck('id')
+                ->all();
+        }
+        self::$activeCourtIds = array_values(array_map('intval', $rawCourts));
 
         try {
             match (CompetitionView::format($tournament->format)) {
@@ -38,6 +59,9 @@ class TournamentDraw
             };
         } finally {
             self::$drawing = false;
+            self::$activeTournament = null;
+            self::$activeParticipants = [];
+            self::$activeCourtIds = null;
         }
     }
 
@@ -216,16 +240,22 @@ class TournamentDraw
             return null;
         }
 
-        $tournament = Tournament::query()
-            ->with(['participants.user', 'participants.partner'])
-            ->find($slot->tournament_id);
+        if (self::$drawing && self::$activeTournament !== null && (int) self::$activeTournament->id === (int) $slot->tournament_id) {
+            $tournament = self::$activeTournament;
+            $one = self::$activeParticipants[(int) $slot->participant1_id] ?? null;
+            $two = self::$activeParticipants[(int) $slot->participant2_id] ?? null;
+        } else {
+            $tournament = Tournament::query()
+                ->with(['participants.user', 'participants.partner'])
+                ->find($slot->tournament_id);
 
-        if ($tournament === null) {
-            return null;
+            if ($tournament === null) {
+                return null;
+            }
+
+            $one = $tournament->participants->firstWhere('id', $slot->participant1_id);
+            $two = $tournament->participants->firstWhere('id', $slot->participant2_id);
         }
-
-        $one = $tournament->participants->firstWhere('id', $slot->participant1_id);
-        $two = $tournament->participants->firstWhere('id', $slot->participant2_id);
 
         if ($one === null || $two === null) {
             return null;
@@ -239,7 +269,7 @@ class TournamentDraw
             return null;
         }
 
-        $game = DB::transaction(function () use ($slot, $teamA, $teamB, $tournament): GameMatch {
+        $createGame = function () use ($slot, $teamA, $teamB, $tournament): GameMatch {
             $game = GameMatch::query()->create([
                 'match_type' => CompetitionView::matchType($tournament->match_type),
                 'category' => 'tournament',
@@ -269,7 +299,9 @@ class TournamentDraw
             $slot->save();
 
             return $game;
-        });
+        };
+
+        $game = (self::$drawing || DB::transactionLevel() > 0) ? $createGame() : DB::transaction($createGame);
 
         if (! self::$drawing && $tournament->status === 'in_progress') {
             $court = $slot->court_id === null ? null : Court::query()->find($slot->court_id);
@@ -492,14 +524,18 @@ class TournamentDraw
 
     public static function nextCourt(int $tournamentId): ?int
     {
-        $tournament = Tournament::query()->find($tournamentId);
-        $ids = is_array($tournament?->court_ids) ? array_values($tournament->court_ids) : [];
+        if (self::$drawing && self::$activeCourtIds !== null) {
+            $ids = self::$activeCourtIds;
+        } else {
+            $tournament = Tournament::query()->find($tournamentId);
+            $ids = is_array($tournament?->court_ids) ? array_values($tournament->court_ids) : [];
 
-        if ($ids === []) {
-            $ids = Court::query()
-                ->where('tenant_id', $tournament?->venue_id ?? $tournament?->tenant_id)
-                ->pluck('id')
-                ->all();
+            if ($ids === []) {
+                $ids = Court::query()
+                    ->where('tenant_id', $tournament?->venue_id ?? $tournament?->tenant_id)
+                    ->pluck('id')
+                    ->all();
+            }
         }
 
         if ($ids === []) {

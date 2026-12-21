@@ -2,6 +2,19 @@
 
 namespace App\Providers;
 
+use App\Models\Booking;
+use App\Models\Club;
+use App\Models\Court;
+use App\Models\GameMatch;
+use App\Models\NotificationPreference;
+use App\Models\OpenPlayMatch;
+use App\Models\OpenPlayParticipant;
+use App\Models\OpenPlaySession;
+use App\Models\OpenPlayTeam;
+use App\Models\PlayerProfile;
+use App\Models\Tournament;
+use App\Models\TournamentMatch;
+use App\Observers\SyncModelObserver;
 use App\Services\ErrorLogService;
 use App\Services\Mail\MailDeliveryLogger;
 use App\Services\Mail\MailProviderConfigValidator;
@@ -18,6 +31,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Illuminate\Log\Events\MessageLogged;
 use Illuminate\Mail\MailManager;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
@@ -62,9 +76,59 @@ class AppServiceProvider extends ServiceProvider
         $this->app->make(SystemConfigService::class)->applyRuntimeOverrides();
 
         $this->configureProductionUrl();
+        $this->configureSqliteRuntimePragmas();
         $this->configureRateLimiting();
         $this->configureMailFailoverTransport();
         $this->configureErrorLogCapture();
+        $this->configureSyncChangeTracking();
+    }
+
+    /**
+     * On Windows SQLite (local dev only), file-backed temp/savepoint journals
+     * can fail with SQLITE_CANTOPEN (error 14) during nested transactions.
+     * Keep temp_store in memory so savepoints never touch disk temp files.
+     */
+    protected function configureSqliteRuntimePragmas(): void
+    {
+        if (config('database.default') !== 'sqlite') {
+            return;
+        }
+
+        try {
+            $connection = DB::connection('sqlite');
+            if ($connection->getDriverName() === 'sqlite') {
+                $connection->statement('PRAGMA temp_store = MEMORY');
+                $connection->statement('PRAGMA busy_timeout = 15000');
+            }
+        } catch (\Throwable) {
+            // Skip during build/package discovery when DB is not initialized yet.
+        }
+    }
+
+    /**
+     * Observe synchronizable domain models so online write paths append to
+     * `sync_change_logs` whenever `COURTFLEX_SYNC_TRACKING_ENABLED` is true.
+     */
+    protected function configureSyncChangeTracking(): void
+    {
+        $models = [
+            Booking::class,
+            GameMatch::class,
+            OpenPlaySession::class,
+            OpenPlayParticipant::class,
+            OpenPlayMatch::class,
+            OpenPlayTeam::class,
+            Tournament::class,
+            TournamentMatch::class,
+            Court::class,
+            Club::class,
+            PlayerProfile::class,
+            NotificationPreference::class,
+        ];
+
+        foreach ($models as $modelClass) {
+            $modelClass::observe(SyncModelObserver::class);
+        }
     }
 
     /**

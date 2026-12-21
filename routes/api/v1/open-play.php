@@ -82,6 +82,8 @@ Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(fun
         ->name('open_play.court_status');
     Route::get('/open-play/{session}/standings', [OpenPlaySessionController::class, 'standings'])
         ->name('open_play.standings');
+    Route::get('/open-play/{session}/leaderboard', [OpenPlaySessionController::class, 'leaderboard'])
+        ->name('open_play.leaderboard');
     Route::get('/open-play/{session}/share', [OpenPlaySessionController::class, 'shareInfo'])
         ->name('open_play.share');
 

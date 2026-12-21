@@ -7,6 +7,7 @@ use App\Http\Middleware\EnsureRole;
 use App\Http\Middleware\EnsureTenantAccess;
 use App\Http\Middleware\IdentifyTenant;
 use App\Http\Middleware\RequirePermission;
+use App\Http\Middleware\SecurityHeaders;
 use App\Http\Middleware\UseSysadminSession;
 use App\Services\ErrorLogService;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -65,6 +66,7 @@ return Application::configure(basePath: dirname(__DIR__))
         // Prevent browsers, proxies, and CDNs from caching Sanctum CSRF or API
         // responses, and clear legacy host-only cookies that shadow shared ones.
         $middleware->append(EnsureFreshApiSessionResponses::class);
+        $middleware->append(SecurityHeaders::class);
 
         // API clients should receive a JSON 401; browser requests to /sysadmin/*
         // redirect to the dedicated sysadmin login page.

@@ -6,6 +6,7 @@ use App\Enums\ParticipantState;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
 use App\Services\OpenPlay\CourtAllocator;
+use App\Services\OpenPlay\LeaderboardService;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\QueueManager;
 use App\Support\Compat\QueueView;
@@ -22,7 +23,13 @@ class DashboardView
         private readonly QueueManager $queueManager,
         private readonly CourtAllocator $courtAllocator,
         private readonly MatchLifecycleManager $matchLifecycleManager,
+        private readonly ?LeaderboardService $leaderboardService = null,
     ) {}
+
+    private function leaderboard(): LeaderboardService
+    {
+        return $this->leaderboardService ?? app(LeaderboardService::class);
+    }
 
     /**
      * Build the full dashboard state for a session.
@@ -235,40 +242,8 @@ class DashboardView
      */
     private function standings(OpenPlaySession $session): array
     {
-        $participants = $session->participants
-            ->filter(fn ($p) => in_array($p->participant_state?->value ?? $p->status, [
-                ParticipantState::Waiting->value,
-                ParticipantState::Playing->value,
-                ParticipantState::Resting->value,
-                ParticipantState::Reserved->value,
-                ParticipantState::Called->value,
-                ParticipantState::OnCourt->value,
-                ParticipantState::CheckedIn->value,
-                ParticipantState::CheckedOut->value,
-            ]));
-
-        // Count wins from completed matches
-        ['wins' => $winsMap, 'losses' => $lossesMap] = StandingsTally::forSession($session);
-
-        return $participants
-            ->map(function ($p) use ($winsMap, $lossesMap) {
-                $pid = (int) $p->id;
-                $wins = $winsMap[$pid] ?? 0;
-                $losses = $lossesMap[$pid] ?? 0;
-                $games = (int) $p->games_played;
-
-                return [
-                    'participant_id' => (string) $p->id,
-                    'player' => QueueView::player($p),
-                    'games' => $games,
-                    'wins' => $wins,
-                    'losses' => $losses,
-                    'win_pct' => $games > 0 ? round($wins / $games * 100, 1) : 0.0,
-                ];
-            })
-            ->sortByDesc('wins')
-            ->values()
-            ->all();
+        // One ranking rule for the board, the standings page and the API.
+        return $this->leaderboard()->entries($session)->all();
     }
 
     /**

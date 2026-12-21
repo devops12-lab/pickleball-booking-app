@@ -239,10 +239,12 @@ it('detects concurrent live scoring divergence, preserves history, and syncs acr
         'limit' => 50,
     ]);
 
-    $pull->assertOk()
-        ->assertJsonPath('data.changes.0.entity_type', 'match')
-        ->assertJsonPath('data.changes.0.entity_id', (string) $match->id);
+    $pull->assertOk();
 
+    $matchChange = collect($pull->json('data.changes'))
+        ->first(fn (array $change): bool => $change['entity_type'] === 'match' && $change['entity_id'] === (string) $match->id);
+
+    expect($matchChange)->not->toBeNull();
     expect($pull->json('data.next_cursor'))->toBeGreaterThan(0);
 });
 

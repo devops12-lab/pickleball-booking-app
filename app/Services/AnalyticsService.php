@@ -267,6 +267,10 @@ class AnalyticsService
      */
     private function timeSeries($query, string $column, string $start, string $end, string $period): array
     {
+        if (! in_array($column, ['created_at', 'updated_at', 'starts_at', 'ends_at'], true)) {
+            throw new \InvalidArgumentException("Unsupported trend column: {$column}");
+        }
+
         $driver = $query->getConnection()->getDriverName();
 
         if ($driver === 'sqlite') {

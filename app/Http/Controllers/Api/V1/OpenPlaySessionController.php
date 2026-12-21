@@ -23,6 +23,7 @@ use App\Services\AuditLogService;
 use App\Services\BookingAvailabilityService;
 use App\Services\OpenPlay\AutoPlanner;
 use App\Services\OpenPlay\CourtAllocator;
+use App\Services\OpenPlay\LeaderboardService;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\MatchmakingEngine;
 use App\Services\OpenPlay\ParticipantManager;
@@ -66,6 +67,7 @@ class OpenPlaySessionController extends Controller
         private readonly PostMatchProcessor $postMatchProcessor,
         private readonly CourtAllocator $courtAllocator,
         private readonly DashboardView $dashboardView,
+        private readonly LeaderboardService $leaderboardService,
         private readonly PublicBoardView $publicBoardView,
         private readonly ShareService $shareService,
         private readonly AuditLogService $auditLog,
@@ -197,6 +199,26 @@ class OpenPlaySessionController extends Controller
     {
         return $this->successResponse(
             data: $this->dashboardView->build($session)['standings'],
+        );
+    }
+
+    /**
+     * The complete leaderboard: every registered participant, with filters,
+     * search, sorting and pagination.
+     */
+    public function leaderboard(Request $request, OpenPlaySession $session): JsonResponse
+    {
+        Gate::authorize('view', $session);
+
+        return $this->successResponse(
+            data: $this->leaderboardService->build($session, [
+                'filter' => $request->string('filter')->toString(),
+                'search' => $request->string('search')->toString(),
+                'sort' => $request->string('sort')->toString(),
+                'direction' => $request->string('direction')->toString(),
+                'page' => $request->integer('page', 1),
+                'per_page' => $request->integer('per_page', LeaderboardService::DEFAULT_PER_PAGE),
+            ]),
         );
     }
 

@@ -379,6 +379,22 @@ it('refuses to cancel from someone who does not run it', function (): void {
         ->assertStatus(403);
 });
 
+it('accepts a session for one hundred players and refuses more than two hundred', function (): void {
+    $this->postJson('/api/v1/open-play', [
+        ...$this->payload,
+        'capacity' => 100,
+    ], apiToken($this->owner, 'store-100'))
+        ->assertCreated()
+        ->assertJsonPath('data.capacity', 100);
+
+    $this->postJson('/api/v1/open-play', [
+        ...$this->payload,
+        'capacity' => 201,
+    ], apiToken($this->owner, 'store-201'))
+        ->assertStatus(422)
+        ->assertJsonPath('errors.capacity.0', 'Choose between 4 and 200 players.');
+});
+
 it('filters the session list by scope, level and search', function (): void {
     OpenPlaySession::factory()->published()->create([
         'tenant_id' => $this->venue->id,

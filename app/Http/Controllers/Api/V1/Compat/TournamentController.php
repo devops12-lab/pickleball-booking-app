@@ -12,6 +12,7 @@ use App\Models\Tournament;
 use App\Models\TournamentMatch;
 use App\Models\TournamentParticipant;
 use App\Models\User;
+use App\Services\Sync\SyncChangeTracker;
 use App\Support\Compat\CompetitionView;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
@@ -668,20 +669,38 @@ class TournamentController extends Controller
             );
         }
 
-        DB::transaction(function () use ($entries, $tournament): void {
-            GameMatch::query()->where('tournament_id', $tournament->id)->delete();
-            TournamentMatch::query()->where('tournament_id', $tournament->id)->delete();
+        SyncChangeTracker::withoutAutoTracking(function () use ($entries, $tournament): void {
+            DB::transaction(function () use ($entries, $tournament): void {
+                GameMatch::query()->where('tournament_id', $tournament->id)->delete();
+                TournamentMatch::query()->where('tournament_id', $tournament->id)->delete();
 
-            foreach ($entries as $index => $entry) {
-                $entry->update([
-                    'seed' => $index + 1,
-                    'rating' => CompetitionView::entryRating($entry, CompetitionView::matchType($tournament->match_type)),
+                foreach ($entries as $index => $entry) {
+                    $entry->update([
+                        'seed' => $index + 1,
+                        'rating' => CompetitionView::entryRating($entry, CompetitionView::matchType($tournament->match_type)),
+                    ]);
+                }
+
+                TournamentDraw::build($tournament, $entries);
+                $tournament->update([
+                    'status' => 'in_progress',
+                    'version' => ((int) ($tournament->getAttributes()['version'] ?? 1)) + 1,
                 ]);
-            }
-
-            TournamentDraw::build($tournament, $entries);
-            $tournament->update(['status' => 'in_progress']);
+            }, 5);
         });
+
+        app(SyncChangeTracker::class)->recordUpsert(
+            entityType: 'tournament',
+            entityId: $tournament->id,
+            tenantId: $tournament->tenant_id ? (int) $tournament->tenant_id : null,
+            userId: (int) $user->id,
+            version: (int) ($tournament->getAttributes()['version'] ?? 1),
+            snapshot: [
+                'id' => (string) $tournament->id,
+                'status' => 'in_progress',
+                'version' => (int) ($tournament->getAttributes()['version'] ?? 1),
+            ],
+        );
 
         $total = $entries->count();
 

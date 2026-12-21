@@ -49,4 +49,33 @@ return [
         'rankings_limit' => 100,
         'payments_limit' => 50,
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Tombstone & Change Log Retention
+    |--------------------------------------------------------------------------
+    |
+    | Devices whose cursor is older than the earliest retained change log entry
+    | are instructed to perform a clean re-bootstrap so deletions are never missed.
+    |
+    */
+    'change_log_retention_days' => (int) env('COURTFLEX_SYNC_CHANGE_LOG_RETENTION_DAYS', 30),
+
+    /*
+    |--------------------------------------------------------------------------
+    | Offline Attachment Uploads
+    |--------------------------------------------------------------------------
+    */
+    'uploads' => [
+        'disk' => env('COURTFLEX_SYNC_UPLOAD_DISK', 'public'),
+        'max_file_size_kb' => (int) env('COURTFLEX_SYNC_MAX_UPLOAD_KB', 5120),
+        'allowed_mimes' => ['jpg', 'jpeg', 'png', 'webp', 'pdf'],
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Offline Session Policy
+    |--------------------------------------------------------------------------
+    */
+    'offline_session_ttl_hours' => (int) env('COURTFLEX_OFFLINE_SESSION_TTL_HOURS', 72),
 ];

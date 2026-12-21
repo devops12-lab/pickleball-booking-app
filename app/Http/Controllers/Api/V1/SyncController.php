@@ -8,10 +8,13 @@ use App\Http\Requests\Sync\SyncPullRequest;
 use App\Http\Requests\Sync\SyncPushRequest;
 use App\Http\Requests\Sync\SyncResolveConflictRequest;
 use App\Http\Requests\Sync\SyncRetryRequest;
+use App\Http\Requests\Sync\SyncUploadRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\SyncCheckpoint;
 use App\Models\SyncConflict;
+use App\Models\SyncDevice;
 use App\Models\SyncOperation;
+use App\Models\SyncUpload;
 use App\Services\Sync\SyncBootstrapService;
 use App\Services\Sync\SyncChangeTracker;
 use App\Services\Sync\SyncConflictService;
@@ -19,6 +22,8 @@ use App\Services\Sync\SyncPullService;
 use App\Services\Sync\SyncPushService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 class SyncController extends Controller
 {
@@ -54,6 +59,7 @@ class SyncController extends Controller
             'server_time' => now()->toIso8601String(),
             'api_version' => (string) config('sync.api_version', '1.0'),
             'min_client_version' => (string) config('sync.min_client_version', '1.0.0'),
+            'offline_session_ttl_hours' => (int) config('sync.offline_session_ttl_hours', 72),
             'latest_sequence' => $this->tracker->latestSequence(),
             'permission_version' => (int) ($user->getAttributes()['version'] ?? 1),
             'open_conflicts' => $openConflicts,
@@ -281,5 +287,121 @@ class SyncController extends Controller
         );
 
         return $this->successResponse($result, 'Retry batch processed.');
+    }
+
+    /**
+     * Explicitly register or heartbeat an offline-capable device.
+     */
+    public function registerDevice(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'device_id' => ['required', 'string', 'max:64'],
+            'device_name' => ['nullable', 'string', 'max:120'],
+            'platform' => ['nullable', 'string', 'max:40'],
+            'app_version' => ['nullable', 'string', 'max:40'],
+        ]);
+
+        $device = SyncDevice::query()->updateOrCreate(
+            ['user_id' => $request->user()->id, 'device_id' => $validated['device_id']],
+            [
+                'device_name' => $validated['device_name'] ?? null,
+                'platform' => $validated['platform'] ?? null,
+                'app_version' => $validated['app_version'] ?? null,
+                'last_seen_at' => now(),
+            ],
+        );
+
+        if ($device->isRevoked()) {
+            return $this->errorResponse('This device has been revoked from offline synchronization.', [], 403);
+        }
+
+        return $this->successResponse([
+            'device_id' => $device->device_id,
+            'platform' => $device->platform,
+            'app_version' => $device->app_version,
+            'last_seen_at' => $device->last_seen_at?->toIso8601String(),
+        ], 'Device registered for offline synchronization.');
+    }
+
+    /**
+     * Idempotent server-validated offline attachment upload endpoint.
+     */
+    public function upload(SyncUploadRequest $request): JsonResponse
+    {
+        $startedAt = microtime(true);
+        $correlationId = (string) ($request->header('X-Correlation-Id') ?: Str::uuid());
+        $validated = $request->validated();
+        $user = $request->user();
+
+        $device = SyncDevice::query()->updateOrCreate(
+            ['user_id' => $user->id, 'device_id' => (string) $validated['device_id']],
+            ['last_seen_at' => now()],
+        );
+
+        if ($device->isRevoked()) {
+            return $this->errorResponse('This device has been revoked from offline synchronization.', [], 403);
+        }
+
+        $existing = SyncUpload::query()
+            ->where('idempotency_key', (string) $validated['idempotency_key'])
+            ->first();
+
+        if ($existing !== null) {
+            if ((int) $existing->user_id !== (int) $user->id) {
+                return $this->errorResponse('Upload idempotency key belongs to another account.', [], 409);
+            }
+
+            return $this->successResponse([
+                'id' => (string) $existing->id,
+                'client_upload_id' => $existing->client_upload_id,
+                'entity_type' => $existing->entity_type,
+                'entity_id' => $existing->entity_id,
+                'storage_path' => $existing->storage_path,
+                'status' => $existing->status,
+                'duplicate' => true,
+            ], 'Attachment already uploaded.');
+        }
+
+        $file = $request->file('file');
+        $disk = (string) config('sync.uploads.disk', 'public');
+        $directory = "sync-uploads/{$user->id}/{$validated['entity_type']}";
+        $storedPath = $file->store($directory, $disk);
+        $sha256 = is_string($file->getRealPath()) ? hash_file('sha256', $file->getRealPath()) : null;
+
+        $upload = SyncUpload::query()->create([
+            'user_id' => $user->id,
+            'device_id' => (string) $validated['device_id'],
+            'client_upload_id' => (string) $validated['client_upload_id'],
+            'idempotency_key' => (string) $validated['idempotency_key'],
+            'entity_type' => (string) $validated['entity_type'],
+            'entity_id' => $validated['entity_id'] ?? null,
+            'original_name' => mb_substr($file->getClientOriginalName(), 0, 255),
+            'mime_type' => (string) ($file->getMimeType() ?? 'application/octet-stream'),
+            'size_bytes' => (int) $file->getSize(),
+            'sha256' => $sha256 ?: null,
+            'disk' => $disk,
+            'storage_path' => $storedPath ?: null,
+            'status' => SyncUpload::STATUS_STORED,
+            'uploaded_at' => now(),
+        ]);
+
+        Log::info('sync.upload.stored', [
+            'correlation_id' => $correlationId,
+            'user_id' => $user->id,
+            'device_id' => $validated['device_id'],
+            'entity_type' => $validated['entity_type'],
+            'size_bytes' => $upload->size_bytes,
+            'duration_ms' => (int) round((microtime(true) - $startedAt) * 1000),
+        ]);
+
+        return $this->successResponse([
+            'id' => (string) $upload->id,
+            'client_upload_id' => $upload->client_upload_id,
+            'entity_type' => $upload->entity_type,
+            'entity_id' => $upload->entity_id,
+            'storage_path' => $upload->storage_path,
+            'status' => $upload->status,
+            'duplicate' => false,
+        ], 'Attachment uploaded successfully.', 201);
     }
 }

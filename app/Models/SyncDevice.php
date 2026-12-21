@@ -17,6 +17,7 @@ class SyncDevice extends Model
         'platform',
         'app_version',
         'last_seen_at',
+        'revoked_at',
     ];
 
     /**
@@ -26,7 +27,13 @@ class SyncDevice extends Model
     {
         return [
             'last_seen_at' => 'datetime',
+            'revoked_at' => 'datetime',
         ];
+    }
+
+    public function isRevoked(): bool
+    {
+        return $this->revoked_at !== null;
     }
 
     /**

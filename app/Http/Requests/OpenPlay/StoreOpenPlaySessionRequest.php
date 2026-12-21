@@ -27,7 +27,7 @@ class StoreOpenPlaySessionRequest extends FormRequest
             'starts_at' => ['required', 'date'],
             'ends_at' => ['required', 'date', 'after:starts_at'],
             'registration_deadline' => ['nullable', 'date', 'before_or_equal:starts_at'],
-            'capacity' => ['required', 'integer', 'min:4', 'max:64'],
+            'capacity' => ['required', 'integer', 'min:4', 'max:200'],
             'fee' => ['nullable', 'regex:/^\d+(\.\d{1,2})?$/'],
             'member_fee' => ['nullable', 'regex:/^\d+(\.\d{1,2})?$/'],
             'members_only' => ['nullable', 'boolean'],
@@ -46,8 +46,8 @@ class StoreOpenPlaySessionRequest extends FormRequest
     public function messages(): array
     {
         return [
-            'capacity.min' => 'Choose between 4 and 64 players.',
-            'capacity.max' => 'Choose between 4 and 64 players.',
+            'capacity.min' => 'Choose between 4 and 200 players.',
+            'capacity.max' => 'Choose between 4 and 200 players.',
             'registration_deadline.before_or_equal' => 'Registration has to close at or before the start time.',
             'ends_at.after' => 'The session must end after it starts.',
             'fee.regex' => 'Enter the fee in pesos, or 0 for free.',

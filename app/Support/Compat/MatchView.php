@@ -27,6 +27,8 @@ class MatchView
             'venue',
             'court',
             'session',
+            'tournament',
+            'tournamentSlot',
             'scorer',
             'creator',
         ]);
@@ -72,6 +74,11 @@ class MatchView
             'session' => $match->session === null ? null : [
                 'id' => (string) $match->session->id,
                 'title' => (string) $match->session->title,
+            ],
+            'tournament' => $match->tournament === null ? null : [
+                'id' => (string) $match->tournament->id,
+                'name' => (string) $match->tournament->name,
+                'stage' => $match->tournamentSlot?->round_name,
             ],
             'scorer' => self::person($match->scorer) ?? ['id' => '0', 'name' => 'Scorer'],
             'created_by' => self::person($match->creator) ?? ['id' => '0', 'name' => 'System'],

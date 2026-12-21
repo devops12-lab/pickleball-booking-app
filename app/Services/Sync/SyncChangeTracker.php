@@ -6,6 +6,35 @@ use App\Models\SyncChangeLog;
 
 class SyncChangeTracker
 {
+    private static bool $autoTrackingSuppressed = false;
+
+    /**
+     * Run a callback while suppressing automatic Eloquent observer tracking
+     * (used by SyncPushService / SyncConflictService which record explicit
+     * device-attributed change log entries).
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     */
+    public static function withoutAutoTracking(callable $callback): mixed
+    {
+        $previous = self::$autoTrackingSuppressed;
+        self::$autoTrackingSuppressed = true;
+
+        try {
+            return $callback();
+        } finally {
+            self::$autoTrackingSuppressed = $previous;
+        }
+    }
+
+    public static function isAutoTrackingSuppressed(): bool
+    {
+        return self::$autoTrackingSuppressed;
+    }
+
     /**
      * Record an upsert event into the monotonic change log when tracking is enabled.
      *
@@ -71,5 +100,13 @@ class SyncChangeTracker
     public function latestSequence(): int
     {
         return (int) (SyncChangeLog::query()->max('sequence') ?? 0);
+    }
+
+    /**
+     * Return the earliest retained sequence cursor (0 when log is empty).
+     */
+    public function earliestRetainedSequence(): int
+    {
+        return (int) (SyncChangeLog::query()->min('sequence') ?? 0);
     }
 }

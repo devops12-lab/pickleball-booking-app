@@ -18,9 +18,11 @@ Route::middleware(['auth:sanctum', 'account.active', 'throttle:sync', EnsureSync
     ->group(function (): void {
         Route::get('/status', [SyncController::class, 'status'])->name('status');
         Route::get('/bootstrap', [SyncController::class, 'bootstrap'])->name('bootstrap');
+        Route::post('/devices/register', [SyncController::class, 'registerDevice'])->name('devices.register');
         Route::post('/push', [SyncController::class, 'push'])->name('push');
         Route::post('/pull', [SyncController::class, 'pull'])->name('pull');
         Route::post('/batch', [SyncController::class, 'batch'])->name('batch');
+        Route::post('/uploads', [SyncController::class, 'upload'])->name('uploads.store');
         Route::get('/conflicts', [SyncController::class, 'conflicts'])->name('conflicts.index');
         Route::post('/conflicts/{conflict}/resolve', [SyncController::class, 'resolveConflict'])->name('conflicts.resolve');
         Route::get('/history', [SyncController::class, 'history'])->name('history');

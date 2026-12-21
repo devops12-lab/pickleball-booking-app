@@ -32,6 +32,13 @@ Schedule::command('model:prune', ['--model' => [ErrorLog::class]])
     ->withoutOverlapping(30)
     ->onOneServer();
 
+Schedule::command('sync:prune-change-logs')
+    ->dailyAt('04:00')
+    ->timezone((string) config('database-backup.timezone', 'Asia/Manila'))
+    ->when(static fn (): bool => (bool) config('sync.tracking_enabled', false))
+    ->withoutOverlapping(30)
+    ->onOneServer();
+
 /*
 |--------------------------------------------------------------------------
 | Database Backups

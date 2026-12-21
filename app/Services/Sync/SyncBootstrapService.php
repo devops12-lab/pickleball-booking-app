@@ -3,12 +3,16 @@
 namespace App\Services\Sync;
 
 use App\Models\Booking;
+use App\Models\Club;
 use App\Models\Court;
 use App\Models\GameMatch;
 use App\Models\MatchEvent;
+use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Models\OpenPlayTeam;
 use App\Models\Payment;
+use App\Models\PlayerProfile;
 use App\Models\PlayerStatistic;
 use App\Models\SyncCheckpoint;
 use App\Models\SyncDevice;
@@ -20,6 +24,7 @@ use App\Models\TournamentMatch;
 use App\Models\User;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 
 class SyncBootstrapService
 {
@@ -87,20 +92,43 @@ class SyncBootstrapService
             : collect();
 
         $openPlaySessions = OpenPlaySession::query()
-            ->whereBetween('starts_at', [$openPlayFrom, $openPlayTo])
+            ->where(function ($query) use ($openPlayFrom, $openPlayTo, $user): void {
+                $query->whereBetween('starts_at', [$openPlayFrom, $openPlayTo])
+                    ->orWhere('host_id', $user->id);
+            })
             ->when($isVenueOperator && ! $isAdmin, function ($query) use ($tenantIds, $user): void {
                 $query->where(function ($sub) use ($tenantIds, $user): void {
                     $sub->whereIn('tenant_id', $tenantIds)
+                        ->orWhere('host_id', $user->id)
                         ->orWhereHas('participants', fn ($p) => $p->where('user_id', $user->id));
                 });
             })
-            ->limit(50)
+            ->limit(60)
             ->get();
 
         $openPlayIds = $openPlaySessions->pluck('id')->values();
         $participants = $openPlayIds->isNotEmpty()
-            ? OpenPlayParticipant::query()->whereIn('session_id', $openPlayIds)->get()
+            ? OpenPlayParticipant::query()->whereIn('open_play_session_id', $openPlayIds)->get()
             : collect();
+        $openPlayMatches = $openPlayIds->isNotEmpty()
+            ? OpenPlayMatch::query()->whereIn('open_play_session_id', $openPlayIds)->orderByDesc('updated_at')->limit(120)->get()
+            : collect();
+        $openPlayTeams = $openPlayIds->isNotEmpty()
+            ? OpenPlayTeam::query()->whereIn('open_play_session_id', $openPlayIds)->get()
+            : collect();
+
+        $communityClubs = Club::query()
+            ->where(function ($query) use ($user, $tenantIds): void {
+                $query->where('created_by', $user->id)
+                    ->orWhereHas('members', fn ($m) => $m->where('user_id', $user->id));
+                if ($tenantIds->isNotEmpty()) {
+                    $query->orWhereIn('tenant_id', $tenantIds);
+                }
+            })
+            ->limit(50)
+            ->get();
+
+        $playerProfile = PlayerProfile::query()->where('user_id', $user->id)->first();
 
         $tournaments = Tournament::query()
             ->when(! $isAdmin, function ($query) use ($tenantIds, $user): void {
@@ -155,11 +183,13 @@ class SyncBootstrapService
             'cursor' => $latestSequence,
             'server_time' => now()->toIso8601String(),
             'permission_version' => $permissionVersion,
+            'offline_session_ttl_hours' => (int) config('sync.offline_session_ttl_hours', 72),
             'user' => [
                 'id' => (string) $user->id,
                 'name' => $user->name,
                 'email' => $user->email,
                 'account_status' => $user->account_status,
+                'is_organizer' => $user->hasRole('organizer'),
                 'version' => $permissionVersion,
             ],
             'memberships' => $memberships->map(fn (TenantUser $m): array => [
@@ -251,7 +281,7 @@ class SyncBootstrapService
                 ])->values()->all(),
                 'participants' => $participants->map(fn (OpenPlayParticipant $p): array => [
                     'id' => (string) $p->id,
-                    'session_id' => (string) $p->session_id,
+                    'session_id' => (string) $p->open_play_session_id,
                     'user_id' => (string) $p->user_id,
                     'status' => $p->status,
                     'check_in_status' => $p->check_in_status,
@@ -313,6 +343,41 @@ class SyncBootstrapService
                     'current_period_end' => $sub->current_period_end?->toIso8601String(),
                     'updated_at' => $sub->updated_at?->toIso8601String(),
                 ])->values()->all(),
+                'open_play_matches' => $openPlayMatches->map(fn (OpenPlayMatch $m): array => [
+                    'id' => (string) $m->id,
+                    'session_id' => (string) $m->open_play_session_id,
+                    'court_id' => $m->court_id !== null ? (string) $m->court_id : null,
+                    'status' => $m->status,
+                    'score' => $m->score,
+                    'winner_side' => $m->winner_side,
+                    'version' => (int) ($m->getAttributes()['version'] ?? 1),
+                    'updated_at' => $m->updated_at?->toIso8601String(),
+                ])->values()->all(),
+                'open_play_teams' => $openPlayTeams->map(fn (OpenPlayTeam $team): array => [
+                    'id' => (string) $team->id,
+                    'session_id' => (string) $team->open_play_session_id,
+                    'name' => $team->name,
+                    'version' => (int) ($team->getAttributes()['version'] ?? 1),
+                    'updated_at' => $team->updated_at?->toIso8601String(),
+                ])->values()->all(),
+                'community_clubs' => $communityClubs->map(fn (Club $club): array => [
+                    'id' => (string) $club->id,
+                    'tenant_id' => $club->tenant_id !== null ? (string) $club->tenant_id : null,
+                    'name' => $club->name,
+                    'slug' => $club->slug,
+                    'created_by' => $club->created_by !== null ? (string) $club->created_by : null,
+                    'version' => (int) ($club->getAttributes()['version'] ?? 1),
+                    'updated_at' => $club->updated_at?->toIso8601String(),
+                ])->values()->all(),
+                'player_profiles' => $playerProfile !== null ? [[
+                    'id' => (string) $playerProfile->id,
+                    'user_id' => (string) $playerProfile->user_id,
+                    'in_game_name' => $playerProfile->getAttributes()['in_game_name'] ?? null,
+                    'bio' => $playerProfile->getAttributes()['bio'] ?? null,
+                    'skill_level' => $playerProfile->getAttributes()['skill_level'] ?? null,
+                    'version' => (int) ($playerProfile->getAttributes()['version'] ?? 1),
+                    'updated_at' => $playerProfile->updated_at?->toIso8601String(),
+                ]] : [],
             ],
         ];
     }
@@ -359,7 +424,7 @@ class SyncBootstrapService
 
     private function touchDevice(User $user, string $deviceId, ?string $platform, ?string $appVersion): void
     {
-        SyncDevice::query()->updateOrCreate(
+        $device = SyncDevice::query()->updateOrCreate(
             ['user_id' => $user->id, 'device_id' => $deviceId],
             [
                 'platform' => $platform,
@@ -367,5 +432,9 @@ class SyncBootstrapService
                 'last_seen_at' => now(),
             ],
         );
+
+        if ($device->isRevoked()) {
+            throw new AccessDeniedHttpException('This device has been revoked from offline synchronization.');
+        }
     }
 }

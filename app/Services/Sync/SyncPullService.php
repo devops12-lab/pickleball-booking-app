@@ -7,9 +7,14 @@ use App\Models\SyncCheckpoint;
 use App\Models\SyncDevice;
 use App\Models\TenantUser;
 use App\Models\User;
+use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 
 class SyncPullService
 {
+    public function __construct(
+        private readonly SyncChangeTracker $tracker,
+    ) {}
+
     /**
      * Pull incremental changes since $cursor using monotonic server sequences.
      * Strictly filters by the authenticated user's accessible tenants and ownership
@@ -27,10 +32,29 @@ class SyncPullService
         $maxLimit = (int) config('sync.max_pull_limit', 250);
         $effectiveLimit = max(1, min($limit, $maxLimit));
 
-        SyncDevice::query()->updateOrCreate(
+        $device = SyncDevice::query()->updateOrCreate(
             ['user_id' => $user->id, 'device_id' => $deviceId],
             ['last_seen_at' => now()],
         );
+
+        if ($device->isRevoked()) {
+            throw new AccessDeniedHttpException('This device has been revoked from offline synchronization.');
+        }
+
+        // If change logs were pruned past this device's cursor, force a clean re-bootstrap
+        // so deleted records (tombstones) are never missed.
+        $earliestSequence = $this->tracker->earliestRetainedSequence();
+        if ($cursor > 0 && $earliestSequence > 1 && $cursor < ($earliestSequence - 1)) {
+            return [
+                'changes' => [],
+                'tombstones' => [],
+                'next_cursor' => $this->tracker->latestSequence(),
+                'has_more' => false,
+                'requires_rebootstrap' => true,
+                'server_time' => now()->toIso8601String(),
+                'permission_version' => (int) ($user->getAttributes()['version'] ?? 1),
+            ];
+        }
 
         // Advance checkpoint only when the client explicitly acknowledges
         // previously persisted server changes.
@@ -109,6 +133,7 @@ class SyncPullService
             'tombstones' => $tombstones,
             'next_cursor' => $nextCursor,
             'has_more' => $hasMore,
+            'requires_rebootstrap' => false,
             'server_time' => now()->toIso8601String(),
             'permission_version' => (int) ($user->getAttributes()['version'] ?? 1),
         ];

@@ -119,27 +119,29 @@ Route::post('/auth/reset-password', [PlayerAuthController::class, 'resetPassword
     ->name('compat.auth.reset_password');
 
 // Open to visitors: browsing venues and checking what is free needs no account.
-Route::get('/platform/settings', [PlatformController::class, 'settings'])->name('compat.platform.settings');
-Route::get('/announcements', [PlatformController::class, 'publicAnnouncements'])->name('compat.announcements');
-// The player home carousel: only the ads showing right now, in the order the Super Admin set.
-Route::get('/advertisements', [AdvertisementController::class, 'index'])->name('compat.advertisements');
-Route::get('/tournaments', [TournamentController::class, 'index'])->name('compat.tournaments.index');
-// Open play browsing moved to the v2 controller (routes/api/v1/open-play.php):
-// GET /open-play and GET /open-play/{session} are served there now. Joining
-// still runs through the signed-in action routes below.
-Route::get('/rankings', [RankingController::class, 'index'])->name('compat.rankings.index');
-Route::get('/rankings/areas', [RankingController::class, 'areas'])->name('compat.rankings.areas');
-Route::get('/geo/reverse', [GeoController::class, 'reverse'])->name('compat.geo.reverse');
-Route::get('/geo/{level}', [GeoController::class, 'index'])->name('compat.geo.index');
-Route::get('/discovery/amenities', [DiscoveryController::class, 'amenities'])->name('compat.discovery.amenities');
-Route::get('/discovery/courts', [DiscoveryController::class, 'courts'])->name('compat.discovery.courts');
-// A venue's (or a linked community's) public page: guests get the same page as members, without a membership.
-Route::get('/discovery/clubs/{type}/{slug}', [CommunityController::class, 'show'])->name('compat.community.show');
-Route::get('/courts/{court}', [DiscoveryController::class, 'court'])->name('compat.courts.public');
-Route::get('/courts/{court}/availability', [DiscoveryController::class, 'availability'])->name('compat.courts.public_availability');
-Route::get('/venues/{slug}/booking-day', [PlayerBookingController::class, 'day'])->name('compat.venues.booking_day');
-Route::get('/organizers/{type}/{id}/sessions', [OpenPlayController::class, 'organizerSessions'])->name('compat.organizers.sessions');
-Route::get('/bookings/quote', [PlayerBookingController::class, 'quote'])->name('compat.bookings.quote');
+Route::middleware('throttle:public-api')->group(function (): void {
+    Route::get('/platform/settings', [PlatformController::class, 'settings'])->name('compat.platform.settings');
+    Route::get('/announcements', [PlatformController::class, 'publicAnnouncements'])->name('compat.announcements');
+    // The player home carousel: only the ads showing right now, in the order the Super Admin set.
+    Route::get('/advertisements', [AdvertisementController::class, 'index'])->name('compat.advertisements');
+    Route::get('/tournaments', [TournamentController::class, 'index'])->name('compat.tournaments.index');
+    // Open play browsing moved to the v2 controller (routes/api/v1/open-play.php):
+    // GET /open-play and GET /open-play/{session} are served there now. Joining
+    // still runs through the signed-in action routes below.
+    Route::get('/rankings', [RankingController::class, 'index'])->name('compat.rankings.index');
+    Route::get('/rankings/areas', [RankingController::class, 'areas'])->name('compat.rankings.areas');
+    Route::get('/geo/reverse', [GeoController::class, 'reverse'])->name('compat.geo.reverse');
+    Route::get('/geo/{level}', [GeoController::class, 'index'])->name('compat.geo.index');
+    Route::get('/discovery/amenities', [DiscoveryController::class, 'amenities'])->name('compat.discovery.amenities');
+    Route::get('/discovery/courts', [DiscoveryController::class, 'courts'])->name('compat.discovery.courts');
+    // A venue's (or a linked community's) public page: guests get the same page as members, without a membership.
+    Route::get('/discovery/clubs/{type}/{slug}', [CommunityController::class, 'show'])->name('compat.community.show');
+    Route::get('/courts/{court}', [DiscoveryController::class, 'court'])->name('compat.courts.public');
+    Route::get('/courts/{court}/availability', [DiscoveryController::class, 'availability'])->name('compat.courts.public_availability');
+    Route::get('/venues/{slug}/booking-day', [PlayerBookingController::class, 'day'])->name('compat.venues.booking_day');
+    Route::get('/organizers/{type}/{id}/sessions', [OpenPlayController::class, 'organizerSessions'])->name('compat.organizers.sessions');
+    Route::get('/bookings/quote', [PlayerBookingController::class, 'quote'])->name('compat.bookings.quote');
+});
 
 // Guest booking: no account, a code sent to the email proves it.
 Route::post('/guest/code', [GuestBookingController::class, 'code'])
@@ -359,8 +361,10 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
 
 // Public: anyone can open a tournament's page and the hosting options keep the
 // dynamic detail route from shadowing the authenticated hosting-options route.
-Route::get('/tournaments/{tournament}', [TournamentController::class, 'show'])->name('compat.tournaments.show');
+Route::middleware('throttle:public-api')->group(function (): void {
+    Route::get('/tournaments/{tournament}', [TournamentController::class, 'show'])->name('compat.tournaments.show');
 
-// Public: anyone with the link can watch a match and its point history.
-Route::get('/matches/{match}/events', [MatchController::class, 'events'])->name('compat.matches.events');
-Route::get('/matches/{match}', [MatchController::class, 'show'])->name('compat.matches.show');
+    // Public: anyone with the link can watch a match and its point history.
+    Route::get('/matches/{match}/events', [MatchController::class, 'events'])->name('compat.matches.events');
+    Route::get('/matches/{match}', [MatchController::class, 'show'])->name('compat.matches.show');
+});

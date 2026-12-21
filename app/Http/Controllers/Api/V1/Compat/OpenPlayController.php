@@ -347,8 +347,8 @@ class OpenPlayController extends Controller
             ? 0
             : $existing->participants()->whereIn('status', ['registered', 'checked_in', 'completed'])->count();
 
-        if ($capacity < 4 || $capacity > 64) {
-            $errors['capacity'][] = 'Choose between 4 and 64 players.';
+        if ($capacity < 4 || $capacity > 200) {
+            $errors['capacity'][] = 'Choose between 4 and 200 players.';
         } elseif ($capacity < $activeCount) {
             $errors['capacity'][] = "{$activeCount} players are already registered. Capacity can't go below that.";
         }

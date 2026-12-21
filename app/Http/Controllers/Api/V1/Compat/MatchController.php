@@ -38,7 +38,7 @@ class MatchController extends Controller
         $rank = ['in_progress' => 0, 'scheduled' => 1];
 
         $matches = GameMatch::query()
-            ->with(['players.user', 'venue', 'court', 'session', 'scorer', 'creator'])
+            ->with(['players.user', 'venue', 'court', 'session', 'tournament', 'tournamentSlot', 'scorer', 'creator'])
             ->where(function ($query) use ($user): void {
                 $query->whereHas('players', fn ($players) => $players->where('user_id', $user->id))
                     ->orWhere('scorer_id', $user->id)
@@ -79,7 +79,7 @@ class MatchController extends Controller
         $rank = ['in_progress' => 0, 'scheduled' => 1];
 
         $matches = GameMatch::query()
-            ->with(['players.user', 'venue', 'court', 'session', 'scorer', 'creator'])
+            ->with(['players.user', 'venue', 'court', 'session', 'tournament', 'tournamentSlot', 'scorer', 'creator'])
             ->where('venue_id', $tenant->id)
             ->get()
             ->sort(function (GameMatch $a, GameMatch $b) use ($rank): int {

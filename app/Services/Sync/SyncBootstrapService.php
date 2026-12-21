@@ -6,8 +6,10 @@ use App\Models\Booking;
 use App\Models\Court;
 use App\Models\GameMatch;
 use App\Models\MatchEvent;
+use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Models\OpenPlayTeam;
 use App\Models\Payment;
 use App\Models\PlayerStatistic;
 use App\Models\SyncCheckpoint;
@@ -18,6 +20,7 @@ use App\Models\TenantUser;
 use App\Models\Tournament;
 use App\Models\TournamentMatch;
 use App\Models\User;
+use App\Support\Compat\Contract;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 
@@ -59,25 +62,35 @@ class SyncBootstrapService
         $bookings = $this->loadBookings($user, $tenantIds, $bookingsFrom, $bookingsTo);
         $courtIds = $bookings->pluck('court_id')->filter()->unique()->values();
 
+        // Venue operators only need their own tenants; organizers/players get active venues for offline venue selection.
+        $activeVenueIds = (! $isVenueOperator || $user->hasRole('organizer'))
+            ? Tenant::query()->where('status', 'active')->limit(50)->pluck('id')
+            : collect();
+        $allClubTenantIds = $tenantIds->merge($activeVenueIds)->filter()->unique()->values();
+
         $courts = Court::query()
-            ->with(['operatingHours'])
-            ->where(function ($query) use ($tenantIds, $courtIds): void {
-                if ($tenantIds->isNotEmpty()) {
-                    $query->whereIn('tenant_id', $tenantIds);
+            ->with([
+                'operatingHours',
+                'priceRules',
+                'blockedSchedules' => fn ($q) => $q->where('ends_at', '>=', $bookingsFrom)->where('starts_at', '<=', $bookingsTo),
+            ])
+            ->where(function ($query) use ($allClubTenantIds, $courtIds): void {
+                if ($allClubTenantIds->isNotEmpty()) {
+                    $query->whereIn('tenant_id', $allClubTenantIds);
                 }
                 if ($courtIds->isNotEmpty()) {
                     $query->orWhereIn('id', $courtIds);
                 }
-                if ($tenantIds->isEmpty() && $courtIds->isEmpty()) {
+                if ($allClubTenantIds->isEmpty() && $courtIds->isEmpty()) {
                     $query->where('is_active', true)->limit(30);
                 }
             })
-            ->limit(100)
+            ->limit(250)
             ->get();
 
-        $clubTenantIds = $tenantIds->merge($courts->pluck('tenant_id'))->filter()->unique()->values();
+        $clubTenantIds = $allClubTenantIds->merge($courts->pluck('tenant_id'))->filter()->unique()->values();
         $clubs = $clubTenantIds->isNotEmpty()
-            ? Tenant::query()->whereIn('id', $clubTenantIds)->get()
+            ? Tenant::query()->with(['venueProfile', 'subscription'])->whereIn('id', $clubTenantIds)->get()
             : collect();
 
         $matches = $this->loadMatches($user, $tenantIds, (int) ($windows['matches_limit'] ?? 50));
@@ -87,33 +100,42 @@ class SyncBootstrapService
             : collect();
 
         $openPlaySessions = OpenPlaySession::query()
+            ->with(['courts:id,name', 'host:id,name'])
             ->whereBetween('starts_at', [$openPlayFrom, $openPlayTo])
             ->when($isVenueOperator && ! $isAdmin, function ($query) use ($tenantIds, $user): void {
                 $query->where(function ($sub) use ($tenantIds, $user): void {
                     $sub->whereIn('tenant_id', $tenantIds)
+                        ->orWhere('host_id', $user->id)
                         ->orWhereHas('participants', fn ($p) => $p->where('user_id', $user->id));
                 });
             })
-            ->limit(50)
+            ->limit(80)
             ->get();
 
         $openPlayIds = $openPlaySessions->pluck('id')->values();
         $participants = $openPlayIds->isNotEmpty()
-            ? OpenPlayParticipant::query()->whereIn('session_id', $openPlayIds)->get()
+            ? OpenPlayParticipant::query()->with(['user:id,name'])->whereIn('open_play_session_id', $openPlayIds)->get()
+            : collect();
+        $openPlayMatches = $openPlayIds->isNotEmpty()
+            ? OpenPlayMatch::query()->whereIn('open_play_session_id', $openPlayIds)->get()
+            : collect();
+        $openPlayTeams = $openPlayIds->isNotEmpty()
+            ? OpenPlayTeam::query()->whereIn('open_play_session_id', $openPlayIds)->get()
             : collect();
 
         $tournaments = Tournament::query()
+            ->with(['participants:id,tournament_id,user_id,partner_id,team_name,seed,status'])
             ->when(! $isAdmin, function ($query) use ($tenantIds, $user): void {
                 $query->where(function ($sub) use ($tenantIds, $user): void {
                     if ($tenantIds->isNotEmpty()) {
                         $sub->whereIn('tenant_id', $tenantIds);
                     }
-                    $sub->orWhere('created_by', $user->id)
+                    $sub->orWhere('organizer_id', $user->id)
                         ->orWhereIn('status', ['open', 'in_progress']);
                 });
             })
             ->orderByDesc('updated_at')
-            ->limit(30)
+            ->limit(40)
             ->get();
 
         $tournamentIds = $tournaments->pluck('id')->values();
@@ -125,6 +147,15 @@ class SyncBootstrapService
             ->with(['user:id,name'])
             ->orderByDesc('current_rating')
             ->limit((int) ($windows['rankings_limit'] ?? 100))
+            ->get();
+
+        // Provision authorized player directory (bounded to 300) for offline match creation & check-in.
+        $players = User::query()
+            ->with(['playerProfile'])
+            ->where('account_status', 'active')
+            ->select(['id', 'name', 'phone', 'updated_at'])
+            ->orderBy('name')
+            ->limit(300)
             ->get();
 
         $payments = Payment::query()
@@ -155,6 +186,10 @@ class SyncBootstrapService
             'cursor' => $latestSequence,
             'server_time' => now()->toIso8601String(),
             'permission_version' => $permissionVersion,
+            'coverage_window' => [
+                'from' => $bookingsFrom->toIso8601String(),
+                'to' => $bookingsTo->toIso8601String(),
+            ],
             'user' => [
                 'id' => (string) $user->id,
                 'name' => $user->name,
@@ -169,30 +204,64 @@ class SyncBootstrapService
                 'status' => $m->status,
             ])->values()->all(),
             'datasets' => [
-                'clubs' => $clubs->map(fn (Tenant $t): array => [
-                    'id' => (string) $t->id,
-                    'name' => $t->name,
-                    'slug' => $t->slug,
-                    'timezone' => $t->getAttributes()['timezone'] ?? 'Asia/Manila',
-                    'status' => $t->status,
-                    'version' => 1,
-                    'updated_at' => $t->updated_at?->toIso8601String(),
-                ])->values()->all(),
-                'courts' => $courts->map(fn (Court $c): array => [
-                    'id' => (string) $c->id,
-                    'tenant_id' => (string) $c->tenant_id,
-                    'name' => $c->name,
-                    'surface_type' => $c->surface_type,
-                    'is_active' => (bool) $c->is_active,
-                    'hourly_rate' => (string) ($c->hourly_rate ?? '0.00'),
-                    'operating_hours' => $c->operatingHours->map(fn ($h): array => [
-                        'day_of_week' => (int) $h->day_of_week,
-                        'open_time' => $h->open_time,
-                        'close_time' => $h->close_time,
-                        'is_closed' => (bool) ($h->is_closed ?? false),
-                    ])->values()->all(),
-                    'version' => (int) ($c->getAttributes()['version'] ?? 1),
-                    'updated_at' => $c->updated_at?->toIso8601String(),
+                'clubs' => $clubs->map(function (Tenant $t): array {
+                    $club = Contract::club($t);
+
+                    return [
+                        'id' => (string) $t->id,
+                        'name' => $t->name,
+                        'slug' => $t->slug,
+                        'city' => (string) ($club['city'] ?? ''),
+                        'province' => (string) ($club['province'] ?? ''),
+                        'address' => (string) ($club['address'] ?? ''),
+                        'timezone' => (string) ($club['timezone'] ?? 'Asia/Manila'),
+                        'accepts_community_sessions' => (bool) ($t->venueProfile?->accepts_community_sessions ?? true),
+                        'status' => (string) ($club['status'] ?? $t->status ?? 'active'),
+                        'read_only' => (bool) ($club['read_only'] ?? false),
+                        'version' => 1,
+                        'updated_at' => $t->updated_at?->toIso8601String(),
+                    ];
+                })->values()->all(),
+                'courts' => $courts->map(function (Court $c): array {
+                    $courtContract = Contract::court($c);
+
+                    return [
+                        'id' => (string) $c->id,
+                        'tenant_id' => (string) $c->tenant_id,
+                        'name' => $c->name,
+                        'indoor_outdoor' => $c->court_type === 'outdoor' ? 'outdoor' : 'indoor',
+                        'surface_type' => $c->surface_type,
+                        'status' => (string) ($courtContract['status'] ?? ($c->is_active ? 'active' : 'inactive')),
+                        'is_active' => (bool) $c->is_active,
+                        'hourly_rate' => number_format((float) ($c->hourly_rate ?? 0), 2, '.', ''),
+                        'operating_hours' => $c->operatingHours->map(fn ($h): array => [
+                            'day_of_week' => (int) $h->day_of_week,
+                            'open_time' => $h->open_time,
+                            'close_time' => $h->close_time,
+                            'is_closed' => (bool) ($h->is_closed ?? false),
+                        ])->values()->all(),
+                        'price_rules' => $c->priceRules->map(fn ($r): array => [
+                            'day_of_week' => $r->day_of_week !== null ? (int) $r->day_of_week : null,
+                            'start_time' => (string) ($r->start_time ?? $r->starts_at ?? '00:00'),
+                            'end_time' => (string) ($r->end_time ?? $r->ends_at ?? '24:00'),
+                            'price' => number_format((float) ($r->price ?? $c->hourly_rate ?? 0), 2, '.', ''),
+                        ])->values()->all(),
+                        'blocked_schedules' => $c->blockedSchedules->map(fn ($b): array => [
+                            'starts_at' => $b->starts_at?->toIso8601String(),
+                            'ends_at' => $b->ends_at?->toIso8601String(),
+                            'reason' => (string) ($b->reason ?? 'Blocked'),
+                        ])->values()->all(),
+                        'version' => (int) ($c->getAttributes()['version'] ?? 1),
+                        'updated_at' => $c->updated_at?->toIso8601String(),
+                    ];
+                })->values()->all(),
+                'players' => $players->map(fn (User $p): array => [
+                    'id' => (string) $p->id,
+                    'name' => $p->name,
+                    'home_city' => $p->playerProfile?->city ?? null,
+                    'phone_last4' => $p->phone ? substr(preg_replace('/\D+/', '', (string) $p->phone) ?? '', -4) ?: null : null,
+                    'skill_level' => $p->playerProfile?->skill_level ?? 'all',
+                    'updated_at' => $p->updated_at?->toIso8601String(),
                 ])->values()->all(),
                 'bookings' => $bookings->map(fn (Booking $b): array => [
                     'id' => (string) $b->id,
@@ -237,22 +306,64 @@ class SyncBootstrapService
                     'scorer_id' => $e->scorer_id !== null ? (string) $e->scorer_id : null,
                     'created_at' => $e->created_at?->toIso8601String(),
                 ])->values()->all(),
-                'open_play' => $openPlaySessions->map(fn (OpenPlaySession $s): array => [
-                    'id' => (string) $s->id,
-                    'tenant_id' => $s->tenant_id !== null ? (string) $s->tenant_id : null,
-                    'title' => $s->title,
-                    'starts_at' => $s->starts_at?->toIso8601String(),
-                    'ends_at' => $s->ends_at?->toIso8601String(),
-                    'max_participants' => (int) $s->max_participants,
-                    'status' => $s->status,
-                    'queue_version' => (int) ($s->queue_version ?? 0),
-                    'version' => (int) ($s->getAttributes()['version'] ?? 1),
-                    'updated_at' => $s->updated_at?->toIso8601String(),
+                'open_play' => $openPlaySessions->map(function (OpenPlaySession $s): array {
+                    $statusVal = $s->status instanceof \BackedEnum ? $s->status->value : (string) $s->status;
+                    $courtIds = $s->courts->pluck('id')->map(fn ($cid): string => (string) $cid)->values()->all();
+                    if ($courtIds === [] && $s->court_id !== null) {
+                        $courtIds = [(string) $s->court_id];
+                    }
+
+                    return [
+                        'id' => (string) $s->id,
+                        'tenant_id' => $s->tenant_id !== null ? (string) $s->tenant_id : null,
+                        'venue_id' => $s->tenant_id !== null ? (string) $s->tenant_id : null,
+                        'organizer_type' => (string) ($s->organizer_type ?? 'venue'),
+                        'organizer_id' => $s->organizer_id !== null ? (string) $s->organizer_id : ($s->tenant_id !== null ? (string) $s->tenant_id : null),
+                        'host_id' => $s->host_id !== null ? (string) $s->host_id : null,
+                        'host_name' => $s->host?->name,
+                        'title' => $s->title,
+                        'description' => (string) ($s->description ?? ''),
+                        'session_type' => (string) ($s->session_type ?? 'open_play'),
+                        'skill_level' => (string) ($s->skill_level ?? 'all'),
+                        'play_mode' => (string) ($s->play_mode ?? 'doubles'),
+                        'team_mode' => (string) ($s->team_mode ?? 'ad_hoc'),
+                        'starts_at' => $s->starts_at?->toIso8601String(),
+                        'ends_at' => $s->ends_at?->toIso8601String(),
+                        'registration_deadline' => $s->registration_deadline?->toIso8601String(),
+                        'capacity' => (int) $s->max_participants,
+                        'max_participants' => (int) $s->max_participants,
+                        'fee' => number_format((float) ($s->fee ?? 0), 2, '.', ''),
+                        'member_fee' => number_format((float) ($s->member_fee ?? $s->fee ?? 0), 2, '.', ''),
+                        'members_only' => (bool) $s->members_only,
+                        'court_ids' => $courtIds,
+                        'courts' => $s->courts->map(fn ($c): array => ['id' => (string) $c->id, 'name' => (string) $c->name])->values()->all(),
+                        'status' => $statusVal,
+                        'queue_version' => (int) ($s->queue_version ?? 0),
+                        'version' => (int) ($s->getAttributes()['version'] ?? 1),
+                        'updated_at' => $s->updated_at?->toIso8601String(),
+                    ];
+                })->values()->all(),
+                'open_play_matches' => $openPlayMatches->map(fn (OpenPlayMatch $m): array => [
+                    'id' => (string) $m->id,
+                    'session_id' => (string) $m->open_play_session_id,
+                    'court_id' => $m->court_id !== null ? (string) $m->court_id : null,
+                    'status' => $m->status instanceof \BackedEnum ? $m->status->value : (string) $m->status,
+                    'score' => $m->score,
+                    'winner_side' => $m->winner_side,
+                    'version' => (int) ($m->getAttributes()['version'] ?? 1),
+                    'updated_at' => $m->updated_at?->toIso8601String(),
+                ])->values()->all(),
+                'open_play_teams' => $openPlayTeams->map(fn (OpenPlayTeam $team): array => [
+                    'id' => (string) $team->id,
+                    'session_id' => (string) $team->open_play_session_id,
+                    'name' => $team->name ?? null,
+                    'updated_at' => $team->updated_at?->toIso8601String(),
                 ])->values()->all(),
                 'participants' => $participants->map(fn (OpenPlayParticipant $p): array => [
                     'id' => (string) $p->id,
-                    'session_id' => (string) $p->session_id,
+                    'session_id' => (string) $p->open_play_session_id,
                     'user_id' => (string) $p->user_id,
+                    'player_name' => $p->user?->name ?? 'Player',
                     'status' => $p->status,
                     'check_in_status' => $p->check_in_status,
                     'waitlist_position' => $p->waitlist_position,
@@ -265,11 +376,22 @@ class SyncBootstrapService
                 'tournaments' => $tournaments->map(fn (Tournament $t): array => [
                     'id' => (string) $t->id,
                     'tenant_id' => $t->tenant_id !== null ? (string) $t->tenant_id : null,
+                    'venue_id' => $t->venue_id !== null ? (string) $t->venue_id : ($t->tenant_id !== null ? (string) $t->tenant_id : null),
+                    'organizer_id' => $t->organizer_id !== null ? (string) $t->organizer_id : null,
+                    'host_type' => $t->host_type,
+                    'host_id' => $t->host_id !== null ? (string) $t->host_id : null,
                     'name' => $t->name,
                     'slug' => $t->slug,
+                    'description' => (string) ($t->description ?? ''),
                     'status' => $t->status,
                     'format' => $t->format,
+                    'match_type' => (string) ($t->match_type ?? 'singles'),
+                    'entry_fee' => number_format((float) ($t->entry_fee ?? 0), 2, '.', ''),
+                    'capacity' => (int) ($t->capacity ?? $t->max_teams ?? 16),
+                    'entries_count' => $t->participants->count(),
                     'starts_at' => $t->starts_at?->toIso8601String(),
+                    'ends_at' => $t->ends_at?->toIso8601String(),
+                    'registration_deadline' => $t->registration_deadline?->toIso8601String(),
                     'version' => (int) ($t->getAttributes()['version'] ?? 1),
                     'updated_at' => $t->updated_at?->toIso8601String(),
                 ])->values()->all(),
@@ -277,7 +399,14 @@ class SyncBootstrapService
                     'id' => (string) $tm->id,
                     'tournament_id' => (string) $tm->tournament_id,
                     'match_id' => $tm->match_id !== null ? (string) $tm->match_id : null,
-                    'round' => (int) ($tm->round ?? 1),
+                    'court_id' => $tm->court_id !== null ? (string) $tm->court_id : null,
+                    'round' => (int) ($tm->round_number ?? 1),
+                    'match_number' => (int) ($tm->match_number ?? 1),
+                    'participant1_id' => $tm->participant1_id !== null ? (string) $tm->participant1_id : null,
+                    'participant2_id' => $tm->participant2_id !== null ? (string) $tm->participant2_id : null,
+                    'winner_id' => $tm->winner_id !== null ? (string) $tm->winner_id : null,
+                    'score' => $tm->score,
+                    'bye' => (bool) ($tm->bye ?? false),
                     'status' => $tm->status,
                     'version' => (int) ($tm->getAttributes()['version'] ?? 1),
                     'updated_at' => $tm->updated_at?->toIso8601String(),

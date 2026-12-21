@@ -2,6 +2,7 @@
 
 namespace App\Services\Sync;
 
+use App\Enums\SessionStatus;
 use App\Models\AuditLog;
 use App\Models\Booking;
 use App\Models\BookingStatusHistory;
@@ -14,11 +15,15 @@ use App\Models\OpenPlaySession;
 use App\Models\SyncConflict;
 use App\Models\SyncDevice;
 use App\Models\SyncOperation;
+use App\Models\Tenant;
 use App\Models\TenantUser;
+use App\Models\Tournament;
 use App\Models\TournamentMatch;
 use App\Models\User;
 use App\Services\BookingAvailabilityService;
+use App\Support\Compat\CommunityView;
 use App\Support\Compat\MatchEngine;
+use App\Support\Compat\TournamentDraw;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -189,9 +194,12 @@ class SyncPushService
                     'match' => $this->handleMatch($user, $deviceId, $op, $operationType, $entityId, $clientTempId, $payload),
                     'match_score_event' => $this->handleMatchScoreEvent($user, $deviceId, $op, $entityId, $baseVersion, $payload),
                     'match_result' => $this->handleMatchResult($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'open_play_session' => $this->handleOpenPlaySession($user, $deviceId, $op, $operationType, $entityId, $clientTempId, $baseVersion, $payload),
                     'open_play_participant' => $this->handleOpenPlayParticipant($user, $deviceId, $op, $operationType, $entityId, $baseVersion, $payload),
                     'open_play_match' => $this->handleOpenPlayMatch($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'tournament' => $this->handleTournament($user, $deviceId, $op, $operationType, $entityId, $clientTempId, $baseVersion, $payload),
                     'tournament_match' => $this->handleTournamentMatch($user, $deviceId, $op, $entityId, $baseVersion, $payload),
+                    'player_profile' => $this->handlePlayerProfile($user, $deviceId, $op, $payload),
                     'court' => $this->handleCourt($user, $deviceId, $op, $entityId, $baseVersion, $payload),
                     'payment', 'subscription' => $this->rejectOfflinePaymentMutation($user, $deviceId, $op, $entityType, $entityId, $ipAddress, $userAgent),
                     default => $this->rejectUnsupportedEntity($user, $deviceId, $op, $entityType, $entityId, $clientOpId),
@@ -1195,13 +1203,387 @@ class SyncPushService
      */
     private function resolvePayloadTempIds(User $user, array $payload, array $tempIdMap): array
     {
-        foreach (['match_id', 'booking_id', 'session_id'] as $key) {
+        foreach (['match_id', 'booking_id', 'session_id', 'tournament_id', 'participant_id'] as $key) {
             if (isset($payload[$key]) && is_string($payload[$key])) {
                 $payload[$key] = $this->resolveTempId($user, $payload[$key], $tempIdMap) ?? $payload[$key];
             }
         }
 
         return $payload;
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleOpenPlaySession(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $operationType,
+        ?string $entityId,
+        ?string $clientTempId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+
+        if ($operationType === 'CREATE') {
+            $venueId = (int) ($payload['venue_id'] ?? $payload['tenant_id'] ?? 0);
+            $venue = Tenant::query()->find($venueId);
+            if ($venue === null) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'venue_not_found', 'Venue does not exist.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $isOperator = $this->isTenantMember($user, $venue->id) || $user->hasRole('organizer') || $user->hasRole('admin') || $user->hasRole('sysadmin');
+            if (! $isOperator) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'unauthorized', 'You do not have permission to host sessions at this venue.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $startsAt = Carbon::parse((string) ($payload['starts_at'] ?? ''));
+            $endsAt = Carbon::parse((string) ($payload['ends_at'] ?? ''));
+            if ($endsAt->lessThanOrEqualTo($startsAt)) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'invalid_schedule', 'End time must be after start time.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $courtIds = collect(is_array($payload['court_ids'] ?? null) ? $payload['court_ids'] : [])
+                ->map(fn ($id): int => (int) $id)
+                ->filter(fn (int $id): bool => $id > 0)
+                ->unique()
+                ->values();
+
+            if ($courtIds->isEmpty()) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'courts_required', 'At least one court is required.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $courts = Court::query()->where('tenant_id', $venue->id)->whereIn('id', $courtIds)->get();
+            if ($courts->count() !== $courtIds->count()) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'court_unavailable', 'One or more selected courts do not belong to this venue.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $timezone = $venue->getAttributes()['timezone'] ?? 'Asia/Manila';
+
+            foreach ($courts as $court) {
+                $overlappingBooking = Booking::query()
+                    ->where('court_id', $court->id)
+                    ->whereIn('status', ['pending', 'confirmed'])
+                    ->where('starts_at', '<', $endsAt->copy()->utc())
+                    ->where('ends_at', '>', $startsAt->copy()->utc())
+                    ->lockForUpdate()
+                    ->first();
+
+                $overlappingSession = OpenPlaySession::query()
+                    ->whereIn('status', CommunityView::ACTIVE_SESSION_STATUSES)
+                    ->where('starts_at', '<', $endsAt->copy()->utc())
+                    ->where('ends_at', '>', $startsAt->copy()->utc())
+                    ->whereHas('courts', fn ($q) => $q->where('courts.id', $court->id))
+                    ->lockForUpdate()
+                    ->first();
+
+                $available = $overlappingBooking === null
+                    && $overlappingSession === null
+                    && $this->availability->isAvailable($court, $startsAt, $endsAt, null, $timezone);
+
+                if (! $available) {
+                    $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, $clientTempId, 'court_unavailable', "Court {$court->name} is no longer available for this schedule.");
+                    $conflict = SyncConflict::query()->create([
+                        'user_id' => $user->id,
+                        'device_id' => $deviceId,
+                        'tenant_id' => $venue->id,
+                        'sync_operation_id' => $record->id,
+                        'entity_type' => 'open_play_session',
+                        'entity_id' => $clientTempId ?? $clientOpId,
+                        'reason' => 'court_unavailable',
+                        'local_version' => 1,
+                        'server_version' => 1,
+                        'local_payload' => $payload,
+                        'server_payload' => [
+                            'court_id' => (string) $court->id,
+                            'court_name' => $court->name,
+                            'available' => false,
+                        ],
+                        'status' => SyncConflict::STATUS_OPEN,
+                    ]);
+
+                    return $this->formatResult($record, $clientOpId, conflictId: (string) $conflict->id);
+                }
+            }
+
+            $title = trim((string) ($payload['title'] ?? 'Open Play Session'));
+            $session = OpenPlaySession::query()->create([
+                'tenant_id' => $venue->id,
+                'organizer_type' => (string) ($payload['organizer_type'] ?? 'venue'),
+                'organizer_id' => isset($payload['organizer_id']) ? (int) $payload['organizer_id'] : $venue->id,
+                'host_id' => $user->id,
+                'court_id' => $courts->first()->id,
+                'title' => $title !== '' ? $title : 'Open Play Session',
+                'description' => (string) ($payload['description'] ?? ''),
+                'session_type' => (string) ($payload['session_type'] ?? 'open_play'),
+                'skill_level' => (string) ($payload['skill_level'] ?? 'all'),
+                'play_mode' => (string) ($payload['play_mode'] ?? 'doubles'),
+                'team_mode' => (string) ($payload['team_mode'] ?? 'ad_hoc'),
+                'starts_at' => $startsAt,
+                'ends_at' => $endsAt,
+                'registration_deadline' => isset($payload['registration_deadline']) ? Carbon::parse((string) $payload['registration_deadline']) : $startsAt,
+                'max_participants' => max(4, min(200, (int) ($payload['capacity'] ?? $payload['max_participants'] ?? 12))),
+                'fee' => number_format(max(0, (float) ($payload['fee'] ?? 0)), 2, '.', ''),
+                'member_fee' => number_format(max(0, (float) ($payload['member_fee'] ?? $payload['fee'] ?? 0)), 2, '.', ''),
+                'members_only' => (bool) ($payload['members_only'] ?? false),
+                'status' => 'published',
+                'slug' => Str::slug($title !== '' ? $title : 'open-play').'-'.Str::lower(Str::random(6)),
+                'version' => 1,
+            ]);
+
+            $session->courts()->sync($courtIds->all());
+            $this->tracker->recordUpsert(
+                entityType: 'open_play_session',
+                entityId: (string) $session->id,
+                tenantId: $venue->id,
+                userId: $user->id,
+                version: 1,
+                snapshot: $session->toArray(),
+                originDeviceId: $deviceId,
+            );
+
+            $record = $this->storeOperation(
+                user: $user,
+                deviceId: $deviceId,
+                op: $op,
+                status: SyncOperation::STATUS_APPLIED,
+                entityId: (string) $session->id,
+                resultData: ['id' => (string) $session->id, 'slug' => $session->slug, 'status' => 'published'],
+                serverVersion: 1,
+            );
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $session = OpenPlaySession::query()->lockForUpdate()->find((int) $entityId);
+        if ($session === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Open play session not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $authorized = (int) $session->host_id === (int) $user->id
+            || ($session->tenant_id !== null && $this->isTenantMember($user, (int) $session->tenant_id))
+            || $user->hasRole('admin')
+            || $user->hasRole('sysadmin');
+
+        if (! $authorized) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $session->id, 'unauthorized', 'Not authorized to update this session.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $currentVersion = (int) ($session->getAttributes()['version'] ?? 1);
+        if ($baseVersion !== null && $baseVersion !== $currentVersion) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $session->id, 'version_conflict', 'Session was updated on another device.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $updates = [];
+        if (isset($payload['title']) && trim((string) $payload['title']) !== '') {
+            $updates['title'] = trim((string) $payload['title']);
+        }
+        if (isset($payload['description'])) {
+            $updates['description'] = (string) $payload['description'];
+        }
+        if (isset($payload['status'])) {
+            $status = SessionStatus::tryFrom((string) $payload['status']);
+            if ($status !== null) {
+                $updates['status'] = $status->value;
+            }
+        }
+        $updates['version'] = $currentVersion + 1;
+        $session->update($updates);
+
+        $this->tracker->recordUpsert(
+            entityType: 'open_play_session',
+            entityId: (string) $session->id,
+            tenantId: $session->tenant_id,
+            userId: $user->id,
+            version: $updates['version'],
+            snapshot: $session->fresh()->toArray(),
+            originDeviceId: $deviceId,
+        );
+
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $session->id, serverVersion: $updates['version']);
+
+        return $this->formatResult($record, $clientOpId);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handleTournament(
+        User $user,
+        string $deviceId,
+        array $op,
+        string $operationType,
+        ?string $entityId,
+        ?string $clientTempId,
+        ?int $baseVersion,
+        array $payload,
+    ): array {
+        $clientOpId = (string) $op['id'];
+
+        if ($operationType === 'CREATE') {
+            $venueId = isset($payload['venue_id']) ? (int) $payload['venue_id'] : null;
+            $authorized = $user->hasRole('organizer')
+                || $user->hasRole('admin')
+                || $user->hasRole('sysadmin')
+                || ($venueId !== null && $this->isTenantMember($user, $venueId));
+
+            if (! $authorized) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, null, 'unauthorized', 'Not authorized to create tournaments.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+
+            $name = trim((string) ($payload['name'] ?? 'Tournament'));
+            $startsAt = isset($payload['starts_at']) ? Carbon::parse((string) $payload['starts_at']) : now()->addDay();
+            $endsAt = isset($payload['ends_at']) ? Carbon::parse((string) $payload['ends_at']) : $startsAt->copy()->addHours(8);
+            $deadline = isset($payload['registration_deadline']) ? Carbon::parse((string) $payload['registration_deadline']) : $startsAt->copy();
+            $tournament = Tournament::query()->create([
+                'tenant_id' => $venueId,
+                'venue_id' => $venueId,
+                'organizer_id' => $user->id,
+                'host_type' => (string) ($payload['host_type'] ?? 'venue'),
+                'host_id' => isset($payload['host_id']) ? (int) $payload['host_id'] : $venueId,
+                'name' => $name !== '' ? $name : 'Tournament',
+                'slug' => Str::slug($name !== '' ? $name : 'tournament').'-'.Str::lower(Str::random(6)),
+                'description' => (string) ($payload['description'] ?? ''),
+                'format' => (string) ($payload['format'] ?? 'single_elimination'),
+                'match_type' => (string) ($payload['match_type'] ?? 'singles'),
+                'court_ids' => is_array($payload['court_ids'] ?? null) ? $payload['court_ids'] : [],
+                'game' => is_array($payload['game'] ?? null) ? $payload['game'] : ['target' => 11, 'win_by' => 2, 'best_of' => 1, 'scoring' => 'side_out'],
+                'starts_at' => $startsAt,
+                'ends_at' => $endsAt,
+                'registration_deadline' => $deadline,
+                'entry_fee' => number_format(max(0, (float) ($payload['entry_fee'] ?? 0)), 2, '.', ''),
+                'capacity' => max(4, min(256, (int) ($payload['capacity'] ?? 16))),
+                'max_teams' => max(4, min(256, (int) ($payload['capacity'] ?? 16))),
+                'status' => 'registration',
+                'version' => 1,
+            ]);
+
+            $this->tracker->recordUpsert(
+                entityType: 'tournament',
+                entityId: (string) $tournament->id,
+                tenantId: $venueId,
+                userId: $user->id,
+                version: 1,
+                snapshot: $tournament->toArray(),
+                originDeviceId: $deviceId,
+            );
+
+            $record = $this->storeOperation(
+                user: $user,
+                deviceId: $deviceId,
+                op: $op,
+                status: SyncOperation::STATUS_APPLIED,
+                entityId: (string) $tournament->id,
+                resultData: ['id' => (string) $tournament->id, 'slug' => $tournament->slug, 'status' => $tournament->status],
+                serverVersion: 1,
+            );
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $tournament = Tournament::query()->lockForUpdate()->find((int) $entityId);
+        if ($tournament === null) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, $entityId, 'not_found', 'Tournament not found.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        $authorized = (int) $tournament->organizer_id === (int) $user->id
+            || ($tournament->tenant_id !== null && $this->isTenantMember($user, (int) $tournament->tenant_id))
+            || $user->hasRole('admin')
+            || $user->hasRole('sysadmin');
+
+        if (! $authorized) {
+            $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_REJECTED, (string) $tournament->id, 'unauthorized', 'Not authorized to modify this tournament.');
+
+            return $this->formatResult($record, $clientOpId);
+        }
+
+        if (($payload['action'] ?? null) === 'start' && $tournament->status !== 'in_progress') {
+            TournamentDraw::generate($tournament);
+            $tournament->refresh();
+        } else {
+            $currentVersion = (int) ($tournament->getAttributes()['version'] ?? 1);
+            if ($baseVersion !== null && $baseVersion !== $currentVersion) {
+                $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_CONFLICT, (string) $tournament->id, 'version_conflict', 'Tournament was updated on another device.');
+
+                return $this->formatResult($record, $clientOpId);
+            }
+            $tournament->update(array_filter([
+                'name' => isset($payload['name']) ? trim((string) $payload['name']) : null,
+                'description' => $payload['description'] ?? null,
+                'version' => $currentVersion + 1,
+            ], fn ($v) => $v !== null));
+        }
+
+        $newVersion = (int) ($tournament->getAttributes()['version'] ?? 1);
+        $this->tracker->recordUpsert(
+            entityType: 'tournament',
+            entityId: (string) $tournament->id,
+            tenantId: $tournament->tenant_id,
+            userId: $user->id,
+            version: $newVersion,
+            snapshot: $tournament->toArray(),
+            originDeviceId: $deviceId,
+        );
+
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $tournament->id, serverVersion: $newVersion);
+
+        return $this->formatResult($record, $clientOpId);
+    }
+
+    /**
+     * @param  array<string, mixed>  $op
+     * @param  array<string, mixed>  $payload
+     * @return array<string, mixed>
+     */
+    private function handlePlayerProfile(User $user, string $deviceId, array $op, array $payload): array
+    {
+        $clientOpId = (string) $op['id'];
+        $profile = $user->playerProfile()->firstOrCreate(['user_id' => $user->id]);
+        $updates = [];
+
+        if (isset($payload['in_game_name'])) {
+            $updates['display_name'] = trim((string) $payload['in_game_name']);
+        }
+        if (isset($payload['bio'])) {
+            $updates['bio'] = trim((string) $payload['bio']);
+        }
+        if (isset($payload['skill_level']) && in_array($payload['skill_level'], ['all', 'beginner', 'novice', 'intermediate', 'advanced', 'pro'], true)) {
+            $updates['skill_level'] = (string) $payload['skill_level'];
+        }
+
+        if ($updates !== []) {
+            $profile->update($updates);
+        }
+
+        $record = $this->storeOperation($user, $deviceId, $op, SyncOperation::STATUS_APPLIED, (string) $user->id, serverVersion: 1);
+
+        return $this->formatResult($record, $clientOpId);
     }
 
     /**

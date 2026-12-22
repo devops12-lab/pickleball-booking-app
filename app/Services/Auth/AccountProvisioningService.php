@@ -12,6 +12,7 @@ use App\Models\Tenant;
 use App\Models\TenantUser;
 use App\Models\User;
 use App\Models\UserAuthProvider;
+use App\Support\Compat\Contract;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
@@ -96,11 +97,13 @@ class AccountProvisioningService
             $user = User::where('email', $userData['email'])->first();
 
             if (! $user) {
+                $gender = Contract::normalizeGender($userData['gender'] ?? null);
+
                 $user = User::create([
                     'name' => $userData['name'],
                     'email' => $userData['email'],
                     'phone' => $userData['phone'] ?? null,
-                    'gender' => $userData['gender'] ?? null,
+                    'gender' => $gender,
                     'password' => isset($userData['password']) ? Hash::make($userData['password']) : Hash::make(Str::random(32)),
                     'auth_provider' => $googleDetails ? User::AUTH_PROVIDER_GOOGLE : User::AUTH_PROVIDER_PASSWORD,
                     'google_id' => $googleDetails['id'] ?? null,
@@ -118,6 +121,8 @@ class AccountProvisioningService
                     'user_id' => $user->id,
                     'display_name' => $userData['name'],
                     'in_game_name' => $userData['in_game_name'] ?? null,
+                    // The default avatar follows the gender from day one.
+                    'avatar_style' => $gender,
                 ]);
             }
 

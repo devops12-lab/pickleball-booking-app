@@ -45,7 +45,10 @@ class KingOfCourtStrategy extends FairQueueStrategy
             ->get()
             ->groupBy('court_tier');
 
-        // Process progression: winners move up, losers move down
+        $teamSize = ($session->play_mode ?? 'doubles') === 'singles' ? 1 : 2;
+        $waitingIds = $rankedQueue->pluck('id')->map(fn ($id): int => (int) $id)->all();
+
+        // Process progression: winners move up, losers move down (only if all players are still waiting)
         $promotions = [];   // Teams moving up
         $demotions = [];    // Teams moving down
 
@@ -55,11 +58,15 @@ class KingOfCourtStrategy extends FairQueueStrategy
                 continue;
             }
 
-            $winners = $latest->winner_side === 0 ? $latest->team_a : $latest->team_b;
-            $losers = $latest->winner_side === 0 ? $latest->team_b : $latest->team_a;
+            $winners = array_map('intval', ($latest->winner_side === 0 ? $latest->team_a : $latest->team_b) ?? []);
+            $losers = array_map('intval', ($latest->winner_side === 0 ? $latest->team_b : $latest->team_a) ?? []);
 
-            $promotions[(int) $tier] = array_map('intval', $winners ?? []);
-            $demotions[(int) $tier] = array_map('intval', $losers ?? []);
+            if (count($winners) === $teamSize && count(array_intersect($winners, $waitingIds)) === $teamSize) {
+                $promotions[(int) $tier] = $winners;
+            }
+            if (count($losers) === $teamSize && count(array_intersect($losers, $waitingIds)) === $teamSize) {
+                $demotions[(int) $tier] = $losers;
+            }
         }
 
         // Create matchups based on progression

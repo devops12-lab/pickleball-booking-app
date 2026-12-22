@@ -86,8 +86,20 @@ class CourtAllocator
             $locked->assigned_at = Carbon::now();
             $locked->save();
 
-            // Also update the match with the court assignment
+            // Also update the match with the court assignment and 1-based court tier
+            $orderedCourtIds = OpenPlayCourtAllocation::query()
+                ->where('open_play_session_id', $locked->open_play_session_id)
+                ->orderBy('court_id')
+                ->pluck('court_id')
+                ->map(fn ($id): int => (int) $id)
+                ->values()
+                ->all();
+            $tierIndex = array_search((int) $locked->court_id, $orderedCourtIds, true);
+
             $match->court_id = $locked->court_id;
+            if ($tierIndex !== false) {
+                $match->court_tier = $tierIndex + 1;
+            }
             $match->save();
 
             // Transition to InPlay
@@ -137,6 +149,25 @@ class CourtAllocator
             ->where('open_play_session_id', $session->id)
             ->where('status', CourtAllocationStatus::Available)
             ->count();
+    }
+
+    /**
+     * Peek the next available court allocation without reserving it.
+     */
+    public function nextAvailableCourt(OpenPlaySession $session, ?int $preferredCourtId = null): ?OpenPlayCourtAllocation
+    {
+        $query = OpenPlayCourtAllocation::query()
+            ->where('open_play_session_id', $session->id)
+            ->where('status', CourtAllocationStatus::Available);
+
+        if ($preferredCourtId !== null) {
+            $preferred = (clone $query)->where('court_id', $preferredCourtId)->first();
+            if ($preferred !== null) {
+                return $preferred;
+            }
+        }
+
+        return $query->orderBy('court_id')->first();
     }
 
     /**

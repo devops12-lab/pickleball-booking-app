@@ -132,7 +132,7 @@ class QueueView
             'id' => (string) $participant->user_id,
             'name' => (string) ($participant->user?->name ?? 'Player'),
             'avatar_url' => Contract::avatarUrl($participant->user?->avatar),
-            'avatar_style' => $profile?->avatar_style,
+            'avatar_style' => Contract::avatarStyle($participant->user),
             'avatar_frame' => $profile?->avatar_frame,
         ];
     }

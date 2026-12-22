@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Enums\AutomationMode;
+use App\Enums\CompetitionStage;
 use App\Enums\RotationStrategy;
 use App\Enums\SessionStatus;
 use App\Models\Traits\BelongsToTenant;
@@ -46,7 +48,15 @@ class OpenPlaySession extends Model
         'progression_state',
         'progression_rule',
         'team_mode',
+        'automation_mode',
+        'automation_paused',
+        'competition_stage',
+        'playoff_config',
         'rounds_planned',
+        'min_qualifying_games',
+        'max_qualifying_games',
+        'max_consecutive_games',
+        'min_rest_minutes',
         'round_count',
         'current_round',
         'require_score_verification',
@@ -85,7 +95,13 @@ class OpenPlaySession extends Model
             'scoring_rules' => 'array',
             'progression_config' => 'array',
             'progression_state' => 'array',
+            'playoff_config' => 'array',
+            'automation_paused' => 'boolean',
             'rounds_planned' => 'integer',
+            'min_qualifying_games' => 'integer',
+            'max_qualifying_games' => 'integer',
+            'max_consecutive_games' => 'integer',
+            'min_rest_minutes' => 'integer',
             'round_count' => 'integer',
             'current_round' => 'integer',
             'require_score_verification' => 'boolean',
@@ -129,7 +145,29 @@ class OpenPlaySession extends Model
      */
     public function rotationStrategy(): RotationStrategy
     {
-        return RotationStrategy::fromLegacy($this->match_format ?? 'random');
+        return RotationStrategy::fromLegacy($this->match_format ?? 'fair_queue');
+    }
+
+    public function automationMode(): AutomationMode
+    {
+        return AutomationMode::tryFrom((string) ($this->automation_mode ?? 'full_auto'))
+            ?? AutomationMode::FullAuto;
+    }
+
+    public function competitionStage(): CompetitionStage
+    {
+        return CompetitionStage::tryFrom((string) ($this->competition_stage ?? 'qualifying'))
+            ?? CompetitionStage::Qualifying;
+    }
+
+    public function qualificationSnapshots(): HasMany
+    {
+        return $this->hasMany(OpenPlayQualificationSnapshot::class);
+    }
+
+    public function automationLogs(): HasMany
+    {
+        return $this->hasMany(OpenPlayAutomationLog::class);
     }
 
     public function court(): BelongsTo

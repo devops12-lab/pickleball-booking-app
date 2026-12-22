@@ -212,8 +212,7 @@ class AdminView
             'phone' => $user->phone,
             'gender' => ($user->isAdmin() || $user->isSysadmin()) ? null : $user->gender,
             'avatar_url' => Contract::avatarUrl($user->avatar),
-            'avatar_style' => $user->playerProfile?->avatar_style
-                ?: (($user->isAdmin() || $user->isSysadmin()) ? null : $user->gender),
+            'avatar_style' => Contract::avatarStyle($user),
             'avatar_frame' => $user->playerProfile?->avatar_frame,
             'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'roles' => $roles,

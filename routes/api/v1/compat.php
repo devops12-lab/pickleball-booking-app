@@ -173,6 +173,9 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         ->name('compat.auth.verify_resend');
     Route::get('/me', [AuthController::class, 'me'])->name('compat.me');
     Route::patch('/account', [AccountController::class, 'update'])->name('compat.account.update');
+    Route::patch('/account/gender', [AccountController::class, 'setGender'])
+        ->middleware('throttle:resource-creation')
+        ->name('compat.account.gender');
     Route::post('/account/avatar', [AccountController::class, 'uploadAvatar'])
         ->middleware('throttle:resource-creation')
         ->name('compat.account.avatar.upload');
@@ -290,6 +293,11 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::post('/open-play/{session}/{action}', [OpenPlayController::class, 'act'])->name('compat.open_play.action');
 
         Route::post('/matches', [MatchController::class, 'store'])->name('compat.matches.store');
+    });
+
+    // Live scoring actions: any eligible registered scorer (player, organizer, owner, staff, admin, sysadmin)
+    // who is assigned as scorer or manager of the match (enforced by MatchController::canScore).
+    Route::middleware('role:player,organizer,owner,staff,admin,sysadmin')->group(function (): void {
         Route::post('/matches/{match}/start', [MatchController::class, 'start'])->name('compat.matches.start');
         Route::post('/matches/{match}/score-events', [MatchController::class, 'score'])->name('compat.matches.score');
         Route::post('/matches/{match}/undo', [MatchController::class, 'undo'])->name('compat.matches.undo');

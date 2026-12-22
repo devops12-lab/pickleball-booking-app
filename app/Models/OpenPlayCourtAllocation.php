@@ -17,6 +17,9 @@ class OpenPlayCourtAllocation extends Model
         'court_id',
         'status',
         'current_match_id',
+        'scoring_mode',
+        'scorer_user_id',
+        'scorer_tag',
         'reserved_at',
         'assigned_at',
         'released_at',
@@ -57,5 +60,10 @@ class OpenPlayCourtAllocation extends Model
     public function currentMatch(): BelongsTo
     {
         return $this->belongsTo(OpenPlayMatch::class, 'current_match_id');
+    }
+
+    public function scorerUser(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'scorer_user_id');
     }
 }

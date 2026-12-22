@@ -2,6 +2,9 @@
 
 namespace App\Services\OpenPlay;
 
+use App\Enums\AutomationMode;
+use App\Enums\CompetitionStage;
+use App\Enums\MatchLifecycleStatus;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
 use App\Support\OpenPlay\RetriesTransactions;
@@ -27,7 +30,52 @@ class AutoPlanner
         private readonly CourtAllocator $courtAllocator,
         private readonly QueueManager $queueManager,
         private readonly QueuedMatchPromoter $queuedMatchPromoter,
+        private readonly ?AutomationLogger $automationLogger = null,
     ) {}
+
+    private function automationLogger(): AutomationLogger
+    {
+        return $this->automationLogger ?? app(AutomationLogger::class);
+    }
+
+    /**
+     * Approve a Semi-Automatic recommendation, reserve a court, and call the players.
+     */
+    public function approveProposal(OpenPlayMatch $match, ?int $courtId = null, ?int $actorId = null): OpenPlayMatch
+    {
+        return $this->transaction(function () use ($match, $courtId, $actorId): OpenPlayMatch {
+            $lockedMatch = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
+
+            if ($lockedMatch->status !== MatchLifecycleStatus::Proposed) {
+                throw new \RuntimeException('Only proposed recommendations can be approved.');
+            }
+
+            $session = OpenPlaySession::query()->lockForUpdate()->findOrFail($lockedMatch->open_play_session_id);
+            $this->courtAllocator->initializeCourts($session);
+
+            $preferredCourt = $courtId ?? $lockedMatch->court_id;
+            $allocation = $this->courtAllocator->reserveCourt($session, $preferredCourt);
+            $this->courtAllocator->assignCourt($allocation, $lockedMatch);
+            $this->matchmakingEngine->confirmReservation($lockedMatch);
+
+            $this->queueManager->syncQueuePositions($session);
+            $this->queueManager->bumpVersion($session);
+
+            $this->automationLogger()->record(
+                $session,
+                'proposal_approved',
+                $actorId,
+                [
+                    'match_id' => $lockedMatch->id,
+                    'court_id' => $allocation->court_id,
+                    'team_a' => $lockedMatch->team_a,
+                    'team_b' => $lockedMatch->team_b,
+                ],
+            );
+
+            return $lockedMatch->fresh();
+        });
+    }
 
     /**
      * Promote upcoming matches and generate matches for the remaining courts.
@@ -43,11 +91,28 @@ class AutoPlanner
                 return collect();
             }
 
+            // Respect automation pause, Manual mode, and non-qualifying stages.
+            if ($locked->automation_paused) {
+                return collect();
+            }
+
+            $mode = $locked->automationMode();
+            if ($mode === AutomationMode::Manual) {
+                return collect();
+            }
+
+            $stage = $locked->competitionStage();
+            if (! in_array($stage, [CompetitionStage::Qualifying], true)) {
+                return collect();
+            }
+
             $this->courtAllocator->initializeCourts($locked);
             $this->queueManager->syncLegacyStates($locked);
 
-            // Upcoming matches replace the matches that just ended.
-            $created = $this->queuedMatchPromoter->promote($locked);
+            // Upcoming matches replace the matches that just ended (Full-Auto only).
+            $created = $mode === AutomationMode::FullAuto
+                ? $this->queuedMatchPromoter->promote($locked)
+                : collect();
 
             $availableCourts = $this->courtAllocator->availableCourtCount($locked);
 
@@ -55,9 +120,21 @@ class AutoPlanner
                 return $this->finish($locked, $created);
             }
 
+            // In Semi-Auto mode, avoid stacking duplicate proposals on the same free courts.
+            if ($mode === AutomationMode::SemiAuto) {
+                $existingProposals = OpenPlayMatch::query()
+                    ->where('open_play_session_id', $locked->id)
+                    ->where('status', 'proposed')
+                    ->count();
+                $availableCourts = max(0, $availableCourts - $existingProposals);
+                if ($availableCourts === 0) {
+                    return $this->finish($locked, $created);
+                }
+            }
+
             $needed = ($locked->play_mode ?? 'doubles') === 'singles' ? 2 : 4;
 
-            if ($this->queueManager->waitingCount($locked) < $needed) {
+            if ($this->queueManager->rankQueue($locked)->count() < $needed) {
                 return $this->finish($locked, $created);
             }
 
@@ -67,6 +144,18 @@ class AutoPlanner
             $matchups = $this->matchmakingEngine->generateMatchups($locked, $availableCourts);
 
             foreach ($matchups as $matchup) {
+                if ($mode === AutomationMode::SemiAuto) {
+                    $freeCourt = $this->courtAllocator->nextAvailableCourt($locked, $matchup->courtId);
+                    $proposal = $this->matchmakingEngine->proposeMatchup(
+                        $locked,
+                        $matchup,
+                        $freeCourt?->court_id,
+                    );
+                    $created->push($proposal->fresh());
+
+                    continue;
+                }
+
                 $allocation = $this->courtAllocator->reserveCourt($locked, $matchup->courtId);
                 $match = $this->matchmakingEngine->reserveMatchup($locked, $matchup, $allocation->court_id);
                 $this->courtAllocator->assignCourt($allocation, $match);

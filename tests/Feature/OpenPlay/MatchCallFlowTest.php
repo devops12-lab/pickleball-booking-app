@@ -235,6 +235,14 @@ test('submitting a scorer result moves the open play match, court, and players f
         ->assertJsonPath('data.status', 'completed')
         ->assertJsonPath('data.winner', 0);
 
+    // Live Scorer submission stages the Open Play match as awaiting_confirmation until Host records it.
+    expect($match->fresh()->status)->toBe(MatchLifecycleStatus::AwaitingConfirmation)
+        ->and($match->fresh()->winner_side)->toBe(0);
+
+    $this->postJson("/api/v1/open-play/{$session->id}/matches/{$match->id}/complete")
+        ->assertOk()
+        ->assertJsonPath('data.winner_side', 0);
+
     expect($match->fresh()->status)->toBe(MatchLifecycleStatus::Completed)
         ->and($match->fresh()->winner_side)->toBe(0)
         ->and($p1->fresh()->participant_state->value)->toBe('waiting')
@@ -266,6 +274,12 @@ test('scorer can pick the winner by hand before submitting', function (): void {
         ->assertOk()
         ->assertJsonPath('data.status', 'completed')
         ->assertJsonPath('data.winner', 0);
+
+    expect($match->fresh()->status)->toBe(MatchLifecycleStatus::AwaitingConfirmation)
+        ->and($match->fresh()->winner_side)->toBe(0);
+
+    $this->postJson("/api/v1/open-play/{$session->id}/matches/{$match->id}/complete")
+        ->assertOk();
 
     expect($match->fresh()->status)->toBe(MatchLifecycleStatus::Completed)
         ->and($match->fresh()->winner_side)->toBe(0);

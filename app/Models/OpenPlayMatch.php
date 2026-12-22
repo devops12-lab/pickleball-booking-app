@@ -19,18 +19,34 @@ class OpenPlayMatch extends Model
         'open_play_session_id',
         'court_id',
         'match_id',
+        'scoring_mode',
+        'scorer_user_id',
+        'scorer_tag',
         'round_number',
+        'stage',
+        'bracket_side',
+        'round_name',
+        'slot_index',
         'match_number',
         'court_tier',
         'team_a',
         'team_b',
+        'team_a_playoff_id',
+        'team_b_playoff_id',
         'score',
         'winner_side',
+        'winner_next_match_id',
+        'winner_next_side',
+        'loser_next_match_id',
+        'loser_next_side',
+        'is_bye',
         'status',
         'started_at',
         'ended_at',
+        'processed_at',
         'version',
         'called_at',
+        'proposed_at',
         'queued_next_at',
         'confirmed_at',
         'confirmation_deadline',
@@ -43,15 +59,21 @@ class OpenPlayMatch extends Model
     {
         return [
             'round_number' => 'integer',
+            'slot_index' => 'integer',
             'match_number' => 'integer',
             'court_tier' => 'integer',
             'team_a' => 'array',
             'team_b' => 'array',
             'winner_side' => 'integer',
+            'winner_next_side' => 'integer',
+            'loser_next_side' => 'integer',
+            'is_bye' => 'boolean',
             'started_at' => 'datetime',
             'ended_at' => 'datetime',
+            'processed_at' => 'datetime',
             'version' => 'integer',
             'called_at' => 'datetime',
+            'proposed_at' => 'datetime',
             'queued_next_at' => 'datetime',
             'confirmed_at' => 'datetime',
             'confirmation_deadline' => 'datetime',
@@ -108,6 +130,16 @@ class OpenPlayMatch extends Model
     public function gameMatch(): BelongsTo
     {
         return $this->belongsTo(GameMatch::class, 'match_id');
+    }
+
+    /**
+     * Assigned registered referee/umpire/scorer for Live Scorer mode.
+     *
+     * @return BelongsTo<User, $this>
+     */
+    public function scorerUser(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'scorer_user_id');
     }
 
     /**

@@ -209,13 +209,22 @@ class LeaderboardService
     {
         $scoring = is_array($session->scoring_config) ? $session->scoring_config : [];
         $progression = is_array($session->progression_config) ? $session->progression_config : [];
+        $playoffConfig = is_array($session->playoff_config) ? $session->playoff_config : [];
+
         $slots = $progression['playoff_slots'] ?? null;
+        if (($slots === null || (int) $slots <= 0) && ! empty($playoffConfig['enabled'])) {
+            $slots = $playoffConfig['qualify_count'] ?? null;
+        }
+
+        $tiebreakers = is_array($playoffConfig['tiebreakers'] ?? null) && $playoffConfig['tiebreakers'] !== []
+            ? array_values($playoffConfig['tiebreakers'])
+            : ['points', 'wins', 'win_pct', 'point_diff'];
 
         return [
             'win_points' => (int) ($scoring['win_points'] ?? self::DEFAULT_WIN_POINTS),
             'loss_points' => (int) ($scoring['loss_points'] ?? self::DEFAULT_LOSS_POINTS),
             'playoff_slots' => is_numeric($slots) && (int) $slots > 0 ? (int) $slots : null,
-            'tie_breakers' => ['points', 'wins', 'win_pct', 'point_diff'],
+            'tie_breakers' => $tiebreakers,
         ];
     }
 

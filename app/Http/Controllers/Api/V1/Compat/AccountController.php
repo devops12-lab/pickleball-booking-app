@@ -36,8 +36,7 @@ class AccountController extends Controller
         $phone = is_string($phoneInput) ? trim($phoneInput) : '';
         $isPlatformAdmin = $user->isAdmin() || $user->isSysadmin();
         $hasGender = ! $isPlatformAdmin && $request->exists('gender');
-        $genderInput = $request->input('gender');
-        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
+        $gender = Contract::normalizeGender($request->input('gender'));
 
         $errors = [];
 
@@ -51,8 +50,10 @@ class AccountController extends Controller
             $errors['phone'][] = 'Use digits only, like 0917 123 4567.';
         }
 
-        if ($hasGender && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
-            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        // Gender may be corrected but never cleared, and never set on a
+        // platform admin account.
+        if ($hasGender && $gender === null) {
+            $errors['gender'][] = 'Choose male or female.';
         }
 
         if ($errors !== []) {
@@ -66,13 +67,54 @@ class AccountController extends Controller
         $user->name = $name;
         $user->phone = $phone === '' ? null : $phone;
         if ($hasGender) {
-            $user->gender = $gender === '' ? null : $gender;
+            $user->gender = $gender;
         }
         $user->save();
+
+        if ($hasGender) {
+            Contract::syncAvatarStyle($user);
+        }
 
         return $this->successResponse(
             data: MePayload::for($user->refresh()),
             message: 'Profile updated.',
+        );
+    }
+
+    /**
+     * `PATCH /account/gender` — the one-time male/female choice the player app
+     * requires (`needs_gender` on /me). The illustrated default avatar is
+     * derived from it on the server.
+     */
+    public function setGender(Request $request): JsonResponse
+    {
+        /** @var User $user */
+        $user = $request->user();
+
+        if ($user->isAdmin() || $user->isSysadmin()) {
+            return $this->errorResponse(
+                message: 'Platform admin accounts do not have a gender.',
+                code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $gender = Contract::normalizeGender($request->input('gender'));
+
+        if ($gender === null) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: ['gender' => ['Choose male or female.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        $user->gender = $gender;
+        $user->save();
+        Contract::syncAvatarStyle($user);
+
+        return $this->successResponse(
+            data: MePayload::for($user->refresh()),
+            message: 'Gender saved.',
         );
     }
 

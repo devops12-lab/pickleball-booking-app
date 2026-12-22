@@ -11,6 +11,7 @@ use App\Models\OpenPlaySession;
 use App\Models\PlayerProfile;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Support\Compat\CompetitionView;
 use App\Support\Compat\Contract;
 use App\Support\Compat\MatchEngine;
@@ -35,7 +36,7 @@ class MatchController extends Controller
         MatchEngine::settleDue();
         /** @var User $user */
         $user = $request->user();
-        $rank = ['in_progress' => 0, 'scheduled' => 1];
+        $search = mb_strtolower(trim((string) $request->query('search', '')));
 
         $matches = GameMatch::query()
             ->with(['players.user', 'venue', 'court', 'session', 'tournament', 'tournamentSlot', 'scorer', 'creator'])
@@ -44,12 +45,14 @@ class MatchController extends Controller
                     ->orWhere('scorer_id', $user->id)
                     ->orWhere('created_by', $user->id);
             })
+            ->latest('created_at')
+            ->latest('id')
             ->get()
-            ->sort(function (GameMatch $a, GameMatch $b) use ($rank): int {
-                return ($rank[$a->status] ?? 2) <=> ($rank[$b->status] ?? 2)
-                    ?: (($b->ended_at ?? $b->started_at ?? $b->created_at)?->timestamp ?? 0)
-                        <=> (($a->ended_at ?? $a->started_at ?? $a->created_at)?->timestamp ?? 0);
-            })
+            ->filter(fn (GameMatch $match): bool => $this->matchesSearch($match, $search))
+            ->sortByDesc(fn (GameMatch $match): array => [
+                ($match->created_at ?? $match->started_at ?? $match->ended_at)?->getTimestamp() ?? 0,
+                (int) $match->id,
+            ])
             ->values()
             ->map(fn (GameMatch $match): array => MatchView::summary($match))
             ->all();
@@ -76,22 +79,44 @@ class MatchController extends Controller
         }
 
         MatchEngine::settleDue();
-        $rank = ['in_progress' => 0, 'scheduled' => 1];
+        $search = mb_strtolower(trim((string) $request->query('search', '')));
 
         $matches = GameMatch::query()
             ->with(['players.user', 'venue', 'court', 'session', 'tournament', 'tournamentSlot', 'scorer', 'creator'])
             ->where('venue_id', $tenant->id)
+            ->latest('created_at')
+            ->latest('id')
             ->get()
-            ->sort(function (GameMatch $a, GameMatch $b) use ($rank): int {
-                return ($rank[$a->status] ?? 2) <=> ($rank[$b->status] ?? 2)
-                    ?: (($b->ended_at ?? $b->started_at ?? $b->created_at)?->timestamp ?? 0)
-                        <=> (($a->ended_at ?? $a->started_at ?? $a->created_at)?->timestamp ?? 0);
-            })
+            ->filter(fn (GameMatch $match): bool => $this->matchesSearch($match, $search))
+            ->sortByDesc(fn (GameMatch $match): array => [
+                ($match->created_at ?? $match->started_at ?? $match->ended_at)?->getTimestamp() ?? 0,
+                (int) $match->id,
+            ])
             ->values()
             ->map(fn (GameMatch $match): array => MatchView::summary($match))
             ->all();
 
         return $this->successResponse(data: $matches);
+    }
+
+    private function matchesSearch(GameMatch $match, string $search): bool
+    {
+        if ($search === '') {
+            return true;
+        }
+
+        $haystack = mb_strtolower(implode(' ', array_filter([
+            $match->court?->name,
+            $match->venue?->name,
+            $match->session?->title,
+            $match->tournament?->name,
+            $match->scorer?->name,
+            $match->match_type,
+            $match->category,
+            ...$match->players->map(fn ($p) => $p->user?->name)->all(),
+        ])));
+
+        return str_contains($haystack, $search);
     }
 
     public function show(Request $request, GameMatch $match): JsonResponse
@@ -349,6 +374,11 @@ class MatchController extends Controller
                 return $this->errorResponse('This result can no longer be saved.', code: Response::HTTP_CONFLICT);
             }
 
+            $fresh = $match->fresh();
+            if ($fresh !== null && $fresh->session_id !== null && $fresh->status === 'completed') {
+                app(MatchLifecycleManager::class)->syncCompletedGameMatch($fresh, (int) $user->id);
+            }
+
             return $this->detailResponse($match, $request);
         }
 
@@ -361,6 +391,11 @@ class MatchController extends Controller
 
         if (! MatchEngine::submit($match, (int) $user->id)) {
             return $this->errorResponse("The match isn't over yet.", code: Response::HTTP_CONFLICT);
+        }
+
+        $fresh = $match->fresh();
+        if ($fresh !== null && $fresh->session_id !== null && $fresh->status === 'completed') {
+            app(MatchLifecycleManager::class)->syncCompletedGameMatch($fresh, (int) $user->id);
         }
 
         return $this->detailResponse($match, $request);
@@ -567,7 +602,9 @@ class MatchController extends Controller
 
     private function viewer(Request $request): ?int
     {
-        $user = $request->user() ?? Auth::guard('web')->user();
+        $user = $request->user()
+            ?? Auth::guard('web')->user()
+            ?? Auth::guard('sanctum')->user();
 
         return $user === null ? null : (int) $user->id;
     }

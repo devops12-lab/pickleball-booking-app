@@ -2,8 +2,11 @@
 
 namespace App\Services\Brackets;
 
+use App\Enums\CourtAllocationStatus;
 use App\Enums\MatchLifecycleStatus;
+use App\Enums\ParticipantState;
 use App\Models\MatchResultAudit;
+use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
@@ -91,10 +94,20 @@ class OpenPlayBracketService
                 throw new UnprocessableEntityHttpException('At least one court is required to generate Open Play matches.');
             }
 
-            // Busy participants in currently active (non-completed) matches must NOT be reassigned
+            // Busy participants in ANY non-terminal match must NOT be double-booked
             $activeMatches = OpenPlayMatch::query()
                 ->where('open_play_session_id', $locked->id)
-                ->whereIn('status', ['scheduled', 'ready', 'in_progress'])
+                ->whereIn('status', [
+                    'generated',
+                    'reserved',
+                    'called',
+                    'court_assigned',
+                    'scheduled',
+                    'ready',
+                    'in_progress',
+                    'paused',
+                    'awaiting_confirmation',
+                ])
                 ->get();
 
             $busyParticipantIds = $activeMatches
@@ -160,7 +173,29 @@ class OpenPlayBracketService
 
                     OpenPlayParticipant::query()
                         ->whereIn('id', array_merge($teamA, $teamB))
-                        ->update(['queue_state' => 'playing']);
+                        ->update([
+                            'queue_state' => 'playing',
+                            'participant_state' => ParticipantState::Called->value,
+                        ]);
+
+                    // Keep v2 court allocations synchronized when the target court is available
+                    $allocation = OpenPlayCourtAllocation::query()->firstOrCreate(
+                        [
+                            'open_play_session_id' => $locked->id,
+                            'court_id' => $courtId,
+                        ],
+                        [
+                            'status' => CourtAllocationStatus::Available->value,
+                            'version' => 1,
+                        ],
+                    );
+
+                    if ($allocation->current_match_id === null) {
+                        $allocation->current_match_id = $match->id;
+                        $allocation->status = CourtAllocationStatus::InPlay;
+                        $allocation->assigned_at = now();
+                        $allocation->save();
+                    }
                 }
             }
 

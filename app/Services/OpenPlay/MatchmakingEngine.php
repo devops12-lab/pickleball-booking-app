@@ -13,7 +13,9 @@ use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Services\OpenPlay\Strategies\FairQueueStrategy;
+use App\Services\OpenPlay\Strategies\FifoStrategy;
 use App\Services\OpenPlay\Strategies\KingOfCourtStrategy;
+use App\Services\OpenPlay\Strategies\RandomStrategy;
 use App\Services\OpenPlay\Strategies\RoundRobinStrategy;
 use App\Services\OpenPlay\Strategies\SkillBasedStrategy;
 use App\Services\OpenPlay\Strategies\WinnersStayStrategy;
@@ -190,6 +192,68 @@ class MatchmakingEngine
     }
 
     /**
+     * Create a Semi-Automatic recommendation (status = Proposed) without calling players yet.
+     */
+    public function proposeMatchup(OpenPlaySession $session, Matchup $matchup, ?int $courtId = null): OpenPlayMatch
+    {
+        return DB::transaction(function () use ($session, $matchup, $courtId): OpenPlayMatch {
+            $allIds = $matchup->allPlayerIds();
+            $participants = OpenPlayParticipant::query()
+                ->where('open_play_session_id', $session->id)
+                ->whereIn('id', $allIds)
+                ->lockForUpdate()
+                ->get();
+
+            $ineligible = $participants->filter(
+                fn (OpenPlayParticipant $p) => $p->participant_state !== ParticipantState::Waiting
+            );
+
+            if ($ineligible->isNotEmpty()) {
+                $names = $ineligible->pluck('id')->implode(', ');
+                throw new \RuntimeException("Participants [{$names}] are no longer eligible for recommendation.");
+            }
+
+            $maxMatch = OpenPlayMatch::query()
+                ->where('open_play_session_id', $session->id)
+                ->max('match_number') ?? 0;
+
+            $currentRound = OpenPlayMatch::query()
+                ->where('open_play_session_id', $session->id)
+                ->max('round_number') ?? 1;
+
+            $created = OpenPlayMatch::query()->create([
+                'open_play_session_id' => $session->id,
+                'court_id' => $courtId,
+                'round_number' => $currentRound,
+                'stage' => 'qualifying',
+                'match_number' => $maxMatch + 1,
+                'team_a' => $matchup->teamA,
+                'team_b' => $matchup->teamB,
+                'status' => MatchLifecycleStatus::Proposed->value,
+                'proposed_at' => now(),
+                'version' => 1,
+            ]);
+
+            $this->queueManager->reserveForMatch($participants);
+            $this->queueManager->bumpVersion($session);
+
+            return $created;
+        });
+    }
+
+    /**
+     * Dismiss a Semi-Automatic proposal and return its reserved participants to the waiting queue.
+     */
+    public function dismissProposal(OpenPlayMatch $match): void
+    {
+        if ($match->status !== MatchLifecycleStatus::Proposed) {
+            throw new \RuntimeException('Only proposed recommendations can be dismissed.');
+        }
+
+        $this->expireReservation($match);
+    }
+
+    /**
      * Resolve the matchmaking strategy for a session.
      */
     public function resolveStrategy(OpenPlaySession $session): MatchmakingStrategy
@@ -198,6 +262,8 @@ class MatchmakingEngine
 
         return match ($rotation) {
             RotationStrategy::FairQueue => new FairQueueStrategy,
+            RotationStrategy::Fifo => new FifoStrategy,
+            RotationStrategy::Random => new RandomStrategy,
             RotationStrategy::WinnersStay => new WinnersStayStrategy,
             RotationStrategy::WinnersVsWinners => new WinnersVsWinnersStrategy,
             RotationStrategy::KingOfCourt => new KingOfCourtStrategy,

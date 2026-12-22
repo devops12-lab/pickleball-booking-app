@@ -45,19 +45,26 @@ class TournamentController extends Controller
         $viewer = $this->viewer($request);
         // `hosted=1`: only the tournaments this account runs, for the organizer area.
         $hosted = filter_var($request->query('hosted', false), FILTER_VALIDATE_BOOLEAN);
-        $rank = ['in_progress' => 0, 'registration' => 1, 'completed' => 2, 'cancelled' => 3];
+        $search = mb_strtolower(trim((string) $request->query('search', '')));
 
         $tournaments = Tournament::query()
             ->with(['tenant.venueProfile', 'venue.venueProfile', 'participants.user', 'participants.partner'])
+            ->latest('created_at')
+            ->latest('id')
             ->get()
             ->filter(fn (Tournament $tournament): bool => $status === ''
                 ? CompetitionView::status($tournament->status) !== 'cancelled'
                 : CompetitionView::status($tournament->status) === $status)
             ->filter(fn (Tournament $tournament): bool => ! $hosted
                 || CompetitionView::canManage($tournament, $viewer))
-            ->sort(fn (Tournament $a, Tournament $b): int => ($rank[CompetitionView::status($a->status)] ?? 9)
-                <=> ($rank[CompetitionView::status($b->status)] ?? 9)
-                ?: (($a->starts_at?->timestamp ?? 0) <=> ($b->starts_at?->timestamp ?? 0)))
+            ->filter(fn (Tournament $tournament): bool => $search === ''
+                || str_contains(mb_strtolower((string) $tournament->name), $search)
+                || str_contains(mb_strtolower((string) $tournament->venue?->name), $search)
+                || str_contains(mb_strtolower((string) $tournament->tenant?->name), $search))
+            ->sortByDesc(fn (Tournament $tournament): array => [
+                $tournament->created_at?->getTimestamp() ?? 0,
+                (int) $tournament->id,
+            ])
             ->values()
             ->map(fn (Tournament $tournament): array => CompetitionView::summary($tournament, $viewer))
             ->all();
@@ -91,6 +98,8 @@ class TournamentController extends Controller
             return $this->errorResponse(message: 'Not allowed.', code: Response::HTTP_FORBIDDEN);
         }
 
+        $search = mb_strtolower(trim((string) $request->query('search', '')));
+
         $tournaments = Tournament::query()
             ->with(['tenant.venueProfile', 'venue.venueProfile', 'participants.user', 'participants.partner'])
             ->where(function ($query) use ($tenant): void {
@@ -100,8 +109,14 @@ class TournamentController extends Controller
                         $host->where('host_type', 'venue')->where('host_id', $tenant->id);
                     });
             })
-            ->orderBy('starts_at')
+            ->latest('created_at')
+            ->latest('id')
             ->get()
+            ->filter(fn (Tournament $tournament): bool => $search === ''
+                || str_contains(mb_strtolower((string) $tournament->name), $search)
+                || str_contains(mb_strtolower((string) $tournament->venue?->name), $search)
+                || str_contains(mb_strtolower((string) $tournament->tenant?->name), $search))
+            ->values()
             ->map(fn (Tournament $tournament): array => CompetitionView::summary($tournament, (int) $user->id))
             ->all();
 

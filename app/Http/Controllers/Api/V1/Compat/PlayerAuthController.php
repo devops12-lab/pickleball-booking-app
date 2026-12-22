@@ -8,6 +8,7 @@ use App\Models\EmailVerificationCode;
 use App\Models\User;
 use App\Services\Auth\AccountProvisioningService;
 use App\Services\Mail\EmailSettingsService;
+use App\Support\Compat\Contract;
 use App\Support\Compat\MePayload;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -53,15 +54,16 @@ class PlayerAuthController extends Controller
         $name = trim((string) $request->input('name', ''));
         $email = Str::lower(trim((string) $request->input('email', '')));
         $phone = preg_replace('/[\s-]/', '', (string) $request->input('phone', ''));
-        $genderInput = $request->input('gender');
-        $gender = is_string($genderInput) ? Str::lower(trim($genderInput)) : '';
+        $gender = Contract::normalizeGender($request->input('gender'));
         $password = (string) $request->input('password', '');
         $confirmation = (string) $request->input('password_confirmation', '');
 
         $errors = [];
 
-        if ($gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
-            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        // Gender is required at sign-up: the default avatar and the player app
+        // both depend on it from the very first session.
+        if ($gender === null) {
+            $errors['gender'][] = 'Choose male or female.';
         }
 
         if (mb_strlen($name) < 2) {
@@ -100,7 +102,7 @@ class PlayerAuthController extends Controller
             'name' => $name,
             'email' => $email,
             'phone' => $normalizedPhone,
-            'gender' => $gender === '' ? null : $gender,
+            'gender' => $gender,
             'password' => $password,
         ]);
 
@@ -153,15 +155,16 @@ class PlayerAuthController extends Controller
         $name = trim((string) $request->input('name', ''));
         $email = Str::lower(trim((string) $request->input('email', '')));
         $phone = preg_replace('/[\s-]/', '', (string) $request->input('phone', ''));
-        $genderInput = $request->input('gender');
-        $gender = is_string($genderInput) ? Str::lower(trim($genderInput)) : '';
+        $gender = Contract::normalizeGender($request->input('gender'));
         $password = (string) $request->input('password', '');
         $confirmation = (string) $request->input('password_confirmation', '');
 
         $errors = [];
 
-        if ($gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
-            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        // Gender is required up front; it is held with the pending details and
+        // cannot be added later at `complete`.
+        if ($gender === null) {
+            $errors['gender'][] = 'Choose male or female.';
         }
 
         if (mb_strlen($name) < 2) {
@@ -201,7 +204,7 @@ class PlayerAuthController extends Controller
             'name' => $name,
             'email' => $email,
             'phone' => $normalizedPhone,
-            'gender' => $gender === '' ? null : $gender,
+            'gender' => $gender,
             'password' => Crypt::encryptString($password),
             'verification_required' => $verificationRequired,
             'verified' => ! $verificationRequired,
@@ -384,11 +387,22 @@ class PlayerAuthController extends Controller
             return $this->expiredRegistration();
         }
 
+        // The pending sign-up always carries a validated gender (enforced at
+        // `start`), but a stale or tampered cache entry must not create a
+        // genderless account.
+        $gender = Contract::normalizeGender($pending['gender'] ?? null);
+
+        if ($gender === null) {
+            return $this->validationError([
+                'gender' => ['Choose male or female to finish creating your account.'],
+            ]);
+        }
+
         $user = $this->provisioning->provisionPlayer([
             'name' => $pending['name'],
             'email' => $pending['email'],
             'phone' => $pending['phone'],
-            'gender' => $pending['gender'] ?? null,
+            'gender' => $gender,
             'password' => $password,
         ]);
 

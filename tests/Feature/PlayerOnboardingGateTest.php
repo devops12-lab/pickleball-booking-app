@@ -29,11 +29,12 @@ function seedBarangayChain(): GeoLocation
     return GeoLocation::find('brgy-poblacion');
 }
 
-function registeredPlayer(string $email = 'loremz@example.test'): User
+function registeredPlayer(string $email = 'loremz@example.test', ?string $gender = 'female'): User
 {
     $user = app(AccountProvisioningService::class)->provisionPlayer([
         'name' => 'Loremz Lim',
         'email' => $email,
+        'gender' => $gender,
         'password' => 'Password123',
     ]);
 
@@ -60,18 +61,21 @@ test('registering creates the profile shell but still asks for onboarding', func
     $response = $this->postJson('/api/v1/auth/register', [
         'name' => 'Loremz Lim',
         'email' => 'loremz@example.test',
+        'gender' => 'female',
         'password' => 'Password123',
         'password_confirmation' => 'Password123',
         'accept_terms' => true,
     ])->assertCreated();
 
     $response->assertJsonPath('data.has_player_profile', true)
+        ->assertJsonPath('data.needs_gender', false)
         ->assertJsonPath('data.needs_onboarding', true);
 
     $profile = PlayerProfile::query()->where('user_id', $response->json('data.id'))->first();
 
     expect($profile)->not->toBeNull()
-        ->and($profile->onboarded_at)->toBeNull();
+        ->and($profile->onboarded_at)->toBeNull()
+        ->and($profile->avatar_style)->toBe('female');
 });
 
 test('onboarding is done only after the profile and the home barangay are saved', function (): void {
@@ -157,4 +161,63 @@ test('a plain player is the only account that gets onboarding', function (): voi
         ->assertJsonPath('data.needs_onboarding', true);
 
     expect($player->isPlayerOnly())->toBeTrue();
+});
+
+test('the one-time gender choice gates the player app until /account/gender is used', function (): void {
+    $user = registeredPlayer('gender-gate@example.test', null);
+
+    $this->actingAs($user)
+        ->getJson('/api/v1/me')
+        ->assertOk()
+        ->assertJsonPath('data.needs_gender', true);
+
+    // Only male or female counts.
+    $this->actingAs($user)
+        ->patchJson('/api/v1/account/gender', ['gender' => 'other'])
+        ->assertStatus(422)
+        ->assertJsonStructure(['errors' => ['gender']]);
+
+    // Choosing derives the default avatar and clears the gate.
+    $this->actingAs($user)
+        ->patchJson('/api/v1/account/gender', ['gender' => 'male'])
+        ->assertOk()
+        ->assertJsonPath('data.needs_gender', false)
+        ->assertJsonPath('data.gender', 'male');
+
+    expect(PlayerProfile::where('user_id', $user->id)->value('avatar_style'))->toBe('male');
+
+    $this->actingAs($user)
+        ->getJson('/api/v1/me')
+        ->assertJsonPath('data.needs_gender', false);
+});
+
+test('a player without a gender cannot finish onboarding by picking a barangay', function (): void {
+    $barangay = seedBarangayChain();
+    $user = registeredPlayer('genderless-onboarding@example.test', null);
+
+    $this->actingAs($user)
+        ->patchJson('/api/v1/player/location', ['barangay_id' => $barangay->id])
+        ->assertOk();
+
+    // The barangay saves, but onboarding is never finished without the gender.
+    expect(PlayerProfile::where('user_id', $user->id)->value('onboarded_at'))->toBeNull();
+
+    $this->actingAs($user)
+        ->getJson('/api/v1/me')
+        ->assertJsonPath('data.needs_onboarding', true);
+
+    $this->actingAs($user)
+        ->patchJson('/api/v1/account/gender', ['gender' => 'female'])
+        ->assertOk();
+
+    // With the gender saved, the barangay step now finishes onboarding.
+    $this->actingAs($user)
+        ->patchJson('/api/v1/player/location', ['barangay_id' => $barangay->id])
+        ->assertOk();
+
+    expect(PlayerProfile::where('user_id', $user->id)->value('onboarded_at'))->not->toBeNull();
+
+    $this->actingAs($user)
+        ->getJson('/api/v1/me')
+        ->assertJsonPath('data.needs_onboarding', false);
 });

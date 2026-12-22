@@ -83,7 +83,7 @@ test('player can upload valid avatar image and updates profile', function (): vo
     expect($this->user->fresh()->avatar)->not->toBeNull();
 });
 
-test('player can choose and clear a default avatar style', function (): void {
+test('default avatar style follows the required gender and is never client-controlled', function (): void {
     $profile = [
         'display_name' => 'Security Tester',
         'skill_level' => 'intermediate',
@@ -93,20 +93,35 @@ test('player can choose and clear a default avatar style', function (): void {
         'visibility' => 'public',
     ];
 
+    // Gender is required on profile updates.
     $this->actingAs($this->user)
-        ->patchJson('/api/v1/player/profile', [...$profile, 'avatar_style' => 'male'])
+        ->patchJson('/api/v1/player/profile', $profile)
+        ->assertStatus(422)
+        ->assertJsonStructure(['errors' => ['gender']]);
+
+    // Choosing the gender derives the default avatar server-side.
+    $this->actingAs($this->user)
+        ->patchJson('/api/v1/player/profile', [...$profile, 'gender' => 'female'])
         ->assertOk()
-        ->assertJsonPath('data.avatar_style', 'male')
+        ->assertJsonPath('data.gender', 'female')
+        ->assertJsonPath('data.avatar_style', 'female')
         ->assertJsonPath('data.avatar_url', null);
 
-    expect(PlayerProfile::where('user_id', $this->user->id)->value('avatar_style'))->toBe('male');
+    expect(PlayerProfile::where('user_id', $this->user->id)->value('avatar_style'))->toBe('female');
 
+    // A client-supplied avatar_style is ignored: the gender is the only source.
     $this->actingAs($this->user)
-        ->patchJson('/api/v1/player/profile', [...$profile, 'avatar_style' => null])
+        ->patchJson('/api/v1/player/profile', [...$profile, 'gender' => 'female', 'avatar_style' => 'male'])
         ->assertOk()
-        ->assertJsonPath('data.avatar_style', null);
+        ->assertJsonPath('data.avatar_style', 'female');
 
-    expect(PlayerProfile::where('user_id', $this->user->id)->value('avatar_style'))->toBeNull();
+    expect(PlayerProfile::where('user_id', $this->user->id)->value('avatar_style'))->toBe('female');
+
+    // Once set, gender can never be cleared.
+    $this->actingAs($this->user)
+        ->patchJson('/api/v1/player/profile', [...$profile, 'gender' => null])
+        ->assertStatus(422)
+        ->assertJsonStructure(['errors' => ['gender']]);
 });
 
 test('player can remove their uploaded avatar', function (): void {

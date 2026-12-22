@@ -12,6 +12,7 @@ use App\Models\TenantUser;
 use App\Models\User;
 use App\Models\UserSuspension;
 use App\Support\Compat\AdminView;
+use App\Support\Compat\Contract;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -124,6 +125,11 @@ class SystemUserController extends Controller
             return $this->validationError(['venue_id' => ['Choose the venue this person belongs to.']]);
         }
 
+        // Player accounts need the male/female choice; other roles may set it.
+        if ($role === 'player' && ($validated['gender'] ?? '') === '') {
+            return $this->validationError(['gender' => ['Choose male or female.']]);
+        }
+
         $user = DB::transaction(function () use ($validated, $role, $venue): User {
             $user = User::create([
                 'name' => $validated['name'],
@@ -144,7 +150,12 @@ class SystemUserController extends Controller
             if ($role === 'player') {
                 PlayerProfile::firstOrCreate(
                     ['user_id' => $user->id],
-                    ['display_name' => $validated['name'], 'skill_level' => 'beginner', 'visibility' => 'public'],
+                    [
+                        'display_name' => $validated['name'],
+                        'skill_level' => 'beginner',
+                        'visibility' => 'public',
+                        'avatar_style' => $validated['gender'] ?? null,
+                    ],
                 );
             }
 
@@ -242,6 +253,21 @@ class SystemUserController extends Controller
                 $updates['password'] = Hash::make($validated['password']);
             }
 
+            // Gender may be corrected but never cleared, and platform admins
+            // (admin/sysadmin, current or newly assigned) never carry one.
+            if (array_key_exists('gender', $validated)) {
+                $isTargetPlatformAdmin = $roleInput === 'admin'
+                    || $roleInput === 'sysadmin'
+                    || $user->isAdmin()
+                    || $user->isSysadmin();
+
+                if ($isTargetPlatformAdmin) {
+                    $updates['gender'] = null;
+                } elseif (($validated['gender'] ?? '') !== '') {
+                    $updates['gender'] = $validated['gender'];
+                }
+            }
+
             if ($roleInput !== null) {
                 // Deactivate prior tenant roles before applying the new role.
                 TenantUser::query()
@@ -259,6 +285,10 @@ class SystemUserController extends Controller
             }
 
             $user->forceFill($updates)->save();
+
+            // Keep the illustrated default avatar aligned with the gender that
+            // was just saved (or cleared for platform admins).
+            Contract::syncAvatarStyle($user);
 
             if ($roleInput !== null && $roleInput !== 'player') {
                 $roleModel = Role::query()->where('name', $roleInput)->firstOrFail();

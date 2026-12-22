@@ -490,7 +490,7 @@ class SyncBootstrapService
                     'updated_at' => $club->updated_at?->toIso8601String(),
                 ])->values()->all(),
                 'player_profiles' => $playerProfile !== null ? [[
-                    'id' => (string) $playerProfile->id,
+                    'id' => (string) $playerProfile->user_id,
                     'user_id' => (string) $playerProfile->user_id,
                     'in_game_name' => $playerProfile->getAttributes()['in_game_name'] ?? null,
                     'bio' => $playerProfile->getAttributes()['bio'] ?? null,

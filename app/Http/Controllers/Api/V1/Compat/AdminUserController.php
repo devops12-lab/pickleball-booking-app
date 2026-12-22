@@ -14,6 +14,7 @@ use App\Models\User;
 use App\Models\UserSuspension;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\AdminView;
+use App\Support\Compat\Contract;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -107,15 +108,19 @@ class AdminUserController extends Controller
         $name = trim((string) $request->input('name', ''));
         $email = mb_strtolower(trim((string) $request->input('email', '')));
         $phone = trim((string) $request->input('phone', ''));
-        $genderInput = $request->input('gender');
-        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
+        $gender = Contract::normalizeGender($request->input('gender'));
+        $hasGenderInput = is_string($request->input('gender')) && trim((string) $request->input('gender')) !== '';
         $password = (string) $request->input('password', '');
         $role = strtolower(trim((string) $request->input('role', '')));
         $venueId = filter_var($request->input('venue_id'), FILTER_VALIDATE_INT) ?: null;
 
         $errors = [];
 
-        if ($role !== 'admin' && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
+        // Player accounts need the male/female choice; other non-admin roles may
+        // set it, and admin accounts are exempt entirely.
+        if ($role === 'player' && $gender === null) {
+            $errors['gender'][] = 'Choose male or female.';
+        } elseif ($role !== 'admin' && $hasGenderInput && $gender === null) {
             $errors['gender'][] = 'Choose male, female, or leave it blank.';
         }
 
@@ -164,7 +169,7 @@ class AdminUserController extends Controller
                 'name' => $name,
                 'email' => $email,
                 'phone' => $phone !== '' ? $phone : null,
-                'gender' => ($role !== 'admin' && $gender !== '') ? $gender : null,
+                'gender' => ($role !== 'admin' && $gender !== null) ? $gender : null,
                 'password' => Hash::make($password),
                 'account_status' => 'active',
                 // A Super Admin created the account, so the address is trusted.
@@ -179,7 +184,12 @@ class AdminUserController extends Controller
             if ($role === 'player') {
                 PlayerProfile::firstOrCreate(
                     ['user_id' => $user->id],
-                    ['display_name' => $name, 'skill_level' => 'beginner', 'visibility' => 'public'],
+                    [
+                        'display_name' => $name,
+                        'skill_level' => 'beginner',
+                        'visibility' => 'public',
+                        'avatar_style' => $gender,
+                    ],
                 );
             }
 
@@ -265,13 +275,17 @@ class AdminUserController extends Controller
         $role = $hasRole ? strtolower(trim((string) $request->input('role', ''))) : null;
         $isTargetPlatformAdmin = $role === 'admin' || ($role === null && ($user->isAdmin() || $user->isSysadmin())) || $user->isSysadmin();
         $hasGender = ! $isTargetPlatformAdmin && $request->exists('gender');
-        $genderInput = $request->input('gender');
-        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
+        $gender = Contract::normalizeGender($request->input('gender'));
+        $currentGender = Contract::normalizeGender($user->gender);
         $venueId = filter_var($request->input('venue_id'), FILTER_VALIDATE_INT) ?: null;
         $errors = [];
 
-        if ($hasGender && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
-            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        // Gender may be corrected but never cleared, and a switch to the player
+        // role needs one when the account doesn't have it yet.
+        if ($hasGender && $gender === null) {
+            $errors['gender'][] = 'Choose male or female.';
+        } elseif ($role === 'player' && $currentGender === null && ! $hasGender) {
+            $errors['gender'][] = 'Choose male or female.';
         }
 
         if (mb_strlen($name) < 2) {
@@ -324,7 +338,7 @@ class AdminUserController extends Controller
             if ($isTargetPlatformAdmin) {
                 $updates['gender'] = null;
             } elseif ($hasGender) {
-                $updates['gender'] = $gender === '' ? null : $gender;
+                $updates['gender'] = $gender;
             }
 
             if ($role !== null) {
@@ -353,7 +367,12 @@ class AdminUserController extends Controller
                     );
                     PlayerProfile::firstOrCreate(
                         ['user_id' => $user->id],
-                        ['display_name' => $name, 'skill_level' => 'beginner', 'visibility' => 'public'],
+                        [
+                            'display_name' => $name,
+                            'skill_level' => 'beginner',
+                            'visibility' => 'public',
+                            'avatar_style' => $gender,
+                        ],
                     );
                 } else {
                     $roleModel = Role::query()->where('name', $role)->firstOrFail();
@@ -375,6 +394,10 @@ class AdminUserController extends Controller
                     );
                 }
             }
+
+            // Keep the illustrated default avatar aligned with the gender that
+            // was just saved (or cleared for platform admins).
+            Contract::syncAvatarStyle($user);
 
             $summary = $role !== null
                 ? "Updated {$user->name}'s account details (role: ".self::CREATABLE_ROLES[$role].')'

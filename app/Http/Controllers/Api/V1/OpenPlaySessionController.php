@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1;
 
+use App\Enums\MatchLifecycleStatus;
 use App\Enums\ParticipantState;
 use App\Enums\SessionStatus;
 use App\Http\Controllers\Controller;
@@ -10,6 +11,7 @@ use App\Http\Requests\OpenPlay\UpdateOpenPlaySessionRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\Club;
 use App\Models\Court;
+use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayFeeRefund;
 use App\Models\OpenPlayMatch;
@@ -27,10 +29,14 @@ use App\Services\OpenPlay\LeaderboardService;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\MatchmakingEngine;
 use App\Services\OpenPlay\ParticipantManager;
+use App\Services\OpenPlay\PlayoffBracketEngine;
 use App\Services\OpenPlay\PostMatchProcessor;
+use App\Services\OpenPlay\QualificationService;
+use App\Services\OpenPlay\QueueManager;
 use App\Services\OpenPlay\SessionManager;
 use App\Services\OpenPlay\ShareService;
 use App\Support\Compat\Contract;
+use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlayerBookingView;
 use App\Support\OpenPlay\DashboardView;
 use App\Support\OpenPlay\Matchup;
@@ -83,7 +89,31 @@ class OpenPlaySessionController extends Controller
         try {
             $this->sessionManager->start($session, $request->user()->id);
             $queued = $this->participantManager->activateCheckedInParticipants($session->fresh());
-            $planned = $this->autoPlanner->plan($session->fresh());
+
+            $freshSession = $session->fresh();
+            $playoffCfg = is_array($freshSession->playoff_config) ? $freshSession->playoff_config : [];
+            $autoImmediatePlayoffs = ! empty($playoffCfg['enabled'])
+                && ($playoffCfg['auto_generate'] ?? true)
+                && $freshSession->min_qualifying_games === null
+                && $freshSession->max_qualifying_games === null;
+
+            $playoffGenerated = false;
+            if ($autoImmediatePlayoffs) {
+                $planned = collect();
+                try {
+                    app(QualificationService::class)->freezeStandings($freshSession, $request->user()->id);
+                    $planned = app(PlayoffBracketEngine::class)->generateBracket($freshSession->fresh(), $request->user()->id);
+                    $playoffGenerated = $planned->isNotEmpty();
+                } catch (RuntimeException $e) {
+                    Log::info('Immediate playoff bracket auto-generation skipped on start', [
+                        'session_id' => $freshSession->id,
+                        'reason' => $e->getMessage(),
+                    ]);
+                    $planned = $this->autoPlanner->plan($freshSession->fresh());
+                }
+            } else {
+                $planned = $this->autoPlanner->plan($freshSession);
+            }
 
             $message = 'Session started.';
 
@@ -91,7 +121,9 @@ class OpenPlaySessionController extends Controller
                 $message .= ' '.$queued.' player(s) queued.';
             }
 
-            if ($planned->isNotEmpty()) {
+            if ($playoffGenerated) {
+                $message .= ' Playoff bracket auto-generated with '.$planned->count().' match(es).';
+            } elseif ($planned->isNotEmpty()) {
                 $message .= ' '.$planned->count().' match(es) planned.';
             }
 
@@ -100,6 +132,7 @@ class OpenPlaySessionController extends Controller
                     'status' => $session->fresh()->status->value,
                     'queued_players' => $queued,
                     'planned_matches' => $planned->count(),
+                    'playoff_bracket_generated' => $playoffGenerated,
                 ],
                 message: $message,
             );
@@ -197,8 +230,10 @@ class OpenPlaySessionController extends Controller
 
     public function standings(Request $request, OpenPlaySession $session): JsonResponse
     {
+        Gate::authorize('view', $session);
+
         return $this->successResponse(
-            data: $this->dashboardView->build($session)['standings'],
+            data: $this->leaderboardService->entries($session)->all(),
         );
     }
 
@@ -321,12 +356,30 @@ class OpenPlaySessionController extends Controller
 
             $match = $this->matchmakingEngine->reserveMatchup($session, $matchup, $courtId);
 
+            if ($courtId !== null) {
+                $this->courtAllocator->initializeCourts($session);
+                $allocation = $this->courtAllocator->findAllocation($session, $courtId);
+
+                if ($allocation !== null && $allocation->status->value === 'available') {
+                    // Court is free: place the match directly on the court and call the players.
+                    $reserved = $this->courtAllocator->reserveCourt($session, $courtId);
+                    $this->courtAllocator->assignCourt($reserved, $match);
+                    $this->matchmakingEngine->confirmReservation($match->fresh() ?? $match);
+                } else {
+                    // Court is busy ("Queue Next"): prioritize this match for when that court frees up.
+                    $match->queued_next_at = now();
+                    $match->save();
+                }
+            }
+
+            $fresh = $match->fresh() ?? $match;
+
             return $this->successResponse(
                 data: [
-                    'match_id' => (string) $match->id,
-                    'team_a' => $match->team_a,
-                    'team_b' => $match->team_b,
-                    'court_id' => $match->court_id ? (string) $match->court_id : null,
+                    'match_id' => (string) $fresh->id,
+                    'team_a' => $fresh->team_a,
+                    'team_b' => $fresh->team_b,
+                    'court_id' => $fresh->court_id ? (string) $fresh->court_id : null,
                 ],
                 message: 'Players assigned.',
                 code: Response::HTTP_CREATED,
@@ -356,6 +409,9 @@ class OpenPlaySessionController extends Controller
         OpenPlayParticipant $participant,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $participant->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Participant does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
             $this->participantManager->checkIn($participant, $request->user()->id);
@@ -369,12 +425,34 @@ class OpenPlaySessionController extends Controller
         }
     }
 
+    public function moveUpParticipant(
+        Request $request,
+        OpenPlaySession $session,
+        OpenPlayParticipant $participant,
+    ): JsonResponse {
+        Gate::authorize('manage', $session);
+        if ((int) $participant->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Participant does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        try {
+            app(QueueManager::class)->moveUp($session, $participant);
+
+            return $this->successResponse(message: 'Participant moved up in queue.');
+        } catch (RuntimeException $e) {
+            return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+    }
+
     public function restParticipant(
         Request $request,
         OpenPlaySession $session,
         OpenPlayParticipant $participant,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $participant->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Participant does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
             $this->participantManager->rest($participant, $request->user()->id);
@@ -391,6 +469,9 @@ class OpenPlaySessionController extends Controller
         OpenPlayParticipant $participant,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $participant->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Participant does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
             $this->participantManager->returnFromRest($participant, $request->user()->id);
@@ -407,6 +488,9 @@ class OpenPlaySessionController extends Controller
         OpenPlayParticipant $participant,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $participant->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Participant does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
             $this->participantManager->withdraw($participant, $request->user()->id);
@@ -417,7 +501,7 @@ class OpenPlaySessionController extends Controller
         }
     }
 
-    // â”€â”€â”€ Match Actions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── Match Actions ───────────────────────────────────────────
 
     public function callMatch(
         Request $request,
@@ -425,6 +509,9 @@ class OpenPlaySessionController extends Controller
         OpenPlayMatch $match,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
             // An upcoming match has no court yet, so give it a free one first.
@@ -489,6 +576,9 @@ class OpenPlaySessionController extends Controller
         OpenPlayMatch $match,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         $request->validate(['court_id' => 'required|integer']);
 
@@ -514,14 +604,38 @@ class OpenPlaySessionController extends Controller
         OpenPlayMatch $match,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
+            // If starting an upcoming match that does not hold a court yet, assign a free court first.
+            if ($this->courtAllocator->findByMatch($match) === null) {
+                $this->courtAllocator->initializeCourts($session);
+                if ($this->courtAllocator->availableCourtCount($session) === 0) {
+                    return $this->errorResponse(
+                        'No free court available. Finish an active match before starting this one.',
+                        code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                    );
+                }
+
+                $allocation = $this->courtAllocator->reserveCourt(
+                    $session,
+                    $match->court_id !== null ? (int) $match->court_id : null,
+                );
+                $this->courtAllocator->assignCourt($allocation, $match);
+                $match->refresh();
+            }
+
             $gameMatch = $this->matchLifecycleManager->startMatch($match, $request->user());
+            $fresh = $match->fresh();
 
             return $this->successResponse(
                 data: [
                     'match_id' => (string) $match->id,
-                    'game_match_id' => (string) $gameMatch->id,
+                    'game_match_id' => $gameMatch !== null ? (string) $gameMatch->id : null,
+                    'scoring_mode' => (string) ($fresh?->scoring_mode ?? 'live_scorer'),
+                    'scorer_tag' => $fresh?->scorer_tag,
                 ],
                 message: 'Match started.',
             );
@@ -537,12 +651,360 @@ class OpenPlaySessionController extends Controller
         }
     }
 
+    /**
+     * Search active registered users eligible to be assigned as Live Scorer
+     * (player, owner/club_owner, staff/club_staff, organizer, admin/sysadmin).
+     */
+    public function eligibleScorers(Request $request, OpenPlaySession $session): JsonResponse
+    {
+        Gate::authorize('manage', $session);
+
+        $search = trim((string) $request->query('search', ''));
+        $users = User::query()
+            ->with(['tenantUsers.role:id,name', 'playerProfile:user_id'])
+            ->where('account_status', 'active')
+            ->when($search !== '', function ($query) use ($search): void {
+                $query->where(function ($sub) use ($search): void {
+                    $sub->where('name', 'like', "%{$search}%")
+                        ->orWhere('email', 'like', "%{$search}%");
+                });
+            })
+            ->orderBy('name')
+            ->limit(60)
+            ->get()
+            ->filter(fn (User $u): bool => $this->isEligibleScorerUser($u))
+            ->take(30)
+            ->values();
+
+        return $this->successResponse(
+            data: $users->map(fn (User $u): array => [
+                'id' => (string) $u->id,
+                'name' => $u->name,
+                'role_label' => $this->resolveScorerRoleLabel($u),
+                'avatar_url' => $u->avatar_url ?? null,
+            ])->values()->all(),
+        );
+    }
+
+    /**
+     * Assign court-level default scoring mode and referee/umpire/scorer.
+     * Applies to every subsequent match on this court and any current match on it.
+     */
+    public function assignCourtScorer(
+        Request $request,
+        OpenPlaySession $session,
+        Court $court,
+    ): JsonResponse {
+        Gate::authorize('manage', $session);
+
+        $validated = $request->validate([
+            'scoring_mode' => ['required', 'in:manual,live_scorer'],
+            'scorer_user_id' => ['nullable', 'integer'],
+            'scorer_tag' => ['nullable', 'string', 'max:80'],
+        ]);
+
+        $mode = (string) $validated['scoring_mode'];
+        $scorerUser = null;
+        $scorerTag = null;
+
+        if ($mode === 'live_scorer') {
+            if (! empty($validated['scorer_user_id'])) {
+                $scorerUser = $this->findEligibleScorer((int) $validated['scorer_user_id']);
+                if ($scorerUser === null) {
+                    return $this->errorResponse(
+                        'Live Scorer must be an active registered user with role player, owner, staff, organizer, or admin.',
+                        code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                    );
+                }
+            }
+        } else {
+            $scorerTag = isset($validated['scorer_tag']) ? trim((string) $validated['scorer_tag']) : null;
+            if ($scorerTag === '') {
+                $scorerTag = null;
+            }
+        }
+
+        $this->courtAllocator->initializeCourts($session);
+
+        $allocation = OpenPlayCourtAllocation::query()
+            ->where('open_play_session_id', $session->id)
+            ->where('court_id', $court->id)
+            ->firstOrFail();
+
+        $allocation->scoring_mode = $mode;
+        $allocation->scorer_user_id = $mode === 'live_scorer' ? $scorerUser?->id : null;
+        $allocation->scorer_tag = $mode === 'manual' ? $scorerTag : null;
+        $allocation->save();
+
+        // Also update the current match assigned to this court (and its linked GameMatch if live).
+        $liveGameMatchId = null;
+        $currentMatch = $allocation->currentMatch;
+        if ($currentMatch === null) {
+            $currentMatch = OpenPlayMatch::query()
+                ->where('open_play_session_id', $session->id)
+                ->where('court_id', $court->id)
+                ->whereNotIn('status', [
+                    MatchLifecycleStatus::Completed,
+                    MatchLifecycleStatus::Cancelled,
+                ])
+                ->orderByRaw('CASE WHEN match_id IS NOT NULL THEN 0 ELSE 1 END')
+                ->latest('id')
+                ->first();
+        }
+
+        if ($currentMatch !== null) {
+            $currentMatch->scoring_mode = $mode;
+            $currentMatch->scorer_user_id = $allocation->scorer_user_id;
+            $currentMatch->scorer_tag = $allocation->scorer_tag;
+            $currentMatch->save();
+
+            if ($mode === 'live_scorer' && $scorerUser !== null && $currentMatch->gameMatch !== null) {
+                $currentMatch->gameMatch->scorer_id = $scorerUser->id;
+                $currentMatch->gameMatch->save();
+                $liveGameMatchId = $currentMatch->gameMatch->id;
+            }
+        }
+
+        // Notify the assigned referee/umpire/scorer immediately so it appears in their notification bell.
+        if ($mode === 'live_scorer' && $scorerUser !== null && (int) $scorerUser->id !== (int) $request->user()->id) {
+            NotificationService::notify(
+                (int) $scorerUser->id,
+                'matches',
+                'scorer_assigned',
+                $liveGameMatchId !== null ? "Assigned to score {$court->name}" : "Assigned as referee/scorer for {$court->name}",
+                $liveGameMatchId !== null
+                    ? "{$request->user()->name} assigned you to score {$court->name} in {$session->title}. Tap to open Live Scorer."
+                    : "{$request->user()->name} assigned you as referee/scorer for {$court->name} in {$session->title}. Tap to open the court scorer.",
+                $liveGameMatchId !== null
+                    ? "/matches/{$liveGameMatchId}?session={$session->id}"
+                    : "/open-play/{$session->id}/courts/{$court->id}/score",
+            );
+        }
+
+        return $this->successResponse(
+            data: [
+                'court_id' => (string) $court->id,
+                'scoring_mode' => $allocation->scoring_mode,
+                'scorer_tag' => $allocation->scorer_tag,
+                'scorer' => $scorerUser !== null ? [
+                    'id' => (string) $scorerUser->id,
+                    'name' => $scorerUser->name,
+                    'role_label' => $this->resolveScorerRoleLabel($scorerUser),
+                ] : null,
+            ],
+            message: 'Court scorer assignment saved.',
+        );
+    }
+
+    /**
+     * Assign or override scoring mode and referee/umpire/scorer for a specific match.
+     */
+    public function assignMatchScorer(
+        Request $request,
+        OpenPlaySession $session,
+        OpenPlayMatch $match,
+    ): JsonResponse {
+        Gate::authorize('manage', $session);
+
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        $validated = $request->validate([
+            'scoring_mode' => ['required', 'in:manual,live_scorer'],
+            'scorer_user_id' => ['nullable', 'integer'],
+            'scorer_tag' => ['nullable', 'string', 'max:80'],
+        ]);
+
+        $mode = (string) $validated['scoring_mode'];
+        $scorerUser = null;
+        $scorerTag = null;
+
+        if ($mode === 'live_scorer') {
+            if (! empty($validated['scorer_user_id'])) {
+                $scorerUser = $this->findEligibleScorer((int) $validated['scorer_user_id']);
+                if ($scorerUser === null) {
+                    return $this->errorResponse(
+                        'Live Scorer must be an active registered user with role player, owner, staff, organizer, or admin.',
+                        code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                    );
+                }
+            }
+        } else {
+            $scorerTag = isset($validated['scorer_tag']) ? trim((string) $validated['scorer_tag']) : null;
+            if ($scorerTag === '') {
+                $scorerTag = null;
+            }
+        }
+
+        $match->scoring_mode = $mode;
+        $match->scorer_user_id = $mode === 'live_scorer' ? $scorerUser?->id : null;
+        $match->scorer_tag = $mode === 'manual' ? $scorerTag : null;
+        $match->save();
+
+        $liveGameMatchId = null;
+        if ($mode === 'live_scorer' && $scorerUser !== null && $match->gameMatch !== null) {
+            $match->gameMatch->scorer_id = $scorerUser->id;
+            $match->gameMatch->save();
+            $liveGameMatchId = $match->gameMatch->id;
+        }
+
+        if ($mode === 'live_scorer' && $scorerUser !== null && (int) $scorerUser->id !== (int) $request->user()->id) {
+            $courtLink = $match->court_id !== null
+                ? "/open-play/{$session->id}/courts/{$match->court_id}/score"
+                : "/sessions/{$session->id}";
+
+            NotificationService::notify(
+                (int) $scorerUser->id,
+                'matches',
+                'scorer_assigned',
+                $liveGameMatchId !== null ? 'Assigned as match scorer' : 'Assigned as match referee/scorer',
+                $liveGameMatchId !== null
+                    ? "{$request->user()->name} assigned you to score a match in {$session->title}. Tap to open Live Scorer."
+                    : "{$request->user()->name} assigned you as referee/scorer for a match in {$session->title}. Tap to open the court scorer.",
+                $liveGameMatchId !== null
+                    ? "/matches/{$liveGameMatchId}?session={$session->id}"
+                    : $courtLink,
+            );
+        }
+
+        return $this->successResponse(
+            data: [
+                'match_id' => (string) $match->id,
+                'scoring_mode' => $match->scoring_mode,
+                'scorer_tag' => $match->scorer_tag,
+                'scorer' => $scorerUser !== null ? [
+                    'id' => (string) $scorerUser->id,
+                    'name' => $scorerUser->name,
+                    'role_label' => $this->resolveScorerRoleLabel($scorerUser),
+                ] : null,
+            ],
+            message: 'Match scorer assignment saved.',
+        );
+    }
+
+    /**
+     * Resolve the current live scoring match for a specific court in an Open Play session.
+     * Used when an assigned umpire/referee/scorer taps their court assignment notification.
+     */
+    public function courtLiveMatch(
+        Request $request,
+        OpenPlaySession $session,
+        Court $court,
+    ): JsonResponse {
+        $viewerId = (int) $request->user()->id;
+        $allocation = OpenPlayCourtAllocation::query()
+            ->with(['currentMatch.gameMatch'])
+            ->where('open_play_session_id', $session->id)
+            ->where('court_id', $court->id)
+            ->first();
+
+        $match = $allocation?->currentMatch;
+        if ($match === null || $match->status === MatchLifecycleStatus::Completed || $match->status === MatchLifecycleStatus::Cancelled) {
+            $match = OpenPlayMatch::query()
+                ->with('gameMatch')
+                ->where('open_play_session_id', $session->id)
+                ->where('court_id', $court->id)
+                ->whereNotIn('status', [
+                    MatchLifecycleStatus::Completed,
+                    MatchLifecycleStatus::Cancelled,
+                ])
+                ->orderByRaw('CASE WHEN match_id IS NOT NULL THEN 0 ELSE 1 END')
+                ->latest('id')
+                ->first();
+        }
+
+        $isAssignedScorer = ($allocation !== null && (int) $allocation->scorer_user_id === $viewerId)
+            || ($match !== null && (int) $match->scorer_user_id === $viewerId);
+
+        if (! $isAssignedScorer) {
+            Gate::authorize('view', $session);
+        }
+
+        $gameMatchId = $match?->match_id !== null ? (string) $match->match_id : null;
+
+        return $this->successResponse(
+            data: [
+                'session_id' => (string) $session->id,
+                'session_title' => $session->title,
+                'court_id' => (string) $court->id,
+                'court_name' => $court->name,
+                'scoring_mode' => $match?->scoring_mode ?? $allocation?->scoring_mode ?? 'live_scorer',
+                'scorer_user_id' => $match?->scorer_user_id !== null
+                    ? (string) $match->scorer_user_id
+                    : ($allocation?->scorer_user_id !== null ? (string) $allocation->scorer_user_id : null),
+                'open_play_match_id' => $match !== null ? (string) $match->id : null,
+                'match_status' => $match?->status?->value,
+                'game_match_id' => $gameMatchId,
+                'live_url' => $gameMatchId !== null ? "/matches/{$gameMatchId}?session={$session->id}" : null,
+            ],
+        );
+    }
+
+    private function findEligibleScorer(int $userId): ?User
+    {
+        $user = User::query()
+            ->with(['tenantUsers.role:id,name', 'playerProfile:user_id'])
+            ->where('id', $userId)
+            ->where('account_status', 'active')
+            ->first();
+
+        if ($user === null || ! $this->isEligibleScorerUser($user)) {
+            return null;
+        }
+
+        return $user;
+    }
+
+    private function isEligibleScorerUser(User $user): bool
+    {
+        if (! $user->isActive()) {
+            return false;
+        }
+
+        if ($user->playerProfile !== null) {
+            return true;
+        }
+
+        foreach (['player', 'owner', 'club_owner', 'staff', 'club_staff', 'organizer', 'admin', 'sysadmin'] as $role) {
+            if ($user->hasRole($role)) {
+                return true;
+            }
+        }
+
+        return $user->tenantUsers->where('status', 'active')->isNotEmpty();
+    }
+
+    private function resolveScorerRoleLabel(User $user): string
+    {
+        if ($user->hasRole('sysadmin') || $user->hasRole('admin')) {
+            return 'Admin';
+        }
+        if ($user->hasRole('organizer')) {
+            return 'Organizer';
+        }
+        $tenantRoles = $user->tenantUsers
+            ->where('status', 'active')
+            ->map(fn ($m) => strtolower((string) ($m->role?->name ?? $m->staff_role ?? '')));
+        if ($tenantRoles->contains('club_owner') || $tenantRoles->contains('owner')) {
+            return 'Owner';
+        }
+        if ($tenantRoles->isNotEmpty()) {
+            return 'Staff';
+        }
+
+        return 'Player';
+    }
+
     public function scoreMatch(
         Request $request,
         OpenPlaySession $session,
         OpenPlayMatch $match,
     ): JsonResponse {
         Gate::authorize('score', $session);
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         $request->validate([
             'event_uuid' => 'required|string',
@@ -573,31 +1035,73 @@ class OpenPlaySessionController extends Controller
         OpenPlayMatch $match,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         try {
-            // Try live scoring submission first
-            $submitted = false;
+            $hasManualScores = $request->has('team_a_score') || $request->has('team_b_score');
 
-            if ($match->match_id !== null) {
-                $submitted = $this->matchLifecycleManager->submitScore($match, $request->user()->id);
-            }
-
-            if (! $submitted) {
-                // Fall back to quick result: score is optional, winner_side is required
-                $request->validate([
-                    'score' => 'nullable|string',
-                    'winner_side' => 'required|integer|in:0,1',
+            if ($hasManualScores) {
+                $validated = $request->validate([
+                    'team_a_score' => ['required', 'integer', 'min:0', 'max:99'],
+                    'team_b_score' => ['required', 'integer', 'min:0', 'max:99'],
                 ]);
+
+                $scoreA = (int) $validated['team_a_score'];
+                $scoreB = (int) $validated['team_b_score'];
+
+                if ($scoreA === $scoreB) {
+                    return $this->errorResponse(
+                        'Scores cannot be tied. Enter the final winning score.',
+                        code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                    );
+                }
 
                 $this->matchLifecycleManager->submitQuickResult(
                     $match,
-                    $request->input('score'),
-                    (int) $request->input('winner_side'),
+                    "{$scoreA}-{$scoreB}",
+                    $scoreA > $scoreB ? 0 : 1,
                     $request->user()->id,
                 );
+            } elseif ($match->status === MatchLifecycleStatus::AwaitingConfirmation && $match->winner_side !== null) {
+                // Host confirming & recording the score submitted by the assigned Live Scorer.
+                $score = $request->filled('score') ? (string) $request->input('score') : $match->score;
+                $winnerSide = $request->has('winner_side')
+                    ? (int) $request->input('winner_side')
+                    : (int) $match->winner_side;
+
+                $this->matchLifecycleManager->submitQuickResult(
+                    $match,
+                    $score,
+                    $winnerSide,
+                    $request->user()->id,
+                );
+            } else {
+                // Try live scoring submission first
+                $submitted = false;
+
+                if ($match->match_id !== null) {
+                    $submitted = $this->matchLifecycleManager->submitScore($match, $request->user()->id);
+                }
+
+                if (! $submitted) {
+                    // Fall back to quick result: score is optional, winner_side is required
+                    $request->validate([
+                        'score' => 'nullable|string',
+                        'winner_side' => 'required|integer|in:0,1',
+                    ]);
+
+                    $this->matchLifecycleManager->submitQuickResult(
+                        $match,
+                        $request->input('score'),
+                        (int) $request->input('winner_side'),
+                        $request->user()->id,
+                    );
+                }
             }
 
-            // Run post-match processing
+            // Run post-match processing (updates leaderboard, stats, releases court)
             $result = $this->postMatchProcessor->process($match->fresh(), $request->user()->id);
 
             return $this->successResponse(
@@ -610,7 +1114,7 @@ class OpenPlaySessionController extends Controller
                     'next_matches_generated' => $result->nextMatchesGenerated,
                     'errors' => $result->errors,
                 ],
-                message: 'Match completed.',
+                message: 'Match result recorded.',
             );
         } catch (RuntimeException $e) {
             return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
@@ -623,6 +1127,9 @@ class OpenPlaySessionController extends Controller
         OpenPlayMatch $match,
     ): JsonResponse {
         Gate::authorize('manage', $session);
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+        }
 
         $reason = $request->input('reason', 'Cancelled by organizer');
 
@@ -719,13 +1226,41 @@ class OpenPlaySessionController extends Controller
             $query->where(fn ($q) => $q->whereNull('ends_at')->orWhere('ends_at', '>', now()));
         }
 
-        $sessions = $query->latest('starts_at')->limit(500)->get()
-            ->filter(function (OpenPlaySession $session) use ($viewerId, $scope): bool {
+        // Pre-fetch managed club & tenant IDs in 2 queries to avoid N+1 authorization lookups in the filter loop.
+        $managedClubIds = $viewerId !== null
+            ? DB::table('club_members')
+                ->where('user_id', $viewerId)
+                ->whereIn('role', ['owner', 'admin', 'manager', 'organizer'])
+                ->where('status', 'active')
+                ->pluck('club_id')
+                ->map(fn ($id): int => (int) $id)
+                ->flip()
+                ->all()
+            : [];
+
+        $managedTenantIds = $viewerId !== null
+            ? DB::table('tenant_users')
+                ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
+                ->where('tenant_users.user_id', $viewerId)
+                ->where('tenant_users.status', 'active')
+                ->whereIn('roles.name', ['owner', 'staff'])
+                ->pluck('tenant_users.tenant_id')
+                ->map(fn ($id): int => (int) $id)
+                ->flip()
+                ->all()
+            : [];
+
+        $sessions = $query->latest('created_at')->latest('id')->limit(500)->get()
+            ->filter(function (OpenPlaySession $session) use ($viewerId, $scope, $managedClubIds, $managedTenantIds): bool {
                 $status = Contract::openPlayStatus($session);
                 $joined = $viewerId !== null && $session->participants
                     ->contains(fn ($p) => (int) $p->user_id === $viewerId && $p->status !== 'cancelled');
-                $hosted = $viewerId !== null
-                    && ((int) $session->host_id === $viewerId || Contract::canManageOpenPlay($session, $viewerId));
+                $canManage = $viewerId !== null && (
+                    (int) $session->host_id === $viewerId
+                    || ($session->organizer_type === 'community' && isset($managedClubIds[(int) $session->organizer_id]))
+                    || ($session->organizer_type === 'venue' && isset($managedTenantIds[(int) $session->tenant_id]))
+                );
+                $hosted = $canManage;
 
                 return match ($scope) {
                     'joined' => $joined && $status !== 'completed' && $status !== 'rejected',
@@ -740,8 +1275,14 @@ class OpenPlaySessionController extends Controller
                 || $session->skill_level === 'all')
             ->filter(fn (OpenPlaySession $session) => $search === ''
                 || str_contains(mb_strtolower((string) $session->title), $search)
-                || str_contains(mb_strtolower((string) $session->tenant?->name), $search))
-            ->sortBy(fn (OpenPlaySession $session) => $session->starts_at?->getTimestamp() ?? 0, SORT_REGULAR, $scope === 'past')
+                || str_contains(mb_strtolower((string) $session->tenant?->name), $search)
+                || str_contains(mb_strtolower((string) $session->organizerClub?->name), $search)
+                || str_contains(mb_strtolower((string) $session->host?->name), $search)
+                || str_contains(mb_strtolower((string) $session->description), $search))
+            ->sortByDesc(fn (OpenPlaySession $session): array => [
+                $session->created_at?->getTimestamp() ?? 0,
+                (int) $session->id,
+            ])
             ->values();
 
         return $this->successResponse(
@@ -800,6 +1341,13 @@ class OpenPlaySessionController extends Controller
             'team_mode' => $request->input('team_mode', 'ad_hoc'),
             'play_mode' => $request->input('play_mode', 'doubles'),
             'rounds_planned' => $request->input('rounds_planned'),
+            'automation_mode' => $request->input('automation_mode', 'full_auto'),
+            'match_format' => $request->input('match_format', 'fair_queue'),
+            'min_qualifying_games' => $request->input('min_qualifying_games'),
+            'max_qualifying_games' => $request->input('max_qualifying_games'),
+            'max_consecutive_games' => $request->input('max_consecutive_games'),
+            'min_rest_minutes' => (int) ($request->input('min_rest_minutes') ?? 0),
+            'playoff_config' => $request->input('playoff_config'),
         ]);
 
         $session->courts()->sync($resolved['courts']->pluck('id')->all());
@@ -863,6 +1411,14 @@ class OpenPlaySessionController extends Controller
             'team_mode' => $request->filled('team_mode') ? $request->input('team_mode') : $session->team_mode,
             'play_mode' => $request->filled('play_mode') ? $request->input('play_mode') : $session->play_mode,
             'rounds_planned' => $request->filled('rounds_planned') ? $request->input('rounds_planned') : $session->rounds_planned,
+            'automation_mode' => $request->filled('automation_mode') ? $request->input('automation_mode') : $session->automation_mode,
+            'automation_paused' => $request->has('automation_paused') ? (bool) $request->boolean('automation_paused') : $session->automation_paused,
+            'match_format' => $request->filled('match_format') ? $request->input('match_format') : $session->match_format,
+            'min_qualifying_games' => $request->has('min_qualifying_games') ? $request->input('min_qualifying_games') : $session->min_qualifying_games,
+            'max_qualifying_games' => $request->has('max_qualifying_games') ? $request->input('max_qualifying_games') : $session->max_qualifying_games,
+            'max_consecutive_games' => $request->has('max_consecutive_games') ? $request->input('max_consecutive_games') : $session->max_consecutive_games,
+            'min_rest_minutes' => $request->has('min_rest_minutes') ? (int) ($request->input('min_rest_minutes') ?? 0) : (int) ($session->min_rest_minutes ?? 0),
+            'playoff_config' => $request->has('playoff_config') ? $request->input('playoff_config') : $session->playoff_config,
         ]);
 
         $session->courts()->sync($resolved['courts']->pluck('id')->all());
@@ -1404,10 +1960,15 @@ class OpenPlaySessionController extends Controller
             return '0.00';
         }
 
+        if (method_exists($courts, 'loadMissing')) {
+            $courts->loadMissing('priceRules');
+        }
+
         $minutes = (int) round(($ends->getTimestamp() - $starts->getTimestamp()) / 60);
         $total = 0.0;
 
         foreach ($courts as $court) {
+            $court->loadMissing('priceRules');
             [, $lineTotal] = PlayerBookingView::lines($court, $starts->toImmutable(), $minutes);
             $total += (float) $lineTotal;
         }

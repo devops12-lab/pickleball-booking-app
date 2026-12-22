@@ -131,6 +131,7 @@ class CompetitionView
                 ->all(),
             'matches' => self::matchViews($tournament),
             'standings' => self::standings($tournament),
+            'leaderboard' => self::tournamentLeaderboard($tournament, $entries),
             'podium' => self::podium($tournament),
             'my_entry_id' => $mine === null ? null : (string) $mine->id,
             'can_manage' => self::canManage($tournament, $viewerId),
@@ -149,6 +150,107 @@ class CompetitionView
             'cancelled' => 'cancelled',
             default => 'registration',
         };
+    }
+
+    /**
+     * Unified ranked leaderboard across all tournament formats (Single Elimination,
+     * Round Robin, and Pool + Knockout) so participating players can inspect
+     * their personal stats and overall standings on the tournament page.
+     *
+     * @param  Collection<int, TournamentParticipant>  $entries
+     * @return list<array<string, mixed>>
+     */
+    private static function tournamentLeaderboard(Tournament $tournament, $entries): array
+    {
+        $stats = [];
+        foreach ($entries as $entry) {
+            $id = (int) $entry->id;
+            $stats[$id] = [
+                'entry_id' => (string) $id,
+                'name' => self::entryName($entry),
+                'seed' => $entry->seed !== null ? (int) $entry->seed : null,
+                'played' => 0,
+                'wins' => 0,
+                'losses' => 0,
+                'points_for' => 0,
+                'points_against' => 0,
+                'point_diff' => 0,
+                'win_pct' => 0.0,
+                'is_champion' => (int) $tournament->champion_participant_id === $id,
+            ];
+        }
+
+        foreach ($tournament->matches as $match) {
+            if ($match->bye || $match->winner_id === null) {
+                continue;
+            }
+            $p1 = $match->participant1_id !== null ? (int) $match->participant1_id : null;
+            $p2 = $match->participant2_id !== null ? (int) $match->participant2_id : null;
+            $winner = (int) $match->winner_id;
+
+            [$pts1, $pts2] = [0, 0];
+            $scoreStr = (string) ($match->score ?? $match->game?->score ?? '');
+            if ($scoreStr !== '') {
+                foreach (explode(',', $scoreStr) as $gameScore) {
+                    if (preg_match('/(\d+)\s*-\s*(\d+)/', $gameScore, $m) === 1) {
+                        $pts1 += (int) $m[1];
+                        $pts2 += (int) $m[2];
+                    }
+                }
+            }
+
+            if ($p1 !== null && isset($stats[$p1])) {
+                $stats[$p1]['played']++;
+                if ($winner === $p1) {
+                    $stats[$p1]['wins']++;
+                } else {
+                    $stats[$p1]['losses']++;
+                }
+                $stats[$p1]['points_for'] += $pts1;
+                $stats[$p1]['points_against'] += $pts2;
+            }
+
+            if ($p2 !== null && isset($stats[$p2])) {
+                $stats[$p2]['played']++;
+                if ($winner === $p2) {
+                    $stats[$p2]['wins']++;
+                } else {
+                    $stats[$p2]['losses']++;
+                }
+                $stats[$p2]['points_for'] += $pts2;
+                $stats[$p2]['points_against'] += $pts1;
+            }
+        }
+
+        $rows = array_values(array_map(function (array $row): array {
+            $row['point_diff'] = $row['points_for'] - $row['points_against'];
+            $row['win_pct'] = $row['played'] > 0 ? round(($row['wins'] / $row['played']) * 100, 1) : 0.0;
+
+            return $row;
+        }, $stats));
+
+        usort($rows, function (array $a, array $b): int {
+            if ($a['is_champion'] !== $b['is_champion']) {
+                return $a['is_champion'] ? -1 : 1;
+            }
+            if ($a['wins'] !== $b['wins']) {
+                return $b['wins'] <=> $a['wins'];
+            }
+            if ($a['point_diff'] !== $b['point_diff']) {
+                return $b['point_diff'] <=> $a['point_diff'];
+            }
+            if ($a['points_for'] !== $b['points_for']) {
+                return $b['points_for'] <=> $a['points_for'];
+            }
+
+            return ($a['seed'] ?? PHP_INT_MAX) <=> ($b['seed'] ?? PHP_INT_MAX);
+        });
+
+        foreach ($rows as $idx => &$row) {
+            $row['rank'] = $idx + 1;
+        }
+
+        return $rows;
     }
 
     public static function format(mixed $format): string
@@ -808,7 +910,7 @@ class CompetitionView
                         'name' => (string) $user->name,
                         'city' => $chain === null ? null : $chain['city']->name,
                         'avatar_url' => Contract::avatarUrl($user->avatar),
-                        'avatar_style' => $profile?->avatar_style,
+                        'avatar_style' => Contract::avatarStyle($user),
                         'avatar_frame' => $profile?->avatar_frame,
                     ],
                     'rating' => (int) round((float) $rating),

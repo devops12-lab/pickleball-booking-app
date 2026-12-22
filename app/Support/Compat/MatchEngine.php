@@ -14,7 +14,6 @@ use App\Models\OpenPlayMatch;
 use App\Models\PlayerStatistic;
 use App\Models\TournamentMatch;
 use App\Models\User;
-use App\Services\OpenPlay\PostMatchProcessor;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -302,7 +301,8 @@ class MatchEngine
     }
 
     /**
-     * Push a finished scoring match back into its Open Play match, court, and queue.
+     * Stage a submitted Live Scorer match onto its Open Play match as `awaiting_confirmation`
+     * so the host reviews the submitted score on the Run Console and clicks "Record Result".
      */
     private static function syncOpenPlayMatch(GameMatch $match, ?int $actorId): void
     {
@@ -310,7 +310,11 @@ class MatchEngine
             ->where('match_id', $match->id)
             ->first();
 
-        if ($openPlayMatch === null || $openPlayMatch->status === MatchLifecycleStatus::Completed) {
+        if (
+            $openPlayMatch === null
+            || $openPlayMatch->status === MatchLifecycleStatus::Completed
+            || $openPlayMatch->status === MatchLifecycleStatus::AwaitingConfirmation
+        ) {
             return;
         }
 
@@ -319,12 +323,7 @@ class MatchEngine
         $openPlayMatch->ended_at = $match->ended_at ?? now();
         $openPlayMatch->save();
 
-        $openPlayMatch->transitionThroughTo(MatchLifecycleStatus::Completed, $actorId);
-
-        app(PostMatchProcessor::class)->process(
-            $openPlayMatch->fresh(),
-            $actorId ?? (int) ($openPlayMatch->session?->host_id ?? 0),
-        );
+        $openPlayMatch->transitionThroughTo(MatchLifecycleStatus::AwaitingConfirmation, $actorId);
     }
 
     private static function notifyOfficial(GameMatch $match): void
@@ -531,7 +530,7 @@ class MatchEngine
                     'home_city' => $chain === null ? null : $chain['city']->name,
                     'skill' => '',
                     'avatar_url' => Contract::avatarUrl($user->avatar),
-                    'avatar_style' => $profile?->avatar_style ?: $user->gender,
+                    'avatar_style' => Contract::avatarStyle($user),
                     'avatar_frame' => $profile?->avatar_frame,
                     'is_organizer' => true,
                 ],
@@ -630,7 +629,7 @@ class MatchEngine
                 'home_city' => $chain === null ? null : $chain['city']->name,
                 'skill' => (string) ($profile?->skill_level ?: 'intermediate'),
                 'avatar_url' => Contract::avatarUrl($user->avatar),
-                'avatar_style' => $profile?->avatar_style ?: $user->gender,
+                'avatar_style' => Contract::avatarStyle($user),
                 'avatar_frame' => $profile?->avatar_frame,
                 'is_organizer' => $user->isOrganizer(),
             ],

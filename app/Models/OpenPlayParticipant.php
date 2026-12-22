@@ -34,7 +34,9 @@ class OpenPlayParticipant extends Model
         'participant_state',
         'fairness_score',
         'consecutive_sits',
+        'consecutive_games',
         'last_played_at',
+        'rest_until',
         'unique_partners_count',
         'unique_opponents_count',
     ];
@@ -52,7 +54,9 @@ class OpenPlayParticipant extends Model
             'checked_in_at' => 'datetime',
             'fairness_score' => 'decimal:4',
             'consecutive_sits' => 'integer',
+            'consecutive_games' => 'integer',
             'last_played_at' => 'datetime',
+            'rest_until' => 'datetime',
             'unique_partners_count' => 'integer',
             'unique_opponents_count' => 'integer',
         ];

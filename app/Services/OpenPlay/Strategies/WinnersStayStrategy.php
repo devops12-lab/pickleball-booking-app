@@ -34,9 +34,24 @@ class WinnersStayStrategy extends FairQueueStrategy
             ->limit($availableCourts)
             ->get();
 
+        $waitingIds = $rankedQueue->pluck('id')->map(fn ($id): int => (int) $id)->all();
+
         foreach ($recentMatches as $match) {
+            if ($matchups->count() >= $availableCourts) {
+                break;
+            }
+
             $winnerTeam = $match->winner_side === 0 ? $match->team_a : $match->team_b;
             $winnerIds = array_map('intval', $winnerTeam ?? []);
+
+            // Winners must all still be waiting and not already scheduled on another court
+            if (
+                count($winnerIds) !== $teamSize
+                || count(array_intersect($winnerIds, $waitingIds)) !== count($winnerIds)
+                || count(array_intersect($winnerIds, $usedPlayerIds)) > 0
+            ) {
+                continue;
+            }
 
             // Check if winners have exceeded consecutive limit
             $consecutiveWins = $this->countConsecutiveWins($session, $winnerIds);

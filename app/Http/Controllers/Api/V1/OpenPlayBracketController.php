@@ -9,6 +9,7 @@ use App\Models\OpenPlaySession;
 use App\Services\Brackets\OpenPlayBracketService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\Rule;
 
 class OpenPlayBracketController extends Controller
@@ -21,6 +22,8 @@ class OpenPlayBracketController extends Controller
 
     public function index(Request $request, OpenPlaySession $session): JsonResponse
     {
+        Gate::authorize('view', $session);
+
         $includePrivate = $request->user() !== null && $this->service->canManage($request->user(), $session);
 
         return $this->successResponse(

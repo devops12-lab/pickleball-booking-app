@@ -2,10 +2,12 @@
 
 namespace App\Support\OpenPlay;
 
+use App\Enums\CompetitionStage;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
 use App\Services\OpenPlay\CourtAllocator;
 use App\Services\OpenPlay\MatchLifecycleManager;
+use App\Services\OpenPlay\PlayoffBracketEngine;
 
 /**
  * Sanitized public payload for the live viewing page.
@@ -41,6 +43,7 @@ class PublicBoardView
             'queue' => $showQueue ? $this->publicQueue($session) : null,
             'standings' => $this->publicStandings($session),
             'recent_results' => $this->recentResults($session),
+            'playoffs' => app(PlayoffBracketEngine::class)->bracketPayload($session),
         ];
     }
 
@@ -53,6 +56,7 @@ class PublicBoardView
             'title' => (string) $session->title,
             'status' => $session->status->value,
             'status_label' => $session->status->label(),
+            'competition_stage' => $session->competitionStage()->value,
             'play_mode' => $session->play_mode ?? 'doubles',
             'starts_at' => $session->starts_at?->toIso8601String(),
             'ends_at' => $session->ends_at?->toIso8601String(),
@@ -103,6 +107,12 @@ class PublicBoardView
      */
     private function upNext(OpenPlaySession $session): array
     {
+        $stage = $session->competitionStage();
+
+        if ($stage === CompetitionStage::Completed) {
+            return [];
+        }
+
         // A match that already sits on a court is the present match, not an upcoming one.
         $onCourtMatchIds = $this->courtAllocator->getCourtStatus($session)
             ->pluck('current_match_id')
@@ -110,18 +120,37 @@ class PublicBoardView
             ->map(fn ($id): int => (int) $id)
             ->all();
 
-        return $session->matches()
+        $query = $session->matches()
             ->whereIn('status', ['generated', 'reserved', 'called', 'court_assigned', 'ready'])
-            ->whereNotIn('id', $onCourtMatchIds)
-            // A match called while every court was busy goes first.
-            ->orderByRaw('case when queued_next_at is null then 1 else 0 end')
-            ->orderBy('queued_next_at')
-            ->orderBy('created_at')
-            ->limit(8)
+            ->whereNotIn('id', $onCourtMatchIds);
+
+        if ($stage === CompetitionStage::Playoffs) {
+            $query
+                ->where('stage', 'playoff')
+                ->where('is_bye', false)
+                ->orderByRaw('case when queued_next_at is null then 1 else 0 end')
+                ->orderBy('queued_next_at')
+                ->orderBy('round_number')
+                ->orderBy('slot_index');
+        } else {
+            $query
+                ->where(function ($q): void {
+                    $q->where('stage', 'qualifying')->orWhereNull('stage');
+                })
+                // A match called while every court was busy goes first.
+                ->orderByRaw('case when queued_next_at is null then 1 else 0 end')
+                ->orderBy('queued_next_at')
+                ->orderBy('created_at');
+        }
+
+        return $query
             ->get()
+            ->filter(fn (OpenPlayMatch $match): bool => ! empty($match->team_a) && ! empty($match->team_b))
+            ->take(8)
             ->map(fn (OpenPlayMatch $match) => [
                 'team_a' => $this->publicTeam($match, 'team_a'),
                 'team_b' => $this->publicTeam($match, 'team_b'),
+                'round_name' => $match->round_name,
                 'status' => $match->status->value,
             ])
             ->values()

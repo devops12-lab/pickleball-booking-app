@@ -5,6 +5,7 @@ use App\Models\User;
 use App\Services\Mail\EmailSettingsService;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Testing\TestResponse;
 
 uses(RefreshDatabase::class);
 
@@ -12,7 +13,7 @@ beforeEach(function (): void {
     $this->seed(RolesAndPermissionsSeeder::class);
 });
 
-function registerPlayer(string $email): \Illuminate\Testing\TestResponse
+function registerPlayer(string $email): TestResponse
 {
     return test()
         ->withHeaders([
@@ -20,11 +21,12 @@ function registerPlayer(string $email): \Illuminate\Testing\TestResponse
             'Referer' => 'http://localhost:5174/',
         ])
         ->postJson('/api/v1/auth/register', [
-        'name' => 'Verification Tester',
-        'email' => $email,
-        'phone' => '',
-        'password' => 'Password123!',
-        'password_confirmation' => 'Password123!',
+            'name' => 'Verification Tester',
+            'email' => $email,
+            'gender' => 'female',
+            'phone' => '',
+            'password' => 'Password123!',
+            'password_confirmation' => 'Password123!',
             'accept_terms' => true,
         ]);
 }

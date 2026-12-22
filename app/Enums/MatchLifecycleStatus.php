@@ -4,6 +4,7 @@ namespace App\Enums;
 
 enum MatchLifecycleStatus: string
 {
+    case Proposed = 'proposed';
     case Generated = 'generated';
     case Reserved = 'reserved';
     case Called = 'called';
@@ -19,6 +20,7 @@ enum MatchLifecycleStatus: string
     public function label(): string
     {
         return match ($this) {
+            self::Proposed => 'Proposed',
             self::Generated => 'Generated',
             self::Reserved => 'Reserved',
             self::Called => 'Called',
@@ -39,6 +41,7 @@ enum MatchLifecycleStatus: string
     public function allowedTransitions(): array
     {
         return match ($this) {
+            self::Proposed => [self::Generated, self::Reserved, self::Called, self::Cancelled],
             self::Generated => [self::Reserved, self::Cancelled],
             self::Reserved => [self::Called, self::Generated, self::Cancelled],
             self::Called => [self::CourtAssigned, self::Reserved, self::Cancelled],
@@ -70,7 +73,7 @@ enum MatchLifecycleStatus: string
 
     public function isPreStart(): bool
     {
-        return in_array($this, [self::Generated, self::Reserved, self::Called, self::CourtAssigned, self::Ready], true);
+        return in_array($this, [self::Proposed, self::Generated, self::Reserved, self::Called, self::CourtAssigned, self::Ready], true);
     }
 
     public function acceptsScoring(): bool

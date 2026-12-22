@@ -22,12 +22,14 @@ class RandomPlayersSeeder extends Seeder
 
         for ($i = 1; $i <= 12; $i++) {
             $name = fake()->name();
+            $gender = fake()->randomElement(['male', 'female']);
             $email = sprintf('openplay.player%02d@demo.courtflex.test', $i);
 
             $user = User::firstOrCreate(
                 ['email' => $email],
                 [
                     'name' => $name,
+                    'gender' => $gender,
                     'phone' => '+63 917 100 '.str_pad((string) $i, 4, '0', STR_PAD_LEFT),
                     'password' => Hash::make(DemoUsersSeeder::DEMO_PASSWORD),
                     'account_status' => 'active',
@@ -43,7 +45,8 @@ class RandomPlayersSeeder extends Seeder
                     'play_formats' => ['singles', 'doubles'],
                     'preferred_times' => ['morning', 'evening'],
                     'visibility' => 'public',
-                    'avatar_style' => fake()->randomElement(['male', 'female']),
+                    // The default avatar always follows the gender.
+                    'avatar_style' => $gender,
                     'onboarded_at' => now(),
                 ],
             );

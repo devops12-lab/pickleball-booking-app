@@ -60,12 +60,22 @@ class QueueManager
         array $partnerCounts = [],
         array $opponentCounts = [],
     ): void {
-        DB::transaction(function () use ($participants, $partnerCounts, $opponentCounts): void {
+        $first = $participants->first();
+        $session = $first === null ? null : $this->sessionFor($first);
+        $minRestMinutes = (int) ($session?->min_rest_minutes ?? 0);
+
+        DB::transaction(function () use ($participants, $partnerCounts, $opponentCounts, $minRestMinutes): void {
+            $now = Carbon::now();
             foreach ($participants as $participant) {
                 $participant->games_played = (int) $participant->games_played + 1;
-                $participant->last_played_at = Carbon::now();
-                $participant->queue_since = Carbon::now();
+                $participant->consecutive_games = (int) ($participant->consecutive_games ?? 0) + 1;
+                $participant->last_played_at = $now;
+                $participant->queue_since = $now;
                 $participant->consecutive_sits = 0;
+
+                if ($minRestMinutes > 0) {
+                    $participant->rest_until = $now->copy()->addMinutes($minRestMinutes);
+                }
 
                 if (isset($partnerCounts[$participant->id])) {
                     $participant->unique_partners_count = $partnerCounts[$participant->id];
@@ -80,12 +90,41 @@ class QueueManager
         });
 
         // Recalculate scores for all waiting participants since relative metrics changed
-        $first = $participants->first();
-        $session = $first === null ? null : $this->sessionFor($first);
         if ($session !== null) {
             $this->recalculateAllScores($session);
             $this->bumpVersion($session);
         }
+    }
+
+    /**
+     * Move a waiting participant one place ahead in the ranked queue.
+     */
+    public function moveUp(OpenPlaySession $session, OpenPlayParticipant $participant): void
+    {
+        if ($participant->participant_state !== ParticipantState::Waiting) {
+            throw new \RuntimeException('Only waiting participants can be moved up in the queue.');
+        }
+
+        DB::transaction(function () use ($session, $participant): void {
+            $ranked = $this->rankQueue($session)->values();
+            $index = $ranked->search(fn (OpenPlayParticipant $p): bool => (int) $p->id === (int) $participant->id);
+
+            if ($index === false || $index === 0) {
+                return;
+            }
+
+            /** @var OpenPlayParticipant $ahead */
+            $ahead = $ranked[$index - 1];
+            $aheadSince = $ahead->queue_since ?? Carbon::now();
+
+            $locked = OpenPlayParticipant::query()->lockForUpdate()->findOrFail($participant->id);
+            $locked->fairness_score = round(max((float) $locked->fairness_score, (float) $ahead->fairness_score) + 0.0001, 4);
+            $locked->queue_since = $aheadSince->copy()->subSecond();
+            $locked->save();
+
+            $this->syncQueuePositions($session);
+            $this->bumpVersion($session);
+        });
     }
 
     /**
@@ -167,12 +206,43 @@ class QueueManager
     {
         $this->syncLegacyStates($session);
 
+        $now = Carbon::now();
+        $maxQualGames = $session->max_qualifying_games;
+        $maxConsecutive = $session->max_consecutive_games;
+
         $ranked = $session->participants()
             ->where('participant_state', ParticipantState::Waiting->value)
             ->orderByDesc('fairness_score')
             ->orderBy('queue_since')
             ->orderBy('id')
-            ->get();
+            ->get()
+            ->filter(function (OpenPlayParticipant $p) use ($maxQualGames): bool {
+                // Exclude players who already completed the configured max qualifying games.
+                if ($maxQualGames !== null && $maxQualGames > 0 && (int) $p->games_played >= $maxQualGames) {
+                    return false;
+                }
+
+                // Exclude players serving a mandatory rest window.
+                if ($p->rest_until !== null && $p->rest_until->isFuture()) {
+                    return false;
+                }
+
+                return true;
+            })
+            ->values();
+
+        // Enforce max_consecutive_games when enough non-consecutive players are available;
+        // if excluding them would stall matchmaking, fall back cleanly so courts don't deadlock.
+        if ($maxConsecutive !== null && $maxConsecutive > 0) {
+            $needed = ($session->play_mode ?? 'doubles') === 'singles' ? 2 : 4;
+            $fresh = $ranked->filter(
+                fn (OpenPlayParticipant $p): bool => (int) ($p->consecutive_games ?? 0) < $maxConsecutive
+            )->values();
+
+            if ($fresh->count() >= $needed) {
+                $ranked = $fresh;
+            }
+        }
 
         return $this->orderByStandings($session, $ranked);
     }

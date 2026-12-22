@@ -42,11 +42,11 @@ test('duplicate post-match processing is rejected with idempotency check', funct
     // First processing should succeed
     $result1 = $processor->process($match, $session->host_id);
     expect($result1->scoreFinalized)->toBeTrue()
-        ->and($result1->errors)->not->toContain('Match already processed (version > 1).');
+        ->and($result1->errors)->not->toContain('Match already processed.');
 
     // Second processing should be rejected (idempotency)
     $result2 = $processor->process($match->fresh(), $session->host_id);
-    expect($result2->errors)->toContain('Match already processed (version > 1).');
+    expect($result2->errors)->toContain('Match already processed.');
 });
 
 test('post-match processing rejects non-completed match', function (): void {

@@ -487,11 +487,15 @@ class OpenPlayController extends Controller
                     ->where('status', 'active')
                     ->exists()));
 
+        $search = mb_strtolower(trim((string) $request->query('search', '')));
+
         $sessions = OpenPlaySession::query()
             ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile'])
             ->where($type === 'venue'
                 ? ['tenant_id' => $id]
                 : ['organizer_type' => 'community', 'organizer_id' => $id])
+            ->latest('created_at')
+            ->latest('id')
             ->get()
             ->filter(function (OpenPlaySession $session) use ($when, $manage): bool {
                 $status = Contract::openPlayStatus($session);
@@ -504,7 +508,15 @@ class OpenPlayController extends Controller
                         || ($status === 'pending_approval' && $manage),
                 };
             })
-            ->sortBy(fn (OpenPlaySession $session) => $session->starts_at->getTimestamp(), SORT_REGULAR, $when === 'past')
+            ->filter(fn (OpenPlaySession $session) => $search === ''
+                || str_contains(mb_strtolower((string) $session->title), $search)
+                || str_contains(mb_strtolower((string) $session->organizerClub?->name), $search)
+                || str_contains(mb_strtolower((string) $session->host?->name), $search)
+                || str_contains(mb_strtolower((string) $session->description), $search))
+            ->sortByDesc(fn (OpenPlaySession $session): array => [
+                $session->created_at?->getTimestamp() ?? 0,
+                (int) $session->id,
+            ])
             ->values();
 
         return $this->successResponse(

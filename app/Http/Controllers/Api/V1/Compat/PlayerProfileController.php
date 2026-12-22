@@ -29,8 +29,6 @@ class PlayerProfileController extends Controller
 
     private const TIMES = ['morning', 'afternoon', 'evening'];
 
-    private const AVATAR_STYLES = ['male', 'female'];
-
     private const AVATAR_FRAMES = ['classic', 'champion', 'emerald', 'cobalt', 'prism'];
 
     public function show(Request $request): JsonResponse
@@ -53,15 +51,13 @@ class PlayerProfileController extends Controller
         $skillLevel = (string) $request->input('skill_level', '');
         $visibility = (string) $request->input('visibility', '');
         $bio = trim((string) $request->input('bio', ''));
-        $avatarStyle = $request->input('avatar_style');
-        $hasAvatarStyle = $request->exists('avatar_style');
         $avatarFrame = $request->input('avatar_frame');
         $hasAvatarFrame = $request->exists('avatar_frame');
         $user = $request->user();
         $isPlatformAdmin = $user !== null && ($user->isAdmin() || $user->isSysadmin());
         $hasGender = ! $isPlatformAdmin && $request->exists('gender');
-        $genderInput = $request->input('gender');
-        $gender = is_string($genderInput) ? strtolower(trim($genderInput)) : '';
+        $gender = Contract::normalizeGender($request->input('gender'));
+        $currentGender = Contract::normalizeGender($user?->gender);
         $formats = $request->input('play_formats');
         $times = $request->input('preferred_times', []);
 
@@ -87,16 +83,18 @@ class PlayerProfileController extends Controller
             $errors['bio'][] = 'Keep it under 280 characters.';
         }
 
-        if ($avatarStyle !== null && $avatarStyle !== '' && ! in_array($avatarStyle, self::AVATAR_STYLES, true)) {
-            $errors['avatar_style'][] = 'Choose a male, female or initials avatar.';
-        }
-
         if ($avatarFrame !== null && $avatarFrame !== '' && ! in_array($avatarFrame, self::AVATAR_FRAMES, true)) {
             $errors['avatar_frame'][] = 'Choose one of the available avatar frames.';
         }
 
-        if ($hasGender && $gender !== '' && ! in_array($gender, ['male', 'female'], true)) {
-            $errors['gender'][] = 'Choose male, female, or leave it blank.';
+        // Gender is required and, once set, can never be cleared. The default
+        // avatar is derived from it server-side, so clients cannot pick one.
+        if ($hasGender) {
+            if ($gender === null) {
+                $errors['gender'][] = 'Choose male or female.';
+            }
+        } elseif ($currentGender === null) {
+            $errors['gender'][] = 'Choose male or female.';
         }
 
         if ($errors !== []) {
@@ -116,10 +114,6 @@ class PlayerProfileController extends Controller
             'visibility' => $visibility,
         ];
 
-        if ($hasAvatarStyle) {
-            $attributes['avatar_style'] = $avatarStyle === '' ? null : $avatarStyle;
-        }
-
         if ($hasAvatarFrame) {
             $attributes['avatar_frame'] = $avatarFrame === '' ? null : $avatarFrame;
         }
@@ -129,9 +123,20 @@ class PlayerProfileController extends Controller
             $attributes,
         );
 
-        if ($hasGender && $user !== null) {
-            $user->gender = $gender === '' ? null : $gender;
-            $user->save();
+        if ($user !== null) {
+            if ($isPlatformAdmin) {
+                $user->gender = null;
+                $user->save();
+            } else {
+                $selected = $hasGender ? $gender : $currentGender;
+
+                if ($selected !== null) {
+                    $user->gender = $selected;
+                    $user->save();
+                }
+
+                Contract::syncAvatarStyle($user);
+            }
         }
 
         return $this->successResponse(data: $this->payload($profile->refresh()));
@@ -169,8 +174,10 @@ class PlayerProfileController extends Controller
         $profile->barangay_id = $barangayId;
 
         // Picking a home barangay is the last onboarding step, so this is the
-        // point where the player stops being sent back to it.
-        if ($profile->onboarded_at === null) {
+        // point where the player stops being sent back to it. The one-time
+        // gender choice comes first, though: onboarding is never finished
+        // without it.
+        if ($profile->onboarded_at === null && Contract::normalizeGender($request->user()->gender) !== null) {
             $profile->onboarded_at = now();
         }
 
@@ -191,9 +198,9 @@ class PlayerProfileController extends Controller
         return [
             'user_id' => (string) $profile->user_id,
             'display_name' => $profile->display_name,
-            'gender' => $isPlatformAdmin ? null : $user?->gender,
-            'avatar_url' => \App\Support\Compat\Contract::avatarUrl($user?->avatar),
-            'avatar_style' => $profile->avatar_style,
+            'gender' => $isPlatformAdmin ? null : Contract::normalizeGender($user?->gender),
+            'avatar_url' => Contract::avatarUrl($user?->avatar),
+            'avatar_style' => Contract::avatarStyle($user),
             'avatar_frame' => $profile->avatar_frame,
             'skill_level' => $profile->skill_level,
             'bio' => $profile->bio ?? '',

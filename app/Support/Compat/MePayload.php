@@ -187,6 +187,13 @@ class MePayload
             'can_start_club' => $user->canStartClub(),
             'can_organize' => $isOrganizer || self::runsAClub($user),
             'has_player_profile' => $hasProfile,
+            // Player-only accounts must make the one-time male/female choice
+            // before the player app lets them do anything else. Platform admins
+            // are exempt and never get a gender.
+            'needs_gender' => ! $isAdmin
+                && ! $isSysadmin
+                && $user->isPlayerOnly()
+                && Contract::normalizeGender($user->gender) === null,
             'email_verified' => $user->email_verified_at !== null,
             // Onboarding is for player accounts only: owners, staff, organizers and
             // admins never get it. Registration creates the profile row up front, so

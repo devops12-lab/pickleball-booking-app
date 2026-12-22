@@ -2,7 +2,10 @@
 
 namespace App\Services\OpenPlay;
 
+use App\Enums\AutomationMode;
+use App\Enums\CompetitionStage;
 use App\Enums\MatchLifecycleStatus;
+use App\Enums\ParticipantState;
 use App\Events\OpenPlay\CourtStatusChanged;
 use App\Events\OpenPlay\MatchCompleted;
 use App\Events\OpenPlay\QueueUpdated;
@@ -12,7 +15,6 @@ use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
 use App\Support\OpenPlay\PostMatchResult;
 use App\Support\OpenPlay\RetriesTransactions;
-use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -39,11 +41,23 @@ class PostMatchProcessor
         private readonly CourtAllocator $courtAllocator,
         private readonly MatchmakingEngine $matchmakingEngine,
         private readonly ?AutoPlanner $autoPlanner = null,
+        private readonly ?PlayoffBracketEngine $playoffBracketEngine = null,
+        private readonly ?QualificationService $qualificationService = null,
     ) {}
 
     private function autoPlanner(): AutoPlanner
     {
         return $this->autoPlanner ?? app(AutoPlanner::class);
+    }
+
+    private function playoffBracketEngine(): PlayoffBracketEngine
+    {
+        return $this->playoffBracketEngine ?? app(PlayoffBracketEngine::class);
+    }
+
+    private function qualificationService(): QualificationService
+    {
+        return $this->qualificationService ?? app(QualificationService::class);
     }
 
     /**
@@ -70,9 +84,9 @@ class PostMatchProcessor
                 );
             }
 
-            // Idempotency check: prevent duplicate processing
-            $version = (int) $locked->version;
-            if ($version > 1) {
+            // Idempotency check: prevent duplicate processing using dedicated processed_at timestamp
+            // (independent of `version`, which may be incremented by sync/concurrency edits before completion).
+            if ($locked->processed_at !== null) {
                 return new PostMatchResult(
                     scoreFinalized: true,
                     winnerSide: $locked->winner_side,
@@ -80,12 +94,13 @@ class PostMatchProcessor
                     courtReleased: true,
                     queueUpdated: true,
                     nextMatchesGenerated: 0,
-                    errors: ['Match already processed (version > 1).'],
+                    errors: ['Match already processed.'],
                 );
             }
 
-            // Increment version to prevent duplicate processing
-            $locked->version = $version + 1;
+            // Stamp processed_at and increment version atomically to prevent duplicate processing
+            $locked->processed_at = now();
+            $locked->version = ((int) $locked->version) + 1;
             $locked->save();
 
             $session = $locked->session;
@@ -96,14 +111,14 @@ class PostMatchProcessor
             $loserIds = array_map('intval', $winnerSide === 0 ? ($locked->team_b ?? []) : ($locked->team_a ?? []));
             $allIds = array_merge($winnerIds, $loserIds);
 
-            // Step 3: Update participant statistics
+            // Step 3: Load participants (games_played is incremented in QueueManager::requeue())
             $participants = OpenPlayParticipant::query()
                 ->where('open_play_session_id', $session->id)
                 ->whereIn('id', $allIds)
                 ->lockForUpdate()
                 ->get();
 
-            $statsUpdated = $this->updateStatistics($participants, $winnerIds, $loserIds);
+            $statsUpdated = true;
 
             // Step 4: Record rotation history
             $this->recordRotation($session->id, $locked);
@@ -124,18 +139,29 @@ class PostMatchProcessor
                 ]);
             }
 
-            // Step 6: Return players to queue
+            // Step 6: Return players to qualifying queue, or release playoff players from Playing state
             $queueUpdated = false;
-            try {
-                $pairCounts = $this->queueManager->getPairCounts($session, $allIds);
-                $this->queueManager->requeue($participants, $pairCounts['partners'], $pairCounts['opponents']);
-                $queueUpdated = true;
-            } catch (\Throwable $e) {
-                $errors[] = "Queue update failed: {$e->getMessage()}";
-                Log::warning('PostMatchProcessor: Queue requeue failed', [
-                    'match_id' => $locked->id,
-                    'error' => $e->getMessage(),
-                ]);
+            if ($locked->stage !== 'playoff') {
+                try {
+                    $pairCounts = $this->queueManager->getPairCounts($session, $allIds);
+                    $this->queueManager->requeue($participants, $pairCounts['partners'], $pairCounts['opponents']);
+                    $queueUpdated = true;
+                } catch (\Throwable $e) {
+                    $errors[] = "Queue update failed: {$e->getMessage()}";
+                    Log::warning('PostMatchProcessor: Queue requeue failed', [
+                        'match_id' => $locked->id,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+            } else {
+                foreach ($participants as $participant) {
+                    $participant->games_played = (int) $participant->games_played + 1;
+                    $participant->last_played_at = now();
+                    if (in_array($participant->participant_state->value, ['playing', 'on_court', 'called', 'reserved'], true)) {
+                        $participant->participant_state = ParticipantState::Waiting->value;
+                    }
+                    $participant->save();
+                }
             }
 
             return new PostMatchResult(
@@ -151,10 +177,54 @@ class PostMatchProcessor
 
         // Steps 7-10 run after the commit.
         if ($result->scoreFinalized) {
-            // Step 7: Auto-plan next matches for every free court (including the
-            // freed one). Running at the outermost level lets the transaction
-            // helper retry a transient SQLite lock instead of losing the plan.
-            [$nextGenerated, $planningError] = $this->planNextMatches($match);
+            if ($match->stage === 'playoff') {
+                try {
+                    $this->playoffBracketEngine()->advanceFromCompletedMatch($match->fresh(), $actorId);
+                } catch (\Throwable $e) {
+                    $errors[] = "Playoff advancement failed: {$e->getMessage()}";
+                    Log::warning('PostMatchProcessor: Playoff advancement failed', [
+                        'match_id' => $match->id,
+                        'error' => $e->getMessage(),
+                    ]);
+                }
+                $nextGenerated = 0;
+                $planningError = null;
+            } else {
+                // Check if qualifying stage has completed and should transition to playoffs
+                $sessionFresh = $match->session?->fresh();
+                $transitionedToPlayoffs = false;
+
+                if ($sessionFresh !== null && $sessionFresh->competitionStage() === CompetitionStage::Qualifying) {
+                    $qStatus = $this->qualificationService()->qualifyingStatus($sessionFresh);
+                    if ($qStatus['playoffs_enabled'] && $qStatus['is_qualifying_complete']) {
+                        $transitionedToPlayoffs = true;
+                        $playoffCfg = is_array($sessionFresh->playoff_config) ? $sessionFresh->playoff_config : [];
+                        if ($sessionFresh->automationMode() === AutomationMode::FullAuto && ! empty($playoffCfg['auto_generate'])) {
+                            try {
+                                $this->qualificationService()->freezeStandings($sessionFresh, $actorId);
+                                $this->playoffBracketEngine()->generateBracket($sessionFresh->fresh(), $actorId);
+                            } catch (\Throwable $e) {
+                                $errors[] = "Auto playoff generation failed: {$e->getMessage()}";
+                                Log::warning('PostMatchProcessor: Auto playoff generation failed', [
+                                    'session_id' => $sessionFresh->id,
+                                    'error' => $e->getMessage(),
+                                ]);
+                            }
+                        } else {
+                            $sessionFresh->competition_stage = CompetitionStage::PlayoffPending->value;
+                            $sessionFresh->save();
+                        }
+                    }
+                }
+
+                // Step 7: Auto-plan next matches for every free court when still in qualifying
+                if (! $transitionedToPlayoffs) {
+                    [$nextGenerated, $planningError] = $this->planNextMatches($match);
+                } else {
+                    $nextGenerated = 0;
+                    $planningError = null;
+                }
+            }
 
             if ($planningError !== null) {
                 $errors[] = $planningError;
@@ -229,29 +299,6 @@ class PostMatchProcessor
 
             return [0, "Next match generation failed: {$e->getMessage()}"];
         }
-    }
-
-    /**
-     * Update statistics for winners and losers.
-     *
-     * @param  Collection<int, OpenPlayParticipant>  $participants
-     * @param  list<int>  $winnerIds
-     * @param  list<int>  $loserIds
-     */
-    private function updateStatistics($participants, array $winnerIds, array $loserIds): bool
-    {
-        foreach ($participants as $participant) {
-            $pid = (int) $participant->id;
-
-            // games_played is incremented in QueueManager::requeue()
-            // Here we track wins/losses via a metadata approach
-            // Since the participants table doesn't have wins/losses columns yet,
-            // we store this in the existing games_played and use the match record for detailed stats.
-
-            // The queue manager's requeue() handles games_played increment
-        }
-
-        return true;
     }
 
     /**

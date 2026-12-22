@@ -47,20 +47,32 @@ class QueuedMatchPromoter
         }
 
         $promoted = collect();
+        $candidates = $this->queuedMatches($session, $freeCourts->pluck('court_id')->map(fn ($id): int => (int) $id)->all());
+        $usedMatchIds = [];
 
-        foreach ($this->queuedMatches($session) as $match) {
-            if ($freeCourts->isEmpty()) {
-                break;
+        foreach ($freeCourts as $freeCourt) {
+            $freeCourtId = (int) $freeCourt->court_id;
+
+            // Prefer a match queued specifically for this freed court, then fall back to general upcoming matches.
+            $match = $candidates->first(
+                fn (OpenPlayMatch $m): bool => ! in_array((int) $m->id, $usedMatchIds, true)
+                    && $m->court_id !== null
+                    && (int) $m->court_id === $freeCourtId
+            ) ?? $candidates->first(
+                fn (OpenPlayMatch $m): bool => ! in_array((int) $m->id, $usedMatchIds, true)
+                    && $m->court_id === null
+            );
+
+            if ($match === null) {
+                continue;
             }
 
-            $allocation = $this->courtAllocator->reserveCourt(
-                $session,
-                (int) $freeCourts->shift()->court_id,
-            );
+            $allocation = $this->courtAllocator->reserveCourt($session, $freeCourtId);
 
             $this->courtAllocator->assignCourt($allocation, $match);
             $this->matchmakingEngine->confirmReservation($match->fresh() ?? $match);
 
+            $usedMatchIds[] = (int) $match->id;
             $promoted->push($match->fresh() ?? $match);
         }
 
@@ -68,11 +80,13 @@ class QueuedMatchPromoter
     }
 
     /**
-     * Upcoming matches in the order the organizer queued them.
+     * Upcoming matches in the order the organizer queued them, including both
+     * general upcoming matches (`court_id IS NULL`) and matches queued for a specific free court.
      *
+     * @param  list<int>  $freeCourtIds
      * @return Collection<int, OpenPlayMatch>
      */
-    private function queuedMatches(OpenPlaySession $session): Collection
+    private function queuedMatches(OpenPlaySession $session, array $freeCourtIds = []): Collection
     {
         $heldMatchIds = OpenPlayCourtAllocation::query()
             ->where('open_play_session_id', $session->id)
@@ -87,7 +101,12 @@ class QueuedMatchPromoter
                 MatchLifecycleStatus::Generated->value,
                 MatchLifecycleStatus::Reserved->value,
             ])
-            ->whereNull('court_id')
+            ->where(function ($q) use ($freeCourtIds): void {
+                $q->whereNull('court_id');
+                if ($freeCourtIds !== []) {
+                    $q->orWhereIn('court_id', $freeCourtIds);
+                }
+            })
             ->whereNotIn('id', $heldMatchIds)
             // A match the organizer called while every court was busy goes first.
             ->orderByRaw('case when queued_next_at is null then 1 else 0 end')

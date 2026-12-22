@@ -85,7 +85,17 @@ class RoundRobinStrategy implements MatchmakingStrategy
     {
         return OpenPlayMatch::query()
             ->where('open_play_session_id', $session->id)
-            ->whereIn('status', ['completed', 'in_progress', 'generated', 'reserved', 'called'])
+            ->whereIn('status', [
+                'completed',
+                'awaiting_confirmation',
+                'in_progress',
+                'paused',
+                'generated',
+                'reserved',
+                'called',
+                'court_assigned',
+                'ready',
+            ])
             ->get()
             ->map(function (OpenPlayMatch $m): string {
                 $a = collect($m->team_a)->sort()->implode('-');

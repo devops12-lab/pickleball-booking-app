@@ -11,6 +11,7 @@ use App\Models\TenantUser;
 use App\Models\User;
 use App\Services\SubscriptionEntitlementService;
 use App\Support\Compat\AdminView;
+use App\Support\Compat\Contract;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -206,8 +207,8 @@ class StaffController extends Controller
                 'id' => (string) $member->user_id,
                 'name' => (string) ($member->user?->name ?? ''),
                 'email' => (string) ($member->user?->email ?? ''),
-                'avatar_url' => \App\Support\Compat\Contract::avatarUrl($member->user?->avatar),
-                'avatar_style' => $member->user?->playerProfile?->avatar_style,
+                'avatar_url' => Contract::avatarUrl($member->user?->avatar),
+                'avatar_style' => Contract::avatarStyle($member->user),
                 'avatar_frame' => $member->user?->playerProfile?->avatar_frame,
             ],
             'role_key' => $member->role?->name ?? 'staff',

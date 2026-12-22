@@ -37,6 +37,13 @@ class StoreOpenPlaySessionRequest extends FormRequest
             'play_mode' => ['nullable', 'string', 'in:singles,doubles'],
             'rounds_planned' => ['nullable', 'integer', 'min:1', 'max:32'],
             'status' => ['nullable', 'string', 'in:draft,published'],
+            'automation_mode' => ['nullable', 'string', 'in:manual,semi_auto,full_auto'],
+            'match_format' => ['nullable', 'string', 'in:fair_queue,fifo,random_fair,random,winners_stay,winners_vs_winners,king_of_court,round_robin,skill_based'],
+            'min_qualifying_games' => ['nullable', 'integer', 'min:1', 'max:50'],
+            'max_qualifying_games' => ['nullable', 'integer', 'min:1', 'max:50'],
+            'max_consecutive_games' => ['nullable', 'integer', 'min:1', 'max:20'],
+            'min_rest_minutes' => ['nullable', 'integer', 'min:0', 'max:120'],
+            'playoff_config' => ['nullable', 'array'],
         ];
     }
 

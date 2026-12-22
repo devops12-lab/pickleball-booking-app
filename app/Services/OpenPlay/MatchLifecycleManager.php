@@ -6,14 +6,17 @@ use App\Enums\MatchLifecycleStatus;
 use App\Enums\ParticipantState;
 use App\Events\OpenPlay\MatchStarted;
 use App\Events\OpenPlay\ScoreUpdated;
+use App\Models\AppNotification;
 use App\Models\GameMatch;
 use App\Models\MatchEvent;
+use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\User;
 use App\Support\Compat\MatchEngine;
 use App\Support\Compat\MatchScoring;
+use App\Support\Compat\NotificationService;
 use App\Support\OpenPlay\RetriesTransactions;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -32,11 +35,13 @@ class MatchLifecycleManager
     ) {}
 
     /**
-     * Start a match by creating a GameMatch record and transitioning to InProgress.
+     * Start a match. In `live_scorer` mode, creates a linked GameMatch assigned to
+     * the court/match's registered scorer (defaulting to the host). In `manual` mode,
+     * starts the court match without requiring live rally scoring.
      */
-    public function startMatch(OpenPlayMatch $match, User $scorer): GameMatch
+    public function startMatch(OpenPlayMatch $match, User $actor): ?GameMatch
     {
-        $gameMatch = $this->transaction(function () use ($match, $scorer): GameMatch {
+        $gameMatch = $this->transaction(function () use ($match, $actor): ?GameMatch {
             $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
 
             if ($locked->status->isActive()) {
@@ -44,45 +49,71 @@ class MatchLifecycleManager
             }
 
             $session = $locked->session;
-            $format = $this->buildMatchFormat($session);
 
-            // Open Play teams store participant ids; MatchPlayer expects user ids.
-            $userIdsByParticipantId = OpenPlayParticipant::query()
-                ->where('open_play_session_id', $session->id)
-                ->whereIn('id', $locked->allPlayerIds())
-                ->pluck('user_id', 'id');
+            // Inherit court-level default scoring mode & referee/umpire assignment if not set on the match.
+            if ($locked->court_id !== null) {
+                $allocation = OpenPlayCourtAllocation::query()
+                    ->where('open_play_session_id', $session->id)
+                    ->where('court_id', $locked->court_id)
+                    ->first();
 
-            $toUserIds = fn (?array $participantIds): array => collect($participantIds ?? [])
-                ->map(fn ($id) => (int) ($userIdsByParticipantId[(int) $id] ?? 0))
-                ->filter()
-                ->values()
-                ->all();
+                if ($allocation !== null) {
+                    $hasMatchOverride = $locked->scorer_user_id !== null || ($locked->scorer_tag !== null && $locked->scorer_tag !== '');
+                    if (! $hasMatchOverride) {
+                        $locked->scoring_mode = $allocation->scoring_mode ?: 'live_scorer';
+                        $locked->scorer_user_id = $allocation->scorer_user_id;
+                        $locked->scorer_tag = $allocation->scorer_tag;
+                    }
+                }
+            }
 
-            // Create the generic GameMatch record for scoring
-            $gameMatch = MatchEngine::create([
-                'match_type' => $session->play_mode ?? 'doubles',
-                'category' => 'casual', // Open Play matches auto-complete without confirmation
-                'format' => $format,
-                'venue_id' => $session->tenant_id,
-                'court_id' => $locked->court_id,
-                'session_id' => $session->id,
-                'first_serving' => 0,
-                'scorer_id' => $scorer->id,
-                'team_0' => $toUserIds($locked->team_a),
-                'team_1' => $toUserIds($locked->team_b),
-            ], $scorer);
+            $scoringMode = $locked->scoring_mode ?: 'live_scorer';
+            $locked->scoring_mode = $scoringMode;
 
-            // Start the GameMatch
-            $gameMatch->status = 'in_progress';
-            $gameMatch->started_at = now();
-            $gameMatch->save();
+            $gameMatch = null;
+            if ($scoringMode === 'live_scorer') {
+                $format = $this->buildMatchFormat($session);
+                $assignedScorer = $locked->scorer_user_id !== null
+                    ? (User::query()->find($locked->scorer_user_id) ?? $actor)
+                    : $actor;
+                $locked->scorer_user_id = $assignedScorer->id;
 
-            // Link and transition the OpenPlayMatch
-            $locked->match_id = $gameMatch->id;
+                // Open Play teams store participant ids; MatchPlayer expects user ids.
+                $userIdsByParticipantId = OpenPlayParticipant::query()
+                    ->where('open_play_session_id', $session->id)
+                    ->whereIn('id', $locked->allPlayerIds())
+                    ->pluck('user_id', 'id');
+
+                $toUserIds = fn (?array $participantIds): array => collect($participantIds ?? [])
+                    ->map(fn ($id) => (int) ($userIdsByParticipantId[(int) $id] ?? 0))
+                    ->filter()
+                    ->values()
+                    ->all();
+
+                $gameMatch = MatchEngine::create([
+                    'match_type' => $session->play_mode ?? 'doubles',
+                    'category' => 'casual',
+                    'format' => $format,
+                    'venue_id' => $session->tenant_id,
+                    'court_id' => $locked->court_id,
+                    'session_id' => $session->id,
+                    'first_serving' => 0,
+                    'scorer_id' => $assignedScorer->id,
+                    'team_0' => $toUserIds($locked->team_a),
+                    'team_1' => $toUserIds($locked->team_b),
+                ], $actor);
+
+                $gameMatch->status = 'in_progress';
+                $gameMatch->started_at = now();
+                $gameMatch->save();
+
+                $locked->match_id = $gameMatch->id;
+            }
+
             $locked->started_at = now();
             $locked->save();
 
-            $locked->transitionThroughTo(MatchLifecycleStatus::InProgress, $scorer->id);
+            $locked->transitionThroughTo(MatchLifecycleStatus::InProgress, $actor->id);
 
             // Transition participants to Playing
             $allIds = $locked->allPlayerIds();
@@ -94,6 +125,33 @@ class MatchLifecycleManager
             return $gameMatch;
         });
 
+        // Notify assigned external Live Scorer with direct live scorer link
+        if ($gameMatch !== null && (int) $gameMatch->scorer_id !== (int) $actor->id) {
+            $liveLink = "/matches/{$gameMatch->id}?session={$match->open_play_session_id}";
+            $courtName = $match->court?->name ?? 'your assigned court';
+
+            // Update any earlier pre-start court assignment notification so tapping it also jumps straight to Live Scorer.
+            if ($match->court_id !== null) {
+                AppNotification::query()
+                    ->where('user_id', (int) $gameMatch->scorer_id)
+                    ->where('type', 'scorer_assigned')
+                    ->whereIn('link', [
+                        "/open-play/{$match->open_play_session_id}/courts/{$match->court_id}/score",
+                        "/sessions/{$match->open_play_session_id}",
+                    ])
+                    ->update(['link' => $liveLink]);
+            }
+
+            NotificationService::notify(
+                (int) $gameMatch->scorer_id,
+                'matches',
+                'scorer_assigned',
+                "Match live on {$courtName}",
+                "{$actor->name} started the match on {$courtName}. Tap to open Live Scorer.",
+                $liveLink,
+            );
+        }
+
         MatchStarted::dispatch(
             $match->open_play_session_id,
             $match->id,
@@ -103,6 +161,45 @@ class MatchLifecycleManager
         );
 
         return $gameMatch;
+    }
+
+    /**
+     * Stages the submitted Live Scorer GameMatch result onto the linked OpenPlayMatch
+     * as `awaiting_confirmation` so the host sees the submitted scores on the Run Console
+     * and explicitly clicks "Record Result" to finalize and record to the leaderboard.
+     */
+    public function syncCompletedGameMatch(GameMatch $gameMatch, int $actorId): ?OpenPlayMatch
+    {
+        $openPlayMatch = OpenPlayMatch::query()
+            ->where('match_id', $gameMatch->id)
+            ->first();
+
+        if (
+            $openPlayMatch === null
+            || $openPlayMatch->status === MatchLifecycleStatus::Completed
+            || $openPlayMatch->status === MatchLifecycleStatus::AwaitingConfirmation
+        ) {
+            return $openPlayMatch;
+        }
+
+        $this->transaction(function () use ($openPlayMatch, $gameMatch, $actorId): void {
+            $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($openPlayMatch->id);
+            if (
+                $locked->status === MatchLifecycleStatus::Completed
+                || $locked->status === MatchLifecycleStatus::AwaitingConfirmation
+            ) {
+                return;
+            }
+
+            $locked->score = $gameMatch->score;
+            $locked->winner_side = $gameMatch->winner_side;
+            $locked->ended_at = $gameMatch->ended_at ?? now();
+            $locked->save();
+
+            $locked->transitionThroughTo(MatchLifecycleStatus::AwaitingConfirmation, $actorId);
+        });
+
+        return $openPlayMatch->fresh();
     }
 
     /**

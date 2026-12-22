@@ -36,6 +36,14 @@ class UpdateOpenPlaySessionRequest extends FormRequest
             'team_mode' => ['nullable', 'string', 'in:ad_hoc,fixed_partners'],
             'play_mode' => ['nullable', 'string', 'in:singles,doubles'],
             'rounds_planned' => ['nullable', 'integer', 'min:1', 'max:32'],
+            'automation_mode' => ['nullable', 'string', 'in:manual,semi_auto,full_auto'],
+            'automation_paused' => ['nullable', 'boolean'],
+            'match_format' => ['nullable', 'string', 'in:fair_queue,fifo,random_fair,random,winners_stay,winners_vs_winners,king_of_court,round_robin,skill_based'],
+            'min_qualifying_games' => ['nullable', 'integer', 'min:1', 'max:50'],
+            'max_qualifying_games' => ['nullable', 'integer', 'min:1', 'max:50'],
+            'max_consecutive_games' => ['nullable', 'integer', 'min:1', 'max:20'],
+            'min_rest_minutes' => ['nullable', 'integer', 'min:0', 'max:120'],
+            'playoff_config' => ['nullable', 'array'],
         ];
     }
 

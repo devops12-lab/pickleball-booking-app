@@ -80,11 +80,13 @@ class SampleLargeTournamentsSeeder extends Seeder
                 for ($i = 1; $i <= 100; $i++) {
                     $email = sprintf('tourney.player%03d@demo.courtflex.test', $i);
                     $name = fake()->name();
+                    $gender = $i % 2 === 0 ? 'female' : 'male';
 
                     $user = User::query()->firstOrCreate(
                         ['email' => $email],
                         [
                             'name' => $name,
+                            'gender' => $gender,
                             'phone' => '+63 918 200 '.str_pad((string) $i, 4, '0', STR_PAD_LEFT),
                             'password' => $passwordHash,
                             'account_status' => 'active',
@@ -100,7 +102,8 @@ class SampleLargeTournamentsSeeder extends Seeder
                             'play_formats' => ['singles', 'doubles'],
                             'preferred_times' => ['morning', 'evening'],
                             'visibility' => 'public',
-                            'avatar_style' => $i % 2 === 0 ? 'female' : 'male',
+                            // The default avatar always follows the gender.
+                            'avatar_style' => $gender,
                             'onboarded_at' => now(),
                         ],
                     );

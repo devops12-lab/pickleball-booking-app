@@ -1,6 +1,7 @@
 <?php
 
 use App\Mail\CourtFlexMail;
+use App\Models\PlayerProfile;
 use App\Models\User;
 use App\Services\Mail\EmailSettingsService;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -42,6 +43,7 @@ function startChatRegistration(string $email, bool $verificationRequired = true)
         ->postJson('/api/v1/auth/register/start', [
             'name' => 'Chat Player',
             'email' => $email,
+            'gender' => 'female',
             'phone' => '',
             'password' => 'Password123!',
             'password_confirmation' => 'Password123!',
@@ -89,7 +91,28 @@ test('the chat verifies the email before creating the account and leaves the pla
     $user = User::where('email', 'chat-verify@courtflex.test')->firstOrFail();
 
     expect($user->email_verified_at)->not->toBeNull();
+    expect($user->gender)->toBe('female');
+    expect(PlayerProfile::where('user_id', $user->id)->value('avatar_style'))->toBe('female');
     test()->assertGuest('web');
+});
+
+test('the chat sign-up requires a gender up front', function (): void {
+    Mail::fake();
+
+    chatRegistrationSettings(true);
+
+    test()->withHeaders([
+        'Origin' => 'http://localhost:5174',
+        'Referer' => 'http://localhost:5174/',
+    ])->postJson('/api/v1/auth/register/start', [
+        'name' => 'Chat Player',
+        'email' => 'chat-gender@courtflex.test',
+        'phone' => '',
+        'password' => 'Password123!',
+        'password_confirmation' => 'Password123!',
+    ])->assertUnprocessable()->assertJsonValidationErrors('gender');
+
+    expect(User::where('email', 'chat-gender@courtflex.test')->exists())->toBeFalse();
 });
 
 test('registration skips the email code when the Super Admin turns verification off', function (): void {

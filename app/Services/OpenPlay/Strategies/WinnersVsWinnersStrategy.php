@@ -32,16 +32,23 @@ class WinnersVsWinnersStrategy extends FairQueueStrategy
             ->limit($availableCourts * 2)
             ->get();
 
-        // Separate winners and losers from recent matches
+        $teamSize = $playMode === 'singles' ? 1 : 2;
+        $waitingIds = $rankedQueue->pluck('id')->map(fn ($id): int => (int) $id)->all();
+
+        // Separate eligible waiting winners and losers from recent matches
         $winnerTeams = [];
         $loserTeams = [];
 
         foreach ($recentCompleted as $match) {
-            $winners = $match->winner_side === 0 ? $match->team_a : $match->team_b;
-            $losers = $match->winner_side === 0 ? $match->team_b : $match->team_a;
+            $winners = array_map('intval', ($match->winner_side === 0 ? $match->team_a : $match->team_b) ?? []);
+            $losers = array_map('intval', ($match->winner_side === 0 ? $match->team_b : $match->team_a) ?? []);
 
-            $winnerTeams[] = array_map('intval', $winners ?? []);
-            $loserTeams[] = array_map('intval', $losers ?? []);
+            if (count($winners) === $teamSize && count(array_intersect($winners, $waitingIds)) === $teamSize) {
+                $winnerTeams[] = $winners;
+            }
+            if (count($losers) === $teamSize && count(array_intersect($losers, $waitingIds)) === $teamSize) {
+                $loserTeams[] = $losers;
+            }
         }
 
         // Create winner-vs-winner matchups

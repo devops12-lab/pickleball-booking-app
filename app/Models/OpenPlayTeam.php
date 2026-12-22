@@ -21,7 +21,9 @@ class OpenPlayTeam extends Model
         'open_play_session_id',
         'name',
         'seed',
+        'is_playoff_team',
         'status',
+        'eliminated_at',
         'version',
     ];
 
@@ -29,6 +31,8 @@ class OpenPlayTeam extends Model
     {
         return [
             'seed' => 'integer',
+            'is_playoff_team' => 'boolean',
+            'eliminated_at' => 'datetime',
             'version' => 'integer',
         ];
     }

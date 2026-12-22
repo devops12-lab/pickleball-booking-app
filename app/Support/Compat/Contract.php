@@ -8,6 +8,8 @@ use App\Models\BookingReceipt;
 use App\Models\Club;
 use App\Models\Court;
 use App\Models\GeoLocation;
+use App\Models\OpenPlayCourtAllocation;
+use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
 use App\Models\OrganizerPaymentMethod;
 use App\Models\Payment;
@@ -31,6 +33,9 @@ use Illuminate\Support\Str;
 class Contract
 {
     public const CURRENCY = 'PHP';
+
+    /** @var list<string> */
+    public const GENDERS = ['male', 'female'];
 
     /** @var list<string> */
     public const CLUB_STATUSES = ['active', 'pending_review', 'suspended', 'rejected'];
@@ -151,6 +156,49 @@ class Contract
         return ['id' => (string) $user->id, 'name' => (string) $user->name];
     }
 
+    public static function normalizeGender(mixed $value): ?string
+    {
+        if (! is_string($value)) {
+            return null;
+        }
+
+        $gender = strtolower(trim($value));
+
+        return in_array($gender, self::GENDERS, true) ? $gender : null;
+    }
+
+    /**
+     * The illustrated default avatar is derived only from the player's gender.
+     * Platform admins are exempt and never get a default avatar style.
+     */
+    public static function avatarStyle(?User $user): ?string
+    {
+        if ($user === null || $user->isAdmin() || $user->isSysadmin()) {
+            return null;
+        }
+
+        return self::normalizeGender($user->gender);
+    }
+
+    /**
+     * Keep the stored profile style aligned with the user's gender. Payloads
+     * always derive the style, so this only keeps the database in sync.
+     */
+    public static function syncAvatarStyle(User $user): void
+    {
+        $profile = $user->playerProfile()->first();
+
+        if ($profile === null) {
+            return;
+        }
+
+        $style = self::avatarStyle($user);
+
+        if ($profile->avatar_style !== $style) {
+            $profile->forceFill(['avatar_style' => $style])->save();
+        }
+    }
+
     /**
      * The avatar photo, illustrated style and frame of a user, for any person shape.
      *
@@ -159,11 +207,10 @@ class Contract
     public static function avatarFields(?User $user): array
     {
         $profile = $user?->playerProfile;
-        $isPlatformAdmin = $user !== null && ($user->isAdmin() || $user->isSysadmin());
 
         return [
             'avatar_url' => self::avatarUrl($user?->avatar),
-            'avatar_style' => $profile?->avatar_style ?: ($isPlatformAdmin ? null : $user?->gender),
+            'avatar_style' => self::avatarStyle($user),
             'avatar_frame' => $profile?->avatar_frame,
         ];
     }
@@ -1166,7 +1213,7 @@ class Contract
             ? $participants
                 ->sortBy(fn ($p) => $p->created_at?->getTimestamp() ?? 0)
                 ->map(function ($p) use ($session): array {
-                    $profile = DB::table('player_profiles')->where('user_id', $p->user_id)->value('skill_level');
+                    $profile = $p->user?->playerProfile?->skill_level;
                     $pending = $session->feePayments
                         ->where('kind', 'session_fee')
                         ->where('open_play_participant_id', $p->id)
@@ -1200,10 +1247,72 @@ class Contract
                 ->all()
             : [];
 
+        $myScorerAssignments = [];
+        if ($viewerId !== null) {
+            $allocations = OpenPlayCourtAllocation::query()
+                ->with(['court', 'currentMatch'])
+                ->where('open_play_session_id', $session->id)
+                ->where('scoring_mode', 'live_scorer')
+                ->where('scorer_user_id', $viewerId)
+                ->get();
+
+            $activeMatches = OpenPlayMatch::query()
+                ->with('court')
+                ->where('open_play_session_id', $session->id)
+                ->where('scoring_mode', 'live_scorer')
+                ->where('scorer_user_id', $viewerId)
+                ->whereNotIn('status', ['completed', 'cancelled'])
+                ->orderByRaw('CASE WHEN match_id IS NOT NULL THEN 0 ELSE 1 END')
+                ->latest('id')
+                ->get();
+
+            $byCourt = [];
+            foreach ($allocations as $alloc) {
+                $cid = (string) $alloc->court_id;
+                $m = $alloc->currentMatch;
+                if ($m !== null && in_array($m->status->value, ['completed', 'cancelled'], true)) {
+                    $m = null;
+                }
+                $gameMatchId = $m?->match_id !== null ? (string) $m->match_id : null;
+                $byCourt[$cid] = [
+                    'court_id' => $cid,
+                    'court_name' => (string) ($alloc->court?->name ?? 'Court'),
+                    'open_play_match_id' => $m !== null ? (string) $m->id : null,
+                    'match_status' => $m?->status?->value,
+                    'game_match_id' => $gameMatchId,
+                    'live_url' => $gameMatchId !== null
+                        ? "/matches/{$gameMatchId}?session={$session->id}"
+                        : "/open-play/{$session->id}/courts/{$cid}/score",
+                ];
+            }
+
+            foreach ($activeMatches as $m) {
+                $cid = $m->court_id !== null ? (string) $m->court_id : "match-{$m->id}";
+                $gameMatchId = $m->match_id !== null ? (string) $m->match_id : null;
+                if (! isset($byCourt[$cid]) || ($byCourt[$cid]['game_match_id'] === null && $gameMatchId !== null)) {
+                    $byCourt[$cid] = [
+                        'court_id' => $m->court_id !== null ? (string) $m->court_id : '',
+                        'court_name' => (string) ($m->court?->name ?? 'Assigned court'),
+                        'open_play_match_id' => (string) $m->id,
+                        'match_status' => $m->status->value,
+                        'game_match_id' => $gameMatchId,
+                        'live_url' => $gameMatchId !== null
+                            ? "/matches/{$gameMatchId}?session={$session->id}"
+                            : ($m->court_id !== null
+                                ? "/open-play/{$session->id}/courts/{$m->court_id}/score"
+                                : "/sessions/{$session->id}"),
+                    ];
+                }
+            }
+
+            $myScorerAssignments = array_values($byCourt);
+        }
+
         return $base + [
             'participants' => $list,
             'roster' => $roster,
             'cancellation_hours' => $hours,
+            'my_scorer_assignments' => $myScorerAssignments,
         ];
     }
 

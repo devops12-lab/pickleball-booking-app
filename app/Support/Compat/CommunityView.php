@@ -175,7 +175,7 @@ class CommunityView
                 'id' => (string) $creator->id,
                 'name' => (string) $creator->name,
                 'avatar_url' => Contract::avatarUrl($creator->avatar),
-                'avatar_style' => $creator->playerProfile?->avatar_style,
+                'avatar_style' => Contract::avatarStyle($creator),
                 'avatar_frame' => $creator->playerProfile?->avatar_frame,
                 'contact_email' => (string) ($club->contact_email ?: $creator->email ?: ''),
                 'contact_phone' => (string) ($club->contact_phone ?: $creator->phone ?: ''),

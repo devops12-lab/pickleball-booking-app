@@ -10,6 +10,7 @@ use App\Events\OpenPlay\CourtStatusChanged;
 use App\Events\OpenPlay\MatchCompleted;
 use App\Events\OpenPlay\QueueUpdated;
 use App\Jobs\SubmitDuprMatch;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
@@ -61,14 +62,16 @@ class PostMatchProcessor
     }
 
     /**
-     * Process a completed match through the full pipeline.
+     * Process a completed match through the full pipeline. Pass false for
+     * `$planNext` when the caller chooses the next matches itself.
      */
-    public function process(OpenPlayMatch $match, int $actorId): PostMatchResult
+    public function process(OpenPlayMatch $match, int $actorId, bool $planNext = true): PostMatchResult
     {
         $errors = [];
+        $isRepeat = false;
 
         // Steps 1-6: Atomic database transaction
-        $result = $this->transaction(function () use ($match, &$errors): PostMatchResult {
+        $result = $this->transaction(function () use ($match, &$errors, &$isRepeat): PostMatchResult {
             $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
 
             // Step 1: Validate the match is in a completable state
@@ -87,6 +90,8 @@ class PostMatchProcessor
             // Idempotency check: prevent duplicate processing using dedicated processed_at timestamp
             // (independent of `version`, which may be incremented by sync/concurrency edits before completion).
             if ($locked->processed_at !== null) {
+                $isRepeat = true;
+
                 return new PostMatchResult(
                     scoreFinalized: true,
                     winnerSide: $locked->winner_side,
@@ -94,7 +99,7 @@ class PostMatchProcessor
                     courtReleased: true,
                     queueUpdated: true,
                     nextMatchesGenerated: 0,
-                    errors: ['Match already processed.'],
+                    errors: [PostMatchResult::ALREADY_PROCESSED],
                 );
             }
 
@@ -132,7 +137,7 @@ class PostMatchProcessor
                     $courtReleased = true;
                 }
             } catch (\Throwable $e) {
-                $errors[] = "Court release failed: {$e->getMessage()}";
+                $errors[] = 'The result is saved, but the court still shows as busy. Refresh the page to check it.';
                 Log::warning('PostMatchProcessor: Court release failed', [
                     'match_id' => $locked->id,
                     'error' => $e->getMessage(),
@@ -147,7 +152,7 @@ class PostMatchProcessor
                     $this->queueManager->requeue($participants, $pairCounts['partners'], $pairCounts['opponents']);
                     $queueUpdated = true;
                 } catch (\Throwable $e) {
-                    $errors[] = "Queue update failed: {$e->getMessage()}";
+                    $errors[] = 'The result is saved, but the players are not back in line. Check the queue.';
                     Log::warning('PostMatchProcessor: Queue requeue failed', [
                         'match_id' => $locked->id,
                         'error' => $e->getMessage(),
@@ -181,7 +186,7 @@ class PostMatchProcessor
                 try {
                     $this->playoffBracketEngine()->advanceFromCompletedMatch($match->fresh(), $actorId);
                 } catch (\Throwable $e) {
-                    $errors[] = "Playoff advancement failed: {$e->getMessage()}";
+                    $errors[] = "The result is saved, but the bracket didn't move on. Open the match under Recent Matches and save the same result again.";
                     Log::warning('PostMatchProcessor: Playoff advancement failed', [
                         'match_id' => $match->id,
                         'error' => $e->getMessage(),
@@ -189,7 +194,14 @@ class PostMatchProcessor
                 }
                 $nextGenerated = 0;
                 $planningError = null;
+
+                // The other groups are still playing their regular games.
+                if ($match->open_play_group_id !== null && $planNext) {
+                    [$nextGenerated, $planningError] = $this->planNextMatches($match);
+                }
             } else {
+                $this->finishGroupQualifying($match, $actorId, $errors);
+
                 // Check if qualifying stage has completed and should transition to playoffs
                 $sessionFresh = $match->session?->fresh();
                 $transitionedToPlayoffs = false;
@@ -204,7 +216,7 @@ class PostMatchProcessor
                                 $this->qualificationService()->freezeStandings($sessionFresh, $actorId);
                                 $this->playoffBracketEngine()->generateBracket($sessionFresh->fresh(), $actorId);
                             } catch (\Throwable $e) {
-                                $errors[] = "Auto playoff generation failed: {$e->getMessage()}";
+                                $errors[] = "The result is saved, but the playoffs couldn't be created automatically. Create them from the playoff tab.";
                                 Log::warning('PostMatchProcessor: Auto playoff generation failed', [
                                     'session_id' => $sessionFresh->id,
                                     'error' => $e->getMessage(),
@@ -218,7 +230,7 @@ class PostMatchProcessor
                 }
 
                 // Step 7: Auto-plan next matches for every free court when still in qualifying
-                if (! $transitionedToPlayoffs) {
+                if (! $transitionedToPlayoffs && $planNext) {
                     [$nextGenerated, $planningError] = $this->planNextMatches($match);
                 } else {
                     $nextGenerated = 0;
@@ -240,6 +252,12 @@ class PostMatchProcessor
                 errors: array_values(array_unique([...$result->errors, ...$errors])),
             );
 
+            // A repeat may finish an advancement that failed the first time, but
+            // the result was already announced.
+            if ($isRepeat) {
+                return $result;
+            }
+
             // Steps 8-10: Dispatched after commit (non-blocking)
             MatchCompleted::dispatch(
                 $match->open_play_session_id,
@@ -252,7 +270,8 @@ class PostMatchProcessor
                 CourtStatusChanged::dispatch(
                     $match->open_play_session_id,
                     $match->court_id ?? 0,
-                    'available',
+                    // A court the host stopped during the match is held now, not free.
+                    $match->session->courtAllocations()->where('court_id', $match->court_id)->first()?->status->value ?? 'available',
                     $match->id,
                 );
             }
@@ -267,12 +286,50 @@ class PostMatchProcessor
             }
 
             // Step 10: Queue DUPR submission if eligible
-            if (config('dupr.enabled', false)) {
+            if (DuprService::isAvailable()) {
                 SubmitDuprMatch::dispatch($match->id);
             }
         }
 
         return $result;
+    }
+
+    /**
+     * Take one skill group on to its playoffs once its own games are done.
+     *
+     * @param  list<string>  $errors
+     */
+    private function finishGroupQualifying(OpenPlayMatch $match, int $actorId, array &$errors): void
+    {
+        $group = $match->open_play_group_id === null ? null : OpenPlayGroup::query()->find($match->open_play_group_id);
+        $session = $match->session?->fresh();
+
+        if ($group === null || $session === null || $group->competitionStage() !== CompetitionStage::Qualifying) {
+            return;
+        }
+
+        $status = $this->qualificationService()->qualifyingStatus($session, $group);
+
+        if (! $status['playoffs_enabled'] || ! $status['is_qualifying_complete']) {
+            return;
+        }
+
+        if ($session->automationMode() !== AutomationMode::FullAuto || empty($group->playoff_config['auto_generate'])) {
+            $group->update(['competition_stage' => CompetitionStage::PlayoffPending->value]);
+
+            return;
+        }
+
+        try {
+            $this->playoffBracketEngine()->generateBracket($session, $actorId, group: $group);
+        } catch (\Throwable $e) {
+            $errors[] = "The result is saved, but the {$group->name} playoffs couldn't be created automatically. Create them from the playoff tab.";
+            Log::warning('PostMatchProcessor: Auto group playoff generation failed', [
+                'session_id' => $session->id,
+                'group_id' => $group->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     /**
@@ -297,7 +354,7 @@ class PostMatchProcessor
                 'error' => $e->getMessage(),
             ]);
 
-            return [0, "Next match generation failed: {$e->getMessage()}"];
+            return [0, "The result is saved, but the next match couldn't be planned. Add it from Up Next."];
         }
     }
 

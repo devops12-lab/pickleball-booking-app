@@ -6,6 +6,7 @@ use App\Enums\AutomationMode;
 use App\Enums\MatchLifecycleStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
 use App\Services\OpenPlay\AutomationLogger;
@@ -19,6 +20,7 @@ use App\Support\Compat\QueueView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\Rule;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -159,7 +161,7 @@ class OpenPlayPlayoffController extends Controller
         Gate::authorize('manage', $session);
 
         if ((int) $match->open_play_session_id !== (int) $session->id) {
-            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+            return $this->errorResponse("That match isn't part of this session. Refresh and try again.", code: Response::HTTP_NOT_FOUND);
         }
 
         $validated = $request->validate([
@@ -182,7 +184,7 @@ class OpenPlayPlayoffController extends Controller
                 message: 'Recommendation approved and players called.',
             );
         } catch (RuntimeException $e) {
-            return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -197,7 +199,7 @@ class OpenPlayPlayoffController extends Controller
         Gate::authorize('manage', $session);
 
         if ((int) $match->open_play_session_id !== (int) $session->id) {
-            return $this->errorResponse('Match does not belong to this session.', code: Response::HTTP_NOT_FOUND);
+            return $this->errorResponse("That match isn't part of this session. Refresh and try again.", code: Response::HTTP_NOT_FOUND);
         }
 
         try {
@@ -211,7 +213,7 @@ class OpenPlayPlayoffController extends Controller
 
             return $this->successResponse(message: 'Recommendation dismissed.');
         } catch (RuntimeException $e) {
-            return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -220,11 +222,13 @@ class OpenPlayPlayoffController extends Controller
      */
     public function qualifyingStatus(Request $request, OpenPlaySession $session): JsonResponse
     {
-        Gate::authorize('view', $session);
+        Gate::authorize('viewPlayers', $session);
+
+        $group = $this->group($request, $session);
 
         return $this->successResponse(data: [
-            'status' => $this->qualificationService->qualifyingStatus($session),
-            'standings' => $this->qualificationService->standings($session)->values()->all(),
+            'status' => $this->qualificationService->qualifyingStatus($session, $group),
+            'standings' => $this->qualificationService->standings($session, $group)->values()->all(),
         ]);
     }
 
@@ -246,6 +250,7 @@ class OpenPlayPlayoffController extends Controller
                 $request->user()->id,
                 isset($validated['qualify_count']) ? (int) $validated['qualify_count'] : null,
                 (bool) ($validated['force'] ?? false),
+                $this->group($request, $session),
             );
 
             return $this->successResponse(
@@ -260,7 +265,7 @@ class OpenPlayPlayoffController extends Controller
                 code: Response::HTTP_CREATED,
             );
         } catch (RuntimeException $e) {
-            return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -282,6 +287,7 @@ class OpenPlayPlayoffController extends Controller
                 $validated['pairing_strategy'] ?? null,
                 $request->user()->id,
                 isset($validated['qualify_count']) ? (int) $validated['qualify_count'] : null,
+                $this->group($request, $session),
             );
 
             return $this->successResponse(
@@ -301,7 +307,7 @@ class OpenPlayPlayoffController extends Controller
                 code: Response::HTTP_CREATED,
             );
         } catch (RuntimeException $e) {
-            return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -317,21 +323,24 @@ class OpenPlayPlayoffController extends Controller
             'pairing_strategy' => ['nullable', 'string', 'in:balanced_seed,ranked,random,skill_balanced'],
         ]);
 
+        $group = $this->group($request, $session);
+
         try {
             $this->playoffBracketEngine->generateBracket(
                 $session,
                 $request->user()->id,
                 isset($validated['qualify_count']) ? (int) $validated['qualify_count'] : null,
                 $validated['pairing_strategy'] ?? null,
+                $group,
             );
 
             return $this->successResponse(
-                data: $this->playoffBracketEngine->bracketPayload($session->fresh()),
+                data: $this->playoffBracketEngine->bracketPayload($session->fresh(), $group?->fresh()),
                 message: 'Playoff bracket generated.',
                 code: Response::HTTP_CREATED,
             );
         } catch (RuntimeException $e) {
-            return $this->errorResponse($e->getMessage(), code: Response::HTTP_UNPROCESSABLE_ENTITY);
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
         }
     }
 
@@ -340,11 +349,25 @@ class OpenPlayPlayoffController extends Controller
      */
     public function bracket(Request $request, OpenPlaySession $session): JsonResponse
     {
-        Gate::authorize('view', $session);
+        Gate::authorize('viewPlayers', $session);
 
         return $this->successResponse(
-            data: $this->playoffBracketEngine->bracketPayload($session),
+            data: $this->playoffBracketEngine->bracketPayload($session, $this->group($request, $session)),
         );
+    }
+
+    /** The skill group a request is about, or null for the whole session. */
+    private function group(Request $request, OpenPlaySession $session): ?OpenPlayGroup
+    {
+        $request->validate(['group_id' => [
+            'nullable',
+            'integer',
+            Rule::exists('open_play_groups', 'id')->where('open_play_session_id', $session->id),
+        ]], ['group_id.*' => 'Choose a group in this session.']);
+
+        return $request->filled('group_id')
+            ? OpenPlayGroup::query()->with('courts')->findOrFail($request->integer('group_id'))
+            : null;
     }
 
     /**

@@ -128,7 +128,9 @@ test('registration skips the email code when the Super Admin turns verification 
     $user = User::where('email', 'chat-skip@courtflex.test')->firstOrFail();
 
     expect($user->email_verified_at)->not->toBeNull();
-    Mail::assertNothingSent();
+    // No code to type in, only the welcome email.
+    Mail::assertNotSent(CourtFlexMail::class, fn (CourtFlexMail $mail): bool => str_contains($mail->subjectLine, 'code'));
+    Mail::assertSent(CourtFlexMail::class, fn (CourtFlexMail $mail): bool => $mail->subjectLine === 'Welcome to CourtFlex');
     test()->assertGuest('web');
 });
 

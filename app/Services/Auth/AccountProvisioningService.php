@@ -173,7 +173,7 @@ class AccountProvisioningService
                 ->first();
 
             if (! $invitation) {
-                throw new InvalidArgumentException('Invalid or expired staff invitation token.');
+                throw new InvalidArgumentException('This invitation link is no longer valid. Ask the venue to send a new one.');
             }
 
             $user = User::where('email', $invitation->email)->first();
@@ -227,7 +227,7 @@ class AccountProvisioningService
                 ->first();
 
             if (! $invitation) {
-                throw new InvalidArgumentException('Invalid or expired organizer invitation token.');
+                throw new InvalidArgumentException('This invitation link is no longer valid. Ask for a new one.');
             }
 
             $membership = ClubMember::updateOrCreate(

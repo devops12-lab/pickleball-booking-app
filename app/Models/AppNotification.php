@@ -26,6 +26,8 @@ class AppNotification extends Model
         'title',
         'body',
         'link',
+        'dedupe_key',
+        'about',
         'read_at',
         'created_at',
         'updated_at',
@@ -35,6 +37,7 @@ class AppNotification extends Model
     {
         return [
             'read_at' => 'datetime',
+            'about' => 'array',
             'created_at' => 'datetime',
             'updated_at' => 'datetime',
         ];

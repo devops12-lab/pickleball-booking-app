@@ -122,21 +122,19 @@ it('bootstraps organizer-hosted sessions and applies Organizer Run Console mutat
     expect($bootSessionIds)->toContain((string) $session->id);
     expect($bootMatchIds)->toContain((string) $match->id);
 
-    // 2. Organizer pushes check-in + rest + match score + session start
+    // 2. Organizer pushes session start + match score + check-in + rest
     $push = $this->actingAs($organizer, 'sanctum')->postJson('/api/v1/sync/push', [
         'device_id' => 'org-tablet-1',
         'operations' => [
             [
-                'id' => 'org-op-1',
-                'idempotency_key' => 'org-idem-1',
-                'entity_type' => 'open_play_participant',
-                'entity_id' => (string) $participant->id,
+                'id' => 'org-op-3',
+                'idempotency_key' => 'org-idem-3',
+                'entity_type' => 'open_play_session',
+                'entity_id' => (string) $session->id,
                 'operation' => 'UPDATE',
                 'base_version' => 1,
                 'payload' => [
-                    'session_id' => (string) $session->id,
-                    'check_in_status' => 'checked_in',
-                    'queue_state' => 'resting',
+                    'status' => 'in_progress',
                 ],
             ],
             [
@@ -154,14 +152,16 @@ it('bootstraps organizer-hosted sessions and applies Organizer Run Console mutat
                 ],
             ],
             [
-                'id' => 'org-op-3',
-                'idempotency_key' => 'org-idem-3',
-                'entity_type' => 'open_play_session',
-                'entity_id' => (string) $session->id,
+                'id' => 'org-op-1',
+                'idempotency_key' => 'org-idem-1',
+                'entity_type' => 'open_play_participant',
+                'entity_id' => (string) $participant->id,
                 'operation' => 'UPDATE',
                 'base_version' => 1,
                 'payload' => [
-                    'status' => 'in_progress',
+                    'session_id' => (string) $session->id,
+                    'check_in_status' => 'checked_in',
+                    'queue_state' => 'resting',
                 ],
             ],
         ],

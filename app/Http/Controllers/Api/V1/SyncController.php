@@ -10,11 +10,13 @@ use App\Http\Requests\Sync\SyncResolveConflictRequest;
 use App\Http\Requests\Sync\SyncRetryRequest;
 use App\Http\Requests\Sync\SyncUploadRequest;
 use App\Http\Traits\ApiResponse;
+use App\Models\OpenPlaySession;
 use App\Models\SyncCheckpoint;
 use App\Models\SyncConflict;
 use App\Models\SyncDevice;
 use App\Models\SyncOperation;
 use App\Models\SyncUpload;
+use App\Models\Tournament;
 use App\Services\Sync\SyncBootstrapService;
 use App\Services\Sync\SyncChangeTracker;
 use App\Services\Sync\SyncConflictService;
@@ -49,10 +51,23 @@ class SyncController extends Controller
             ? SyncCheckpoint::query()->where('user_id', $user->id)->where('device_id', $deviceId)->first()
             : null;
 
-        $openConflicts = SyncConflict::query()
-            ->where('user_id', $user->id)
-            ->where('status', SyncConflict::STATUS_OPEN)
-            ->count();
+        // The device says how much it holds unsent, so the sync health screen can show it.
+        if ($deviceId !== '' && mb_strlen($deviceId) <= 64 && $request->has('pending')) {
+            $count = fn (string $key): int => max(0, min(100000, (int) $request->query($key, 0)));
+            SyncDevice::query()->updateOrCreate(
+                ['user_id' => $user->id, 'device_id' => $deviceId],
+                [
+                    'last_seen_at' => now(),
+                    'pending_count' => $count('pending'),
+                    'failed_count' => $count('failed'),
+                    'conflict_count' => $count('conflicts'),
+                    'queue_reported_at' => now(),
+                ],
+            );
+        }
+
+        // Every open conflict this person can review: their own, their venues' and their events'.
+        $openConflicts = $this->conflictService->listForUser($user, SyncConflict::STATUS_OPEN)->count();
 
         return $this->successResponse([
             'available' => true,
@@ -88,11 +103,37 @@ class SyncController extends Controller
             return $this->errorResponse('A device_id query parameter is required.', ['device_id' => ['The device_id field is required.']], 422);
         }
 
+        // "Prepare for offline use": one session or tournament downloaded in full.
+        $prepare = null;
+        $prepareType = (string) $request->query('prepare_type', '');
+
+        if ($prepareType !== '') {
+            $prepareId = (string) $request->query('prepare_id', '');
+            $prepare = match ($prepareType) {
+                'open_play' => ctype_digit($prepareId) ? OpenPlaySession::query()->find($prepareId) : null,
+                'tournament' => ctype_digit($prepareId) ? Tournament::query()->find($prepareId) : null,
+                default => false,
+            };
+
+            if ($prepare === false) {
+                return $this->errorResponse('Choose an open play session or a tournament to prepare.', ['prepare_type' => ['Use open_play or tournament.']], 422);
+            }
+
+            if ($prepare === null) {
+                return $this->errorResponse("We couldn't find that event. It may have been removed.", code: 404);
+            }
+
+            if (! $this->bootstrap->canPrepare($request->user(), $prepare)) {
+                return $this->errorResponse('You can prepare an event for offline use when you run it, work at its venue, play in it or umpire it.', code: 403);
+            }
+        }
+
         $data = $this->bootstrap->build(
             user: $request->user(),
             deviceId: mb_substr($deviceId, 0, 64),
             platform: $request->query('platform') ? mb_substr((string) $request->query('platform'), 0, 40) : null,
             appVersion: $request->query('app_version') ? mb_substr((string) $request->query('app_version'), 0, 40) : null,
+            prepare: $prepare,
         );
 
         return $this->successResponse($data, 'Offline bootstrap dataset loaded.');
@@ -175,20 +216,7 @@ class SyncController extends Controller
         $conflicts = $this->conflictService->listForUser($request->user(), $status);
 
         return $this->successResponse([
-            'conflicts' => $conflicts->map(fn (SyncConflict $c): array => [
-                'id' => (string) $c->id,
-                'entity_type' => $c->entity_type,
-                'entity_id' => $c->entity_id,
-                'reason' => $c->reason,
-                'local_version' => $c->local_version,
-                'server_version' => $c->server_version,
-                'local_payload' => $c->local_payload,
-                'server_payload' => $c->server_payload,
-                'status' => $c->status,
-                'resolved_at' => $c->resolved_at?->toIso8601String(),
-                'resolution_notes' => $c->resolution_notes,
-                'created_at' => $c->created_at?->toIso8601String(),
-            ])->values()->all(),
+            'conflicts' => $conflicts->map(fn (SyncConflict $c): array => $this->conflictService->view($c))->values()->all(),
         ], 'Conflicts retrieved.');
     }
 
@@ -199,20 +227,20 @@ class SyncController extends Controller
     {
         $validated = $request->validated();
 
-        $resolved = $this->conflictService->resolve(
+        $outcome = $this->conflictService->settle(
             user: $request->user(),
             conflict: $conflict,
             resolution: (string) $validated['resolution'],
             notes: $validated['notes'] ?? null,
             mergedPayload: $validated['merged_payload'] ?? null,
         );
+        $resolved = $outcome['conflict']->load(['user:id,name', 'syncOperation', 'resolver:id,name']);
 
         return $this->successResponse([
-            'id' => (string) $resolved->id,
-            'status' => $resolved->status,
-            'resolved_at' => $resolved->resolved_at?->toIso8601String(),
-            'resolution_notes' => $resolved->resolution_notes,
-        ], 'Conflict resolved.');
+            ...$this->conflictService->view($resolved),
+            // The change and the ones that waited on it, when it was tried again.
+            'retried' => $outcome['retried'],
+        ], $outcome['retried'] === [] ? 'Conflict resolved.' : 'Tried again and saved.');
     }
 
     /**

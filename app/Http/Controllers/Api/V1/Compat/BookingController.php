@@ -11,11 +11,13 @@ use App\Models\Payment;
 use App\Models\Refund;
 use App\Models\Tenant;
 use App\Models\User;
+use App\Services\AuditLogService;
 use App\Services\BookingAvailabilityService;
 use App\Services\BookingHoldService;
 use App\Services\Mail\BookingMailService;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
+use App\Support\IdempotencyKey;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -35,6 +37,7 @@ class BookingController extends Controller
         protected BookingAvailabilityService $availabilityService,
         protected BookingHoldService $holds,
         protected BookingMailService $mail,
+        protected AuditLogService $auditLog,
     ) {}
 
     public function show(Tenant $club, Booking $booking): JsonResponse
@@ -174,18 +177,16 @@ class BookingController extends Controller
             'amount' => ['required', 'regex:/^\d+(\.\d{1,2})?$/'],
             'method' => ['required', 'in:cash,gcash_at_venue,maya_at_venue,card_at_venue,other'],
             'reference_number' => ['nullable', 'string', 'max:100'],
+            'idempotency_key' => ['nullable', 'string', 'max:64'],
         ]);
 
-        $payment = Payment::create([
-            'tenant_id' => $club->id,
-            'booking_id' => $booking->id,
-            'user_id' => $request->user()->id,
-            'amount' => $data['amount'],
-            'currency' => Contract::CURRENCY,
-            'payment_method' => Contract::backendPaymentMethod($data['method']),
-            'transaction_reference' => $data['reference_number'] ?? 'PMT-'.strtoupper(Str::random(10)),
-            'status' => 'verified',
-        ]);
+        $result = DB::transaction(fn (): Payment|JsonResponse => $this->collect($request, $club, $booking, $data));
+
+        if ($result instanceof JsonResponse) {
+            return $result;
+        }
+
+        $payment = $result;
 
         // With the last payment in, a confirmed booking is settled: tell the player.
         $this->mail->sendBookingPaid($booking);
@@ -195,6 +196,66 @@ class BookingController extends Controller
             message: 'Payment recorded.',
             code: Response::HTTP_CREATED
         );
+    }
+
+    /**
+     * The booking stays locked, so tapping twice can't record the same money twice.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    private function collect(Request $request, Tenant $club, Booking $booking, array $data): Payment|JsonResponse
+    {
+        $booking = Booking::query()->lockForUpdate()->findOrFail($booking->id);
+        $key = IdempotencyKey::from($request);
+        $repeated = $key === null ? null : $booking->payments()->where('idempotency_key', $key)->first();
+
+        if ($repeated !== null) {
+            return $repeated;
+        }
+
+        if (in_array($booking->status, ['cancelled', 'expired'], true)) {
+            return $this->errorResponse("This booking was cancelled, so it can't take a payment.", code: Response::HTTP_CONFLICT);
+        }
+
+        $paid = (float) $booking->payments()
+            ->whereIn('status', ['verified', 'paid'])
+            ->with('refunds')
+            ->get()
+            ->sum(fn (Payment $payment): float => (float) $payment->amount - (float) $payment->refunds->sum('amount'));
+        $owed = round((float) $booking->total_amount - $paid, 2);
+
+        if ($owed <= 0) {
+            return $this->errorResponse('This booking is already paid.', code: Response::HTTP_CONFLICT);
+        }
+
+        if ((float) $data['amount'] <= 0 || (float) $data['amount'] > $owed) {
+            return $this->validationError(['amount' => [(float) $data['amount'] <= 0
+                ? 'Enter the amount you collected.'
+                : 'Only ₱'.number_format($owed, 2).' is owed.']]);
+        }
+
+        $reference = trim((string) ($data['reference_number'] ?? ''));
+
+        if ($reference !== '' && Payment::query()->where('transaction_reference', $reference)->exists()) {
+            return $this->validationError(['reference_number' => ['This reference number was already used for another payment.']]);
+        }
+
+        $payment = Payment::create([
+            'tenant_id' => $club->id,
+            'booking_id' => $booking->id,
+            'user_id' => $request->user()->id,
+            'payer_id' => $booking->user_id,
+            'recorded_by' => $request->user()->id,
+            'amount' => $data['amount'],
+            'currency' => Contract::CURRENCY,
+            'payment_method' => Contract::backendPaymentMethod($data['method']),
+            'transaction_reference' => $reference !== '' ? $reference : 'PMT-'.strtoupper(Str::random(10)),
+            'status' => 'verified',
+            'idempotency_key' => $key,
+        ]);
+        $this->auditLog->log('booking.payment.recorded', $payment, (int) $club->id, $request->user(), null, $payment->only(['booking_id', 'amount', 'payment_method', 'payer_id']));
+
+        return $payment;
     }
 
     public function adjustPayment(Request $request, Tenant $club, Booking $booking, Payment $payment): JsonResponse
@@ -214,6 +275,32 @@ class BookingController extends Controller
             'reason' => ['required', 'string', 'max:300'],
         ]);
 
+        $refund = DB::transaction(fn (): Refund|JsonResponse => $this->adjust($request, $club, $payment, $data));
+
+        if ($refund instanceof JsonResponse) {
+            return $refund;
+        }
+
+        return $this->successResponse(
+            data: Contract::adjustment($refund),
+            message: 'Payment adjusted.',
+            code: Response::HTTP_CREATED,
+        );
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function adjust(Request $request, Tenant $club, Payment $payment, array $data): Refund|JsonResponse
+    {
+        $payment = Payment::query()->lockForUpdate()->findOrFail($payment->id);
+        $key = IdempotencyKey::from($request);
+        $repeated = $key === null ? null : $payment->refunds()->where('idempotency_key', $key)->first();
+
+        if ($repeated !== null) {
+            return $repeated;
+        }
+
         $held = (float) $payment->amount - (float) $payment->refunds()->sum('amount');
         $amount = (float) $data['amount'];
 
@@ -228,6 +315,7 @@ class BookingController extends Controller
         }
 
         $refund = Refund::query()->create([
+            'idempotency_key' => $key,
             'payment_id' => $payment->id,
             'processed_by' => $request->user()->id,
             'amount' => number_format($amount, 2, '.', ''),
@@ -236,11 +324,9 @@ class BookingController extends Controller
             'adjustment_type' => $data['adjustment_type'],
         ]);
 
-        return $this->successResponse(
-            data: Contract::adjustment($refund),
-            message: 'Payment adjusted.',
-            code: Response::HTTP_CREATED,
-        );
+        $this->auditLog->log('booking.payment.adjusted', $refund, (int) $club->id, $request->user(), null, $refund->only(['payment_id', 'amount', 'adjustment_type', 'reason']));
+
+        return $refund;
     }
 
     /**
@@ -307,7 +393,14 @@ class BookingController extends Controller
         $rejection = null;
 
         if ($action === 'approve') {
-            DB::transaction(function () use ($receipt, $booking, $club, $request): void {
+            $wasReviewed = DB::transaction(function () use ($receipt, $booking, $club, $request): bool {
+                // Locked, so two staff members can't approve the same receipt twice.
+                $booking = Booking::query()->lockForUpdate()->findOrFail($booking->id);
+
+                if ($receipt->fresh()?->status !== 'in_review') {
+                    return true;
+                }
+
                 $receipt->update([
                     'status' => 'approved',
                     'reviewed_by' => $request->user()->id,
@@ -323,10 +416,12 @@ class BookingController extends Controller
                     $reference = $receipt->reference_number;
                     $taken = Payment::where('transaction_reference', $reference)->exists();
 
-                    Payment::create([
+                    $payment = Payment::create([
                         'tenant_id' => $club->id,
                         'booking_id' => $booking->id,
                         'user_id' => $request->user()->id,
+                        'payer_id' => $booking->user_id,
+                        'recorded_by' => $request->user()->id,
                         'amount' => number_format($due, 2, '.', ''),
                         'currency' => Contract::CURRENCY,
                         'payment_method' => $booking->payment_method === 'maya' ? 'maya' : 'gcash',
@@ -335,12 +430,19 @@ class BookingController extends Controller
                             : $reference,
                         'status' => 'verified',
                     ]);
+                    $this->auditLog->log('booking.receipt.approved', $payment, (int) $club->id, $request->user(), null, $payment->only(['booking_id', 'amount', 'payment_method', 'transaction_reference']));
                 }
 
                 if ($booking->status === 'pending') {
                     $booking->update(['status' => 'confirmed']);
                 }
+
+                return false;
             });
+
+            if ($wasReviewed) {
+                return $this->errorResponse('There is no receipt waiting to be checked.', code: Response::HTTP_UNPROCESSABLE_ENTITY);
+            }
         } else {
             $data = $request->validate([
                 'reason' => ['required', 'string', 'max:255'],

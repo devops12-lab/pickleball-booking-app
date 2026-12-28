@@ -2,8 +2,8 @@
 
 namespace App\Events\OpenPlay;
 
-use Illuminate\Broadcasting\Channel;
 use Illuminate\Broadcasting\InteractsWithSockets;
+use Illuminate\Broadcasting\PrivateChannel;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcast;
 use Illuminate\Foundation\Events\Dispatchable;
 use Illuminate\Queue\SerializesModels;
@@ -20,12 +20,12 @@ class CourtStatusChanged implements ShouldBroadcast
     ) {}
 
     /**
-     * @return list<Channel>
+     * @return list<PrivateChannel>
      */
     public function broadcastOn(): array
     {
         return [
-            new Channel("open-play.{$this->sessionId}"),
+            new PrivateChannel("open-play.{$this->sessionId}"),
         ];
     }
 

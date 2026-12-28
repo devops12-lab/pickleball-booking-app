@@ -162,12 +162,16 @@ class AdminView
         $user->loadMissing(['tenantUsers.role', 'tenantUsers.tenant', 'clubMemberships.club', 'playerProfile', 'suspensions']);
 
         $roles = [];
+        // Same rule as User::hasRole(), read from the memberships already loaded.
+        $holds = fn (string $name): bool => $user->isActive() && $user->tenantUsers
+            ->contains(fn ($row): bool => $row->status === 'active' && $row->role?->name === $name);
+        $isPlatformStaff = $holds('admin') || $holds('sysadmin');
 
-        if ($user->isAdmin()) {
+        if ($holds('admin')) {
             $roles[] = 'admin';
         }
 
-        if ($user->isSysadmin()) {
+        if ($holds('sysadmin')) {
             $roles[] = 'sysadmin';
         }
 
@@ -210,9 +214,9 @@ class AdminView
             'name' => (string) $user->name,
             'email' => (string) $user->email,
             'phone' => $user->phone,
-            'gender' => ($user->isAdmin() || $user->isSysadmin()) ? null : $user->gender,
+            'gender' => $isPlatformStaff ? null : $user->gender,
             'avatar_url' => Contract::avatarUrl($user->avatar),
-            'avatar_style' => Contract::avatarStyle($user),
+            'avatar_style' => $isPlatformStaff ? null : Contract::normalizeGender($user->gender),
             'avatar_frame' => $user->playerProfile?->avatar_frame,
             'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
             'roles' => $roles,

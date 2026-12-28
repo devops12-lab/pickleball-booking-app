@@ -108,7 +108,8 @@ class GeoLocation extends Model
         $allNodes = clone $barangays;
         for ($level = 0; $level < 4 && $ancestorIds !== []; $level++) {
             $batch = self::query()->whereIn('id', array_unique($ancestorIds))->get()->keyBy('id');
-            $allNodes = $allNodes->merge($batch);
+            // replace(), not merge(): merge renumbers numeric keys such as PSGC codes.
+            $allNodes = $allNodes->replace($batch);
 
             $ancestorIds = [];
             foreach ($batch as $node) {

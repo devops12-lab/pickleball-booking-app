@@ -4,8 +4,11 @@ namespace App\Services\OpenPlay;
 
 use App\Enums\SessionStatus;
 use App\Events\OpenPlay\SessionStateChanged;
+use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
+use App\Support\OpenPlay\ResultConflictException;
 use App\Support\OpenPlay\RetriesTransactions;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
 
@@ -22,7 +25,13 @@ class SessionManager
     public function __construct(
         private readonly CourtAllocator $courtAllocator,
         private readonly QueueManager $queueManager,
+        private readonly ?MatchLifecycleManager $matchLifecycleManager = null,
     ) {}
+
+    private function matchLifecycleManager(): MatchLifecycleManager
+    {
+        return $this->matchLifecycleManager ?? app(MatchLifecycleManager::class);
+    }
 
     /**
      * Start a session: transitions to InProgress and initializes court allocations.
@@ -73,12 +82,25 @@ class SessionManager
     }
 
     /**
-     * Mark the session as fully completed.
+     * Mark the session as fully completed. Matches that never started are
+     * cancelled and their courts are freed.
+     *
+     * @throws ResultConflictException When a match still needs a result.
      */
     public function complete(OpenPlaySession $session, int $actorId): void
     {
         $this->transaction(function () use ($session, $actorId): void {
             $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+            $unfinished = $this->openMatches($locked);
+            $playing = $unfinished->reject(fn (OpenPlayMatch $match): bool => $match->status->isPreStart())->count();
+
+            if ($playing > 0) {
+                throw new ResultConflictException($playing === 1
+                    ? '1 match is still being played or waiting for its result. Record its result before you end the session.'
+                    : "{$playing} matches are still being played or waiting for their results. Record the results before you end the session.");
+            }
+
+            $this->closeMatches($unfinished, 'The session ended', $actorId);
 
             // If currently InProgress/Paused, go through Completing first
             if ($locked->status === SessionStatus::InProgress || $locked->status === SessionStatus::Paused) {
@@ -92,12 +114,41 @@ class SessionManager
     }
 
     /**
-     * Cancel a session.
+     * Cancel a session. Its unfinished matches are cancelled with it and
+     * every court is freed.
      */
     public function cancel(OpenPlaySession $session, int $actorId, ?string $reason = null): void
     {
-        $session->transitionTo(SessionStatus::Cancelled, $actorId, $reason);
+        $this->transaction(function () use ($session, $actorId, $reason): void {
+            OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+
+            $this->closeMatches($this->openMatches($session), $reason ?? 'The session was cancelled', $actorId);
+            $session->transitionTo(SessionStatus::Cancelled, $actorId, $reason);
+        });
+
         $this->broadcastStateChange($session, $actorId);
+    }
+
+    /**
+     * @return Collection<int, OpenPlayMatch>
+     */
+    private function openMatches(OpenPlaySession $session): Collection
+    {
+        return $session->matches()
+            ->get()
+            // Closing each match needs its session; hand over the one already loaded.
+            ->each(fn (OpenPlayMatch $match) => $match->setRelation('session', $session))
+            ->reject(fn (OpenPlayMatch $match): bool => $match->status->isTerminal());
+    }
+
+    /**
+     * @param  Collection<int, OpenPlayMatch>  $matches
+     */
+    private function closeMatches(Collection $matches, string $reason, int $actorId): void
+    {
+        foreach ($matches as $match) {
+            $this->matchLifecycleManager()->voidMatch($match, $reason, $actorId, isSessionClosing: true);
+        }
     }
 
     /**
@@ -109,7 +160,7 @@ class SessionManager
             $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
 
             if ($locked->status !== SessionStatus::Draft) {
-                throw new RuntimeException('Only draft sessions can be published.');
+                throw new RuntimeException('This session is already published.');
             }
 
             $locked->transitionTo(SessionStatus::Published, $actorId);
@@ -174,7 +225,7 @@ class SessionManager
             ],
             SessionStatus::Ready => [],
             default => throw new RuntimeException(
-                "Cannot start session from {$session->status->label()} state."
+                "This session can't be started right now (status: {$session->status->label()})."
             ),
         };
 

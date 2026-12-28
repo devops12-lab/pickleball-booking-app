@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Support\FeeRecipient;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -13,14 +14,30 @@ class OpenPlayFeePayment extends Model
         'open_play_participant_id',
         'kind',
         'payer_id',
+        'beneficiary_type',
+        'beneficiary_id',
         'amount',
+        'currency',
         'method',
         'status',
         'reference_number',
         'receipt_url',
+        'receipt_path',
+        'rejection_reason',
         'received_by',
         'received_at',
+        'idempotency_key',
     ];
+
+    protected static function booted(): void
+    {
+        // Every payment keeps the host it was paid to, even if the session changes.
+        static::creating(function (self $payment): void {
+            if ($payment->beneficiary_type === null && $payment->session !== null) {
+                $payment->fill(FeeRecipient::forSession($payment->session, (string) $payment->kind));
+            }
+        });
+    }
 
     protected function casts(): array
     {

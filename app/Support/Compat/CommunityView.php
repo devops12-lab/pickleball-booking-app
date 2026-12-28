@@ -267,6 +267,7 @@ class CommunityView
     private static function sessionCounts(Builder $query): array
     {
         $active = (clone $query)
+            ->where('access', 'public')
             ->whereIn('status', self::ACTIVE_SESSION_STATUSES)
             ->where('ends_at', '>', now());
 

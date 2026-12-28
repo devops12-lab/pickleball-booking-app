@@ -3,6 +3,7 @@
 namespace App\Services\OpenPlay\Strategies;
 
 use App\Contracts\OpenPlay\MatchmakingStrategy;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlaySession;
 use App\Support\OpenPlay\Matchup;
 use Illuminate\Support\Collection;
@@ -19,6 +20,7 @@ class RandomStrategy implements MatchmakingStrategy
         OpenPlaySession $session,
         Collection $rankedQueue,
         int $availableCourts,
+        ?OpenPlayGroup $group = null,
     ): Collection {
         $matchups = collect();
         $playMode = $session->play_mode ?? 'doubles';

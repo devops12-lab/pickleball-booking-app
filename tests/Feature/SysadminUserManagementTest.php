@@ -226,7 +226,7 @@ describe('user deletion', function (): void {
         $player->refresh();
 
         expect($player->account_status)->toBe('deleted')
-            ->and($player->name)->toBe('Deleted account')
+            ->and($player->getRawOriginal('name'))->toBe('Deleted account')
             ->and($player->email)->toContain('courtflex.invalid');
     });
 

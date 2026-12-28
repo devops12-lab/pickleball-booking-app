@@ -3,22 +3,43 @@
 namespace App\Support\Compat;
 
 use App\Models\Club;
+use App\Models\ClubMembershipPayment;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayFeeRefund;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayQueueGame;
 use App\Models\OpenPlaySession;
 use App\Models\Tournament;
+use App\Models\TournamentFeePayment;
 use Illuminate\Support\Facades\DB;
 
 /**
  * Deleting a community club must not leave orphaned events behind. Open-play
  * sessions and tournaments point at their host with a plain `organizer_id` /
  * `host_id` (no foreign key), so they are removed here first; the club's own
- * members, plans and dues follow through the database's cascades.
+ * members and plans follow through the database's cascades.
+ *
+ * A club that ever took money stays: deleting it would erase who paid what.
  */
 class CommunityRemoval
 {
+    /**
+     * Why the club can't be deleted, or null when it can.
+     */
+    public static function refusal(Club $club): ?string
+    {
+        $hasPayments = ClubMembershipPayment::query()->where('club_id', $club->id)->exists()
+            || OpenPlayFeePayment::query()->where('beneficiary_type', 'community')->where('beneficiary_id', $club->id)->exists()
+            || OpenPlayFeePayment::query()->whereHas('session', fn ($query) => $query
+                ->where('organizer_type', 'community')
+                ->where('organizer_id', $club->id))->exists()
+            || TournamentFeePayment::query()->where('beneficiary_type', 'community')->where('beneficiary_id', $club->id)->exists();
+
+        return $hasPayments
+            ? "This club has payments on record, so it can't be deleted. Its payment history has to stay."
+            : null;
+    }
+
     /**
      * @return array{sessions: int, tournaments: int}
      */

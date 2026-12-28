@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\V1\Public\CourtController;
 use App\Http\Controllers\Api\V1\Public\CourtFrontController;
 use App\Http\Controllers\Api\V1\Public\FacilityController;
 use App\Http\Controllers\Api\V1\Public\GuestBookingController;
+use App\Http\Controllers\Api\V1\Public\LegalController;
 use App\Http\Controllers\Api\V1\Public\OpenPlayController;
 use App\Http\Controllers\Api\V1\Public\RankingController;
 use App\Http\Controllers\Api\V1\Public\TournamentController;
@@ -38,6 +39,11 @@ Route::middleware('throttle:public-api')->group(function (): void {
     Route::get('/tournaments/{tournament}/results', [TournamentController::class, 'results'])->name('tournaments.results');
 
     Route::get('/rankings', [RankingController::class, 'index'])->name('rankings.index');
+
+    // Published legal documents (privacy policy, terms) for the public pages.
+    Route::get('/legal/{type}', [LegalController::class, 'show'])
+        ->where('type', 'privacy_policy|terms_and_conditions')
+        ->name('legal.show');
 
     // Public guest bookings (unauthenticated)
     Route::prefix('guest-bookings')->name('guest_bookings.')->group(function (): void {

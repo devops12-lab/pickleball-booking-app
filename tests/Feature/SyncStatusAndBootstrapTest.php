@@ -1,6 +1,7 @@
 <?php
 
 use App\Models\Booking;
+use App\Models\Club;
 use App\Models\Court;
 use App\Models\Facility;
 use App\Models\Role;
@@ -162,4 +163,17 @@ it('returns sync status metadata and role-scoped bootstrap without cross-club le
     // Verify Club Beta booking was NOT leaked to Owner Alpha
     $refs = collect($bootstrap->json('data.datasets.bookings'))->pluck('booking_reference')->all();
     expect($refs)->not->toContain('CF-BETA99');
+});
+
+test('bootstrap gives a player the club they started and leaves out clubs they have no part in', function (): void {
+    $creator = User::factory()->create(['account_status' => 'active']);
+    $club = Club::factory()->create(['creator_id' => $creator->id, 'status' => 'active', 'max_members' => 50]);
+    Club::factory()->create(['creator_id' => User::factory(), 'status' => 'active', 'max_members' => 50]);
+
+    $this->actingAs($creator, 'sanctum')
+        ->getJson('/api/v1/sync/bootstrap?device_id=player-phone-1&platform=web')
+        ->assertOk()
+        ->assertJsonCount(1, 'data.datasets.community_clubs')
+        ->assertJsonPath('data.datasets.community_clubs.0.id', (string) $club->id)
+        ->assertJsonPath('data.datasets.community_clubs.0.created_by', (string) $creator->id);
 });

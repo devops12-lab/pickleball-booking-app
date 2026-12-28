@@ -48,15 +48,15 @@ class SessionFeasibilityValidator
         $maxQualGames = isset($config['max_qualifying_games']) ? (int) $config['max_qualifying_games'] : null;
 
         if ($maxParticipants < $playersPerMatch) {
-            $errors[] = "Maximum participants ({$maxParticipants}) must be at least {$playersPerMatch} for {$playMode}.";
+            $errors[] = "Allow at least {$playersPerMatch} players for {$playMode}.";
         }
 
         if ($minParticipants > $maxParticipants && $maxParticipants > 0) {
-            $errors[] = "Minimum participants ({$minParticipants}) cannot exceed maximum participants ({$maxParticipants}).";
+            $errors[] = "The fewest players ({$minParticipants}) can't be more than the most players ({$maxParticipants}).";
         }
 
         if ($minQualGames !== null && $maxQualGames !== null && $minQualGames > $maxQualGames) {
-            $errors[] = "Minimum qualifying games ({$minQualGames}) cannot exceed maximum qualifying games ({$maxQualGames}).";
+            $errors[] = "The fewest qualifying games ({$minQualGames}) can't be more than the most ({$maxQualGames}).";
         }
 
         $estimatedQualMatches = null;
@@ -79,15 +79,15 @@ class SessionFeasibilityValidator
             $thirdPlace = (bool) ($playoff['third_place_match'] ?? false);
 
             if ($qualifyCount < $playersPerMatch) {
-                $errors[] = "Playoff qualification count ({$qualifyCount}) must be at least {$playersPerMatch} for {$playMode}.";
+                $errors[] = "Send at least {$playersPerMatch} players to the playoffs for {$playMode}.";
             }
 
             if ($maxParticipants > 0 && $qualifyCount > $maxParticipants) {
-                $errors[] = "Playoff qualification count ({$qualifyCount}) cannot exceed maximum participants ({$maxParticipants}).";
+                $errors[] = "You can't send {$qualifyCount} players to the playoffs when the session holds {$maxParticipants}.";
             }
 
             if ($playMode === 'doubles' && $qualifyCount % 2 !== 0) {
-                $errors[] = "Doubles playoff qualification count ({$qualifyCount}) must be an even number so complete teams can be formed.";
+                $errors[] = 'Send an even number of players to doubles playoffs, so everyone has a partner.';
             }
 
             $teamCount = intdiv($qualifyCount, $teamSize);
@@ -111,7 +111,7 @@ class SessionFeasibilityValidator
             $estimatedTotalMinutes = $waves * $avgMatchMinutes;
 
             if ($durationMinutes !== null && $durationMinutes > 0 && $estimatedTotalMinutes > (int) ($durationMinutes * 1.15)) {
-                $warnings[] = "Estimated play time (~{$estimatedTotalMinutes} min across {$courtCount} court(s)) exceeds the scheduled {$durationMinutes}-minute session window.";
+                $warnings[] = "These games need about {$estimatedTotalMinutes} minutes on {$courtCount} court(s), but the session is {$durationMinutes} minutes long.";
             }
         }
 

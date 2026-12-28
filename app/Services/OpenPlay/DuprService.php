@@ -10,21 +10,31 @@ use Illuminate\Support\Facades\Log;
 /**
  * Handles DUPR (Dynamic Universal Pickleball Rating) eligibility checks
  * and match result submissions.
+ *
+ * Off until DUPR gives CourtFlex official API access. The request format below has not been
+ * checked against DUPR's own documentation, so check it before turning this on.
  */
 class DuprService
 {
+    /** Whether results can be sent to DUPR at all. */
+    public static function isAvailable(): bool
+    {
+        return (bool) config('dupr.enabled', false) && filled(config('dupr.api_key')) && filled(config('dupr.api_url'));
+    }
+
     /**
      * Check if a match is eligible for DUPR submission.
      */
     public function isEligible(OpenPlayMatch $match): bool
     {
-        if (! config('dupr.enabled', false)) {
+        if (! self::isAvailable()) {
             return false;
         }
 
         $session = $match->session;
 
-        if (! $session->dupr_enabled) {
+        // Casual sessions never go to DUPR, whatever was chosen for them.
+        if (! $session->dupr_enabled || ! $session->is_ranked) {
             return false;
         }
 
@@ -39,12 +49,16 @@ class DuprService
             return false;
         }
 
-        // All players must have DUPR IDs
-        $allIds = array_merge($match->team_a ?? [], $match->team_b ?? []);
+        // Every player must still be known and have a DUPR ID
+        $allIds = array_unique(array_map('intval', [...($match->team_a ?? []), ...($match->team_b ?? [])]));
         $participants = $session->participants()
             ->whereIn('id', $allIds)
             ->with('user.playerProfile')
             ->get();
+
+        if ($allIds === [] || $participants->count() !== count($allIds)) {
+            return false;
+        }
 
         foreach ($participants as $participant) {
             $duprId = $participant->user?->playerProfile?->dupr_id;
@@ -53,7 +67,7 @@ class DuprService
             }
         }
 
-        // Must not be already submitted
+        // Must not be already submitted, or possibly submitted
         return ! OpenPlayDuprSubmission::query()
             ->where('open_play_match_id', $match->id)
             ->whereNotIn('status', ['failed'])
@@ -101,11 +115,8 @@ class DuprService
      */
     public function submit(OpenPlayMatch $match): OpenPlayDuprSubmission
     {
-        $apiKey = config('dupr.api_key');
-        $apiUrl = config('dupr.api_url');
-
-        if (empty($apiKey) || empty($apiUrl)) {
-            throw new \RuntimeException('DUPR integration is not configured. Set DUPR_API_KEY and DUPR_API_URL.');
+        if (! self::isAvailable()) {
+            throw new \RuntimeException("DUPR isn't connected yet. Contact CourtFlex support.");
         }
 
         $submission = OpenPlayDuprSubmission::query()->updateOrCreate(
@@ -122,24 +133,25 @@ class DuprService
             $submission->attempts = $submission->attempts + 1;
             $submission->save();
 
-            $response = Http::withToken($apiKey)
+            $response = Http::withToken((string) config('dupr.api_key'))
                 ->timeout(30)
-                ->post($apiUrl.'/matches', $submission->payload);
+                ->post(config('dupr.api_url').'/matches', $submission->payload);
 
-            if ($response->successful()) {
-                $body = $response->json();
+            $duprMatchId = $response->successful() ? $response->json('match_id') : null;
+
+            if (filled($duprMatchId)) {
                 $submission->status = 'submitted';
-                $submission->dupr_match_id = $body['match_id'] ?? null;
-                $submission->response = $body;
+                $submission->dupr_match_id = (string) $duprMatchId;
+                $submission->response = $response->json();
                 $submission->submitted_at = now();
             } else {
-                $submission->status = 'failed';
-                $submission->last_error = $response->body();
-                $submission->response = $response->json();
+                // Only a clear refusal may be sent again. Anything else may have been recorded.
+                $submission->status = $response->clientError() ? 'failed' : 'unconfirmed';
+                $submission->last_error = "DUPR answered with HTTP {$response->status()} and no match ID.";
             }
         } catch (\Throwable $e) {
-            $submission->status = 'failed';
-            $submission->last_error = $e->getMessage();
+            $submission->status = 'unconfirmed';
+            $submission->last_error = 'DUPR gave no answer, so the result may or may not have been recorded.';
 
             Log::warning('DuprService: Submission failed', [
                 'match_id' => $match->id,

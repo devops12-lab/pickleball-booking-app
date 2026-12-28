@@ -7,8 +7,9 @@ return [
     | Trusted Reverse Proxies
     |--------------------------------------------------------------------------
     |
-    | Set TRUSTED_PROXIES=* when running behind Nginx Proxy Manager, Docker
-    | Nginx, or Cloudflare, or restrict to comma-separated proxy CIDRs.
+    | Comma-separated addresses or ranges of every proxy in front of the app.
+    | With "*" only the last proxy is trusted, so behind two or more every
+    | visitor looks like the same address and shares one rate limit.
     |
     */
 

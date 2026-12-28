@@ -2,7 +2,6 @@
 
 namespace App\Support\Compat;
 
-use App\Enums\MatchLifecycleStatus;
 use App\Models\Club;
 use App\Models\GameMatch;
 use App\Models\GeoLocation;
@@ -10,10 +9,11 @@ use App\Models\MatchConfirmation;
 use App\Models\MatchEvent;
 use App\Models\MatchPlayer;
 use App\Models\MatchRatingChange;
-use App\Models\OpenPlayMatch;
 use App\Models\PlayerStatistic;
 use App\Models\TournamentMatch;
 use App\Models\User;
+use App\Services\OpenPlay\MatchLifecycleManager;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -23,6 +23,15 @@ use Illuminate\Support\Str;
  */
 class MatchEngine
 {
+    /** Why a rating history row was written. */
+    public const REASON_RATED = 'rated';
+
+    public const REASON_QUALIFYING = 'qualifying';
+
+    public const REASON_VOIDED = 'voided';
+
+    public const REASON_CORRECTED = 'corrected';
+
     /**
      * @param  array<string, mixed>  $data
      */
@@ -60,7 +69,9 @@ class MatchEngine
     }
 
     /**
-     * @return array{target: int, win_by: int, best_of: int, scoring: string}
+     * The cap and the time limit are only there when the match has one.
+     *
+     * @return array{target: int, win_by: int, best_of: int, scoring: string, cap?: int, time_limit_minutes?: int}
      */
     public static function format(GameMatch $match): array
     {
@@ -68,13 +79,18 @@ class MatchEngine
         $target = (int) ($stored['target'] ?? 11);
         $winBy = (int) ($stored['win_by'] ?? 2);
         $bestOf = (int) ($stored['best_of'] ?? 1);
+        $target = in_array($target, [11, 15, 21], true) ? $target : 11;
+        $cap = (int) ($stored['cap'] ?? 0);
 
         return [
-            'target' => in_array($target, [11, 15, 21], true) ? $target : 11,
+            'target' => $target,
             'win_by' => in_array($winBy, [1, 2], true) ? $winBy : 2,
             'best_of' => in_array($bestOf, [1, 3], true) ? $bestOf : 1,
             'scoring' => ($stored['scoring'] ?? 'side_out') === 'rally' ? 'rally' : 'side_out',
-        ];
+        ] + array_filter([
+            'cap' => $cap >= $target ? $cap : 0,
+            'time_limit_minutes' => (int) ($stored['time_limit_minutes'] ?? 0),
+        ]);
     }
 
     /**
@@ -306,24 +322,92 @@ class MatchEngine
      */
     private static function syncOpenPlayMatch(GameMatch $match, ?int $actorId): void
     {
-        $openPlayMatch = OpenPlayMatch::query()
-            ->where('match_id', $match->id)
-            ->first();
+        app(MatchLifecycleManager::class)->syncCompletedGameMatch($match, $actorId);
+    }
 
-        if (
-            $openPlayMatch === null
-            || $openPlayMatch->status === MatchLifecycleStatus::Completed
-            || $openPlayMatch->status === MatchLifecycleStatus::AwaitingConfirmation
-        ) {
-            return;
+    /**
+     * Close a live open play match with the result its host recorded. When the
+     * scorer had submitted another winner, the players' totals move with it.
+     *
+     * In a ranked session the host's result is the confirmed one, so it is the
+     * moment the match is rated. A later change of winner corrects the rating
+     * history instead of editing it.
+     */
+    public static function applyHostResult(
+        GameMatch $match,
+        int $by,
+        int $winnerSide,
+        ?string $score,
+        bool $ranked = false,
+    ): void {
+        $rated = DB::transaction(function () use ($match, $by, $winnerSide, $score, $ranked): bool {
+            $row = GameMatch::query()
+                ->with(['players.user', 'events'])
+                ->lockForUpdate()
+                ->find($match->id);
+
+            if ($row === null || $row->status === 'voided') {
+                return false;
+            }
+
+            // Only a ranked open play result is rated here. Other rated matches
+            // are corrected through their own screens.
+            if ($row->category !== 'casual') {
+                if ($row->status === 'completed' && self::currentRatingChanges($row)->isNotEmpty()) {
+                    if ((int) $row->winner_side !== $winnerSide) {
+                        self::correctRatings($row, $winnerSide);
+                    }
+
+                    $row->score = $score ?? (string) ($row->score ?? '');
+                    $row->save();
+                }
+
+                return false;
+            }
+
+            $wasCompleted = $row->status === 'completed';
+            $previousWinner = $row->winner_side === null ? null : (int) $row->winner_side;
+
+            $row->status = 'completed';
+            $row->winner_side = $winnerSide;
+            $row->score = $score ?? (string) ($row->score ?? '');
+            $row->ended_at ??= now();
+            $row->verified_at = now();
+            $row->verified_by = $by;
+            $row->save();
+
+            if (! $wasCompleted) {
+                self::applyTotals($row);
+            } elseif ($previousWinner !== $winnerSide) {
+                self::swapTotals($row);
+            }
+
+            if (! $ranked) {
+                return false;
+            }
+
+            $row->category = 'competitive';
+            $row->save();
+            self::applyRatings($row);
+
+            return true;
+        });
+
+        if ($rated) {
+            self::notifyOfficial($match->refresh());
         }
+    }
 
-        $openPlayMatch->score = $match->score;
-        $openPlayMatch->winner_side = $match->winner_side;
-        $openPlayMatch->ended_at = $match->ended_at ?? now();
-        $openPlayMatch->save();
-
-        $openPlayMatch->transitionThroughTo(MatchLifecycleStatus::AwaitingConfirmation, $actorId);
+    /** Move a counted win from one side to the other after a changed result. */
+    private static function swapTotals(GameMatch $match): void
+    {
+        foreach ($match->players as $player) {
+            $won = (int) $player->side === (int) $match->winner_side;
+            $stat = self::statFor((int) $player->user_id);
+            $stat->matches_won = max(0, (int) $stat->matches_won + ($won ? 1 : -1));
+            $stat->matches_lost = max(0, (int) $stat->matches_lost + ($won ? -1 : 1));
+            $stat->save();
+        }
     }
 
     private static function notifyOfficial(GameMatch $match): void
@@ -376,37 +460,28 @@ class MatchEngine
                 return 0;
             }
 
-            $original = MatchRatingChange::query()
-                ->where('match_id', $row->id)
-                ->where('kind', 'match')
-                ->get();
+            $original = self::currentRatingChanges($row);
 
             foreach ($original as $change) {
-                $stat = self::statFor((int) $change->player_id);
-                $field = $change->type === 'singles' ? 'singles_rating' : 'doubles_rating';
-                $current = (int) round((float) ($stat->{$field} ?? $stat->current_rating ?? RatingRules::current()['initial']));
-                $new = $current - (int) $change->change;
-
-                MatchRatingChange::query()->create([
-                    'match_id' => $row->id,
-                    'player_id' => $change->player_id,
-                    'type' => $change->type,
-                    'kind' => 'reversal',
-                    'old_rating' => $current,
-                    'change' => -(int) $change->change,
-                    'new_rating' => $new,
-                    'version' => MatchScoring::RATING_VERSION.'-reversal',
-                ]);
-
-                $stat->{$field} = $new;
-                $stat->current_rating = $new;
-                self::decrementFormat($stat, $change->type, (int) $change->change > 0);
-                $stat->save();
+                self::postRatingChange(
+                    $row,
+                    (int) $change->player_id,
+                    (string) $change->type,
+                    kind: 'reversal',
+                    revision: (int) $change->revision,
+                    change: -(int) $change->change,
+                    won: self::wasWin($row, $change),
+                    eligible: $change->eligible ?? true,
+                    reason: self::REASON_VOIDED,
+                    reversalOf: (int) $change->id,
+                    games: -1,
+                );
             }
 
             $winner = (int) ($row->winner_side ?? 0);
-            $matchType = (string) $row->match_type;
 
+            // A casual result was never in the format's rated games, so only
+            // the overall totals come back out.
             foreach ($row->players as $player) {
                 $stat = self::statFor((int) $player->user_id);
                 $stat->matches_played = max(0, (int) $stat->matches_played - 1);
@@ -415,12 +490,6 @@ class MatchEngine
                     $stat->matches_won = max(0, (int) $stat->matches_won - 1);
                 } else {
                     $stat->matches_lost = max(0, (int) $stat->matches_lost - 1);
-                }
-
-                // A rated reversal already removed the format's game; only a
-                // casual result has no rating ledger entry to do it.
-                if ($row->category === 'casual') {
-                    self::decrementFormat($stat, $matchType, (int) $player->side === $winner);
                 }
 
                 $stat->save();
@@ -473,6 +542,12 @@ class MatchEngine
             return true;
         }
 
+        // A tournament or session match belongs to its organizer. Hosting it on
+        // a venue's court doesn't let the venue's staff score or change it.
+        if ($match->tournament_id !== null || $match->session_id !== null) {
+            return false;
+        }
+
         return $match->venue_id !== null && CompetitionView::canManageVenue((int) $match->venue_id, $viewerId);
     }
 
@@ -517,10 +592,12 @@ class MatchEngine
                 'type' => $type,
                 'rating' => (int) $rules['initial'],
                 'provisional' => true,
+                'status' => 'unranked',
                 'games' => 0,
                 'wins' => 0,
                 'losses' => 0,
-                'matches_to_rank' => (int) $rules['provisional_matches'],
+                'matches_to_rank' => (int) $rules['minimum_matches'],
+                'minimum_matches' => (int) $rules['minimum_matches'],
             ];
 
             return [
@@ -580,14 +657,18 @@ class MatchEngine
             $games = (int) $stat->{$type.'_matches'};
             $rating = (int) round((float) ($stat->{$type.'_rating'} ?? $stat->current_rating ?? $rules['initial']));
 
+            $status = RatingRules::status($games, $rules);
+
             return [
                 'type' => $type,
                 'rating' => $rating,
-                'provisional' => $games < $rules['provisional_matches'],
+                'provisional' => $status !== 'ranked',
+                'status' => $status,
                 'games' => $games,
                 'wins' => (int) $stat->{$type.'_wins'},
                 'losses' => (int) $stat->{$type.'_losses'},
-                'matches_to_rank' => max($rules['provisional_matches'] - $games, 0),
+                'matches_to_rank' => max($rules['minimum_matches'] - $games, 0),
+                'minimum_matches' => (int) $rules['minimum_matches'],
             ];
         };
         $history = function (string $type) use ($userId): array {
@@ -601,6 +682,11 @@ class MatchEngine
                 ->map(fn (MatchRatingChange $row): array => [
                     'at' => $row->created_at->toIso8601String(),
                     'rating' => (int) $row->new_rating,
+                    'match_id' => (string) $row->match_id,
+                    'change' => (int) $row->change,
+                    'kind' => (string) $row->kind,
+                    'result' => $row->result,
+                    'reason' => $row->reason,
                 ])
                 ->all();
         };
@@ -653,6 +739,11 @@ class MatchEngine
         ];
     }
 
+    /**
+     * Rate a newly official match once. A player's rating moves from their
+     * `minimum_matches`-th rated match of the format on. Before that the match
+     * still counts, with a change of 0, so the next one can rank them.
+     */
     private static function applyRatings(GameMatch $match): void
     {
         if (MatchRatingChange::query()->where('match_id', $match->id)->where('kind', 'match')->exists()) {
@@ -665,49 +756,214 @@ class MatchEngine
             return;
         }
 
-        $teams = [[], []];
-
         $rules = RatingRules::current();
+        $teams = [[], []];
+        $gamesBefore = [];
 
         foreach ($match->players as $player) {
             $stat = self::statFor((int) $player->user_id);
-            $rating = (int) round((float) ($stat->{$type.'_rating'} ?? $stat->current_rating ?? $rules['initial']));
+            $gamesBefore[(int) $player->user_id] = (int) $stat->{$type.'_matches'};
             $teams[(int) $player->side][] = [
                 'id' => (int) $player->user_id,
-                'rating' => $rating,
+                'rating' => self::ratingOf($stat, $type),
                 'games' => (int) $stat->{$type.'_matches'},
             ];
         }
 
-        $changes = MatchScoring::ratingChanges($teams, (int) $match->winner_side, $rules);
+        foreach (MatchScoring::ratingChanges($teams, (int) $match->winner_side, $rules) as $change) {
+            $eligible = RatingRules::movesRating($gamesBefore[$change['id']], $rules);
 
-        foreach ($changes as $change) {
-            MatchRatingChange::query()->create([
-                'match_id' => $match->id,
-                'player_id' => $change['id'],
-                'type' => $type,
-                'kind' => 'match',
-                'old_rating' => $change['old'],
-                'change' => $change['change'],
-                'new_rating' => $change['new'],
-                'version' => MatchScoring::RATING_VERSION,
-            ]);
+            self::postRatingChange(
+                $match,
+                $change['id'],
+                $type,
+                kind: 'match',
+                revision: 0,
+                change: $eligible ? $change['change'] : 0,
+                won: self::sideOf($match, $change['id']) === (int) $match->winner_side,
+                eligible: $eligible,
+                reason: $eligible ? self::REASON_RATED : self::REASON_QUALIFYING,
+                reversalOf: null,
+                games: 1,
+            );
+        }
+    }
 
-            $stat = self::statFor($change['id']);
-            $field = $type === 'singles' ? 'singles_rating' : 'doubles_rating';
-            $stat->{$field} = $change['new'];
-            $stat->current_rating = $change['new'];
-            $stat->{$type.'_matches'} = (int) $stat->{$type.'_matches'} + 1;
+    /**
+     * Replace a rated result's winner: undo the current changes, then rate the
+     * match again from the ratings the players had before it. Matches played
+     * since keep their own changes.
+     */
+    private static function correctRatings(GameMatch $match, int $winnerSide): void
+    {
+        $current = self::currentRatingChanges($match);
+        $firstRating = MatchRatingChange::query()
+            ->where('match_id', $match->id)
+            ->where('kind', 'match')
+            ->where('revision', 0)
+            ->get()
+            ->keyBy('player_id');
+        $revision = (int) $current->max('revision');
+        $type = (string) $match->match_type;
 
-            $player = $match->players->firstWhere('user_id', $change['id']);
-            if ((int) $player?->side === (int) $match->winner_side) {
-                $stat->{$type.'_wins'} = (int) $stat->{$type.'_wins'} + 1;
-            } else {
-                $stat->{$type.'_losses'} = (int) $stat->{$type.'_losses'} + 1;
+        foreach ($current as $change) {
+            self::postRatingChange(
+                $match,
+                (int) $change->player_id,
+                (string) $change->type,
+                kind: 'reversal',
+                revision: $revision,
+                change: -(int) $change->change,
+                won: self::wasWin($match, $change),
+                eligible: $change->eligible ?? true,
+                reason: self::REASON_CORRECTED,
+                reversalOf: (int) $change->id,
+                games: -1,
+            );
+        }
+
+        $match->winner_side = $winnerSide;
+        $match->save();
+        self::swapTotals($match);
+
+        $rules = RatingRules::current();
+        $teams = [[], []];
+
+        foreach ($match->players as $player) {
+            $first = $firstRating->get($player->user_id);
+
+            if ($first === null) {
+                continue;
             }
 
-            $stat->save();
+            $teams[(int) $player->side][] = [
+                'id' => (int) $player->user_id,
+                'rating' => (int) $first->old_rating,
+                'games' => self::ratedMatchesBefore($first),
+            ];
         }
+
+        foreach (MatchScoring::ratingChanges($teams, $winnerSide, $rules) as $change) {
+            $eligible = (bool) ($firstRating->get($change['id'])?->eligible ?? true);
+
+            self::postRatingChange(
+                $match,
+                $change['id'],
+                $type,
+                kind: 'match',
+                revision: $revision + 1,
+                change: $eligible ? $change['change'] : 0,
+                won: self::sideOf($match, $change['id']) === $winnerSide,
+                eligible: $eligible,
+                reason: self::REASON_CORRECTED,
+                reversalOf: null,
+                games: 1,
+            );
+        }
+    }
+
+    /**
+     * Write one history row and move the player's rating and format record
+     * with it. `$games` is 1 when the match is added and -1 when it is undone.
+     */
+    private static function postRatingChange(
+        GameMatch $match,
+        int $playerId,
+        string $type,
+        string $kind,
+        int $revision,
+        int $change,
+        bool $won,
+        bool $eligible,
+        string $reason,
+        ?int $reversalOf,
+        int $games,
+    ): void {
+        $type = $type === 'singles' ? 'singles' : 'doubles';
+        $stat = self::statFor($playerId);
+        $current = self::ratingOf($stat, $type);
+        $new = $current + $change;
+
+        MatchRatingChange::query()->create([
+            'match_id' => $match->id,
+            'player_id' => $playerId,
+            'type' => $type,
+            'kind' => $kind,
+            'revision' => $revision,
+            'old_rating' => $current,
+            'change' => $change,
+            'new_rating' => $new,
+            'result' => $won ? 'win' : 'loss',
+            'eligible' => $eligible,
+            'reason' => $reason,
+            'reversal_of_id' => $reversalOf,
+            'version' => $kind === 'reversal' ? MatchScoring::RATING_VERSION.'-reversal' : MatchScoring::RATING_VERSION,
+        ]);
+
+        $stat->{$type.'_rating'} = $new;
+        $stat->current_rating = $new;
+        $stat->{$type.'_matches'} = max(0, (int) $stat->{$type.'_matches'} + $games);
+        $record = $type.($won ? '_wins' : '_losses');
+        $stat->{$record} = max(0, (int) $stat->{$record} + $games);
+        $stat->save();
+    }
+
+    /**
+     * The changes that currently count for a match: its latest revision.
+     *
+     * @return EloquentCollection<int, MatchRatingChange>
+     */
+    private static function currentRatingChanges(GameMatch $match): EloquentCollection
+    {
+        $revision = MatchRatingChange::query()
+            ->where('match_id', $match->id)
+            ->where('kind', 'match')
+            ->max('revision');
+
+        if ($revision === null) {
+            return new EloquentCollection;
+        }
+
+        return MatchRatingChange::query()
+            ->where('match_id', $match->id)
+            ->where('kind', 'match')
+            ->where('revision', (int) $revision)
+            ->orderBy('id')
+            ->get();
+    }
+
+    /** Rated matches of the format the player had finished before this one. */
+    private static function ratedMatchesBefore(MatchRatingChange $change): int
+    {
+        return MatchRatingChange::query()
+            ->where('player_id', $change->player_id)
+            ->where('type', $change->type)
+            ->where('kind', 'match')
+            ->where('revision', 0)
+            ->where('id', '<', $change->id)
+            ->whereHas('match', fn ($query) => $query->where('status', 'completed'))
+            ->count();
+    }
+
+    private static function wasWin(GameMatch $match, MatchRatingChange $change): bool
+    {
+        if ($change->result !== null) {
+            return $change->result === 'win';
+        }
+
+        return self::sideOf($match, (int) $change->player_id) === (int) $match->winner_side;
+    }
+
+    private static function sideOf(GameMatch $match, int $playerId): ?int
+    {
+        $player = $match->players->firstWhere('user_id', $playerId);
+
+        return $player === null ? null : (int) $player->side;
+    }
+
+    private static function ratingOf(PlayerStatistic $stat, string $type): int
+    {
+        return (int) round((float) ($stat->{$type.'_rating'} ?? $stat->current_rating ?? RatingRules::current()['initial']));
     }
 
     private static function applyTotals(GameMatch $match): void
@@ -738,18 +994,6 @@ class MatchEngine
                 'doubles_rating' => $initial,
             ],
         );
-    }
-
-    private static function decrementFormat(PlayerStatistic $stat, string $type, bool $won): void
-    {
-        $type = in_array($type, ['singles', 'doubles'], true) ? $type : 'doubles';
-        $stat->{$type.'_matches'} = max(0, (int) $stat->{$type.'_matches'} - 1);
-
-        if ($won) {
-            $stat->{$type.'_wins'} = max(0, (int) $stat->{$type.'_wins'} - 1);
-        } else {
-            $stat->{$type.'_losses'} = max(0, (int) $stat->{$type.'_losses'} - 1);
-        }
     }
 
     public static function uuid(): string

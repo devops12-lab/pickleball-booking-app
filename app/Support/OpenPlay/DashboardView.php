@@ -5,13 +5,20 @@ namespace App\Support\OpenPlay;
 use App\Enums\CompetitionStage;
 use App\Enums\MatchLifecycleStatus;
 use App\Enums\ParticipantState;
+use App\Models\GameMatch;
+use App\Models\MatchResultSubmission;
+use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayMatch;
+use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Models\OpenPlayTeam;
 use App\Services\OpenPlay\CourtAllocator;
 use App\Services\OpenPlay\LeaderboardService;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\QualificationService;
 use App\Services\OpenPlay\QueueManager;
+use App\Services\OpenPlay\SkillGroups;
+use App\Support\Compat\MatchEngine;
 use App\Support\Compat\QueueView;
 
 /**
@@ -22,6 +29,9 @@ use App\Support\Compat\QueueView;
  */
 class DashboardView
 {
+    /** Enough finished matches for the host to find one that needs a correction. */
+    private const RECENT_MATCHES = 20;
+
     public function __construct(
         private readonly QueueManager $queueManager,
         private readonly CourtAllocator $courtAllocator,
@@ -57,7 +67,11 @@ class DashboardView
             'queue' => $this->queueState($session),
             'standings' => $this->standings($session),
             'recent_matches' => $this->recentMatches($session),
+            'result_reviews' => $this->resultReviews($session),
             'timer' => $this->timer($session),
+            'groups' => GroupView::live($session),
+            'schedules' => ScheduleView::live($session),
+            'allow_mixed' => SkillGroups::allowsMixing($session),
         ];
     }
 
@@ -84,6 +98,20 @@ class DashboardView
             ->all();
     }
 
+    /** @return list<list<string>> */
+    private function partnerPairs(OpenPlaySession $session): array
+    {
+        return $session->teams()
+            ->where('is_playoff_team', false)
+            ->with('members')
+            ->orderBy('id')
+            ->get()
+            ->map(fn (OpenPlayTeam $team): array => $team->members->map(fn ($member): string => (string) $member->open_play_participant_id)->values()->all())
+            ->filter(fn (array $pair): bool => count($pair) === 2)
+            ->values()
+            ->all();
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -105,13 +133,15 @@ class DashboardView
             'min_rest_minutes' => $session->min_rest_minutes,
             'playoff_config' => $session->playoff_config,
             'play_mode' => $session->play_mode ?? 'doubles',
+            // Registered pairs, so matches made offline keep partners together.
+            'partner_pairs' => $session->team_mode === 'fixed_partners' ? $this->partnerPairs($session) : null,
             'players_per_match' => ($session->play_mode ?? 'doubles') === 'singles' ? 2 : 4,
             'match_format' => $session->match_format ?? 'fair_queue',
             'rotation_strategy_label' => $session->rotationStrategy()->label(),
             'starts_at' => $session->starts_at?->toIso8601String(),
             'ends_at' => $session->ends_at?->toIso8601String(),
             'participant_count' => $session->participants
-                ->whereNotIn('status', ['cancelled', 'no_show'])
+                ->whereNotIn('status', [...OpenPlayParticipant::NOT_IN, 'no_show'])
                 ->count(),
             'max_participants' => $session->max_participants,
             'queue_version' => (int) $session->queue_version,
@@ -126,7 +156,9 @@ class DashboardView
         $allocations = $this->courtAllocator->getCourtStatus($session);
         $allocations->loadMissing(['scorerUser:id,name', 'currentMatch.scorerUser:id,name']);
 
-        return $allocations->map(function ($allocation) use ($session) {
+        $groupOfCourt = $session->courts->mapWithKeys(fn ($court): array => [(int) $court->id => $court->pivot->open_play_group_id]);
+
+        return $allocations->map(function ($allocation) use ($session, $groupOfCourt) {
             $matchData = null;
             $courtScoringMode = $allocation->scoring_mode ?: 'live_scorer';
             $courtScorer = $allocation->scorerUser !== null ? [
@@ -144,6 +176,11 @@ class DashboardView
 
                 $matchData = [
                     'id' => (string) $match->id,
+                    'stage' => $match->stage ?? 'qualifying',
+                    'round_number' => $match->round_number === null ? null : (int) $match->round_number,
+                    'round_name' => $match->round_name,
+                    'rules' => $this->rules($session, $match),
+                    'group_id' => $match->open_play_group_id === null ? null : (string) $match->open_play_group_id,
                     'game_match_id' => $match->match_id ? (string) $match->match_id : null,
                     'scoring_mode' => $matchMode,
                     'scorer_tag' => $matchMode === 'manual' ? ($match->scorer_tag ?? $allocation->scorer_tag) : null,
@@ -169,7 +206,11 @@ class DashboardView
             return [
                 'court_id' => (string) $allocation->court_id,
                 'court_name' => (string) ($allocation->court?->name ?? 'Court'),
+                'group_id' => isset($groupOfCourt[(int) $allocation->court_id]) ? (string) $groupOfCourt[(int) $allocation->court_id] : null,
                 'status' => $allocation->status->value,
+                // Set while a match finishes on a court the host already stopped.
+                'hold_status' => $allocation->hold_status?->value,
+                'hold_reason' => $allocation->hold_reason,
                 'scoring_mode' => $courtScoringMode,
                 'scorer_tag' => $courtScoringMode === 'manual' ? $allocation->scorer_tag : null,
                 'scorer' => $courtScoringMode === 'live_scorer' ? $courtScorer : null,
@@ -212,7 +253,9 @@ class DashboardView
         } else {
             $query
                 ->where(function ($q): void {
-                    $q->where('stage', 'qualifying')->orWhereNull('stage');
+                    $q->where('stage', 'qualifying')->orWhereNull('stage')
+                        // One group can be in its playoffs while the others play on.
+                        ->orWhere(fn ($playoff) => $playoff->whereNotNull('open_play_group_id')->where('is_bye', false));
                 })
                 // A match called while every court was busy goes first.
                 ->orderByRaw('case when queued_next_at is null then 1 else 0 end')
@@ -234,6 +277,7 @@ class DashboardView
                 'team_b' => $this->formatTeam($match, 'team_b', $session),
                 'status' => $match->status->value,
                 'court_id' => $match->court_id ? (string) $match->court_id : null,
+                'group_id' => $match->open_play_group_id === null ? null : (string) $match->open_play_group_id,
                 'created_at' => $match->created_at?->toIso8601String(),
             ])
             ->values()
@@ -246,6 +290,9 @@ class DashboardView
     private function queueState(OpenPlaySession $session): array
     {
         $ranked = $this->queueManager->rankQueue($session);
+        // The queue is read fresh, so hand it the people already loaded with the session.
+        $people = $session->participants->keyBy('id');
+        $ranked->each(fn (OpenPlayParticipant $p) => $people->has($p->id) ? $p->setRelation('user', $people[$p->id]->user) : null);
         $rankedIds = $ranked->pluck('id')->map(fn ($id): int => (int) $id)->all();
 
         $activeMatches = $session->matches()
@@ -281,13 +328,21 @@ class DashboardView
                 'match_id' => $match?->id ? (string) $match->id : null,
                 'match_status' => $match?->status?->value,
                 'court_id' => $match?->court_id ? (string) $match->court_id : null,
+                'group_id' => $p->open_play_group_id === null ? null : (string) $p->open_play_group_id,
             ];
         };
 
+        // Places count within a skill group; without groups there is one line.
+        $places = [];
         $entries = $ranked->values()
-            ->map(fn ($p, int $index): array => $participantEntry($p, $index + 1))
+            ->map(function ($p) use ($participantEntry, &$places): array {
+                $line = (int) $p->open_play_group_id;
+
+                return $participantEntry($p, $places[$line] = ($places[$line] ?? 0) + 1);
+            })
             ->all();
 
+        $hasGroups = $session->groups()->exists();
         $activeStates = [
             ParticipantState::Reserved->value,
             ParticipantState::Called->value,
@@ -304,7 +359,8 @@ class DashboardView
             }
 
             $state = $participant->participant_state?->value ?? (string) $participant->status;
-            if (in_array($state, $activeStates, true)) {
+            $needsGroup = $hasGroups && $participant->open_play_group_id === null && $state === ParticipantState::Waiting->value;
+            if ($needsGroup || in_array($state, $activeStates, true)) {
                 $entries[] = $participantEntry($participant, 0);
             }
         }
@@ -319,6 +375,7 @@ class DashboardView
             'total_waiting' => $ranked->count(),
             'avg_wait_minutes' => round($waitMinutes->avg() ?: 0, 1),
             'longest_wait_minutes' => (int) ($waitMinutes->max() ?: 0),
+            'estimated_wait_minutes' => $hasGroups ? null : WaitEstimate::for($session)->minutes($ranked->count(), $this->openCourtIds($session)),
             'participants' => $entries,
         ];
     }
@@ -333,14 +390,41 @@ class DashboardView
     }
 
     /**
+     * What a match is played to. A match being scored keeps the rules it started with.
+     *
+     * @return array<string, mixed>
+     */
+    private function rules(OpenPlaySession $session, OpenPlayMatch $match): array
+    {
+        $gameMatch = $match->match_id === null ? null : GameMatch::query()->find($match->match_id);
+
+        return $gameMatch === null
+            ? GameRules::for($session, $match->open_play_group_id)
+            : MatchEngine::format($gameMatch);
+    }
+
+    /** @return list<int> */
+    private function openCourtIds(OpenPlaySession $session): array
+    {
+        return $this->courtAllocator->getCourtStatus($session)
+            ->reject(fn (OpenPlayCourtAllocation $allocation): bool => $allocation->hold_status !== null || $allocation->status->isHeld())
+            ->map(fn (OpenPlayCourtAllocation $allocation): int => (int) $allocation->court_id)
+            ->values()
+            ->all();
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     private function recentMatches(OpenPlaySession $session): array
     {
         return $session->matches()
             ->where('status', 'completed')
+            ->where('is_bye', false)
+            ->withExists(['submissions as has_pending_review' => fn ($query) => $query
+                ->where('status', MatchResultSubmission::STATUS_PENDING)])
             ->orderByDesc('ended_at')
-            ->limit(5)
+            ->limit(self::RECENT_MATCHES)
             ->get()
             ->map(fn (OpenPlayMatch $match) => [
                 'id' => (string) $match->id,
@@ -348,7 +432,40 @@ class DashboardView
                 'team_b' => $this->formatTeam($match, 'team_b', $session),
                 'score' => $match->score,
                 'winner_side' => $match->winner_side,
+                'stage' => $match->stage ?? 'qualifying',
+                'round_name' => $match->round_name,
+                'group_id' => $match->open_play_group_id === null ? null : (string) $match->open_play_group_id,
+                'under_review' => (bool) $match->has_pending_review,
                 'ended_at' => $match->ended_at?->toIso8601String(),
+            ])
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Scores from players and umpires that disagree with the recorded result.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function resultReviews(OpenPlaySession $session): array
+    {
+        return MatchResultSubmission::query()
+            ->where('status', MatchResultSubmission::STATUS_PENDING)
+            ->whereHas('openPlayMatch', fn ($query) => $query->where('open_play_session_id', $session->id))
+            ->with(['openPlayMatch', 'submitter:id,name'])
+            ->orderBy('id')
+            ->get()
+            ->map(fn (MatchResultSubmission $submission): array => [
+                'id' => (string) $submission->id,
+                'match_id' => (string) $submission->open_play_match_id,
+                'team_a' => $this->formatTeam($submission->openPlayMatch, 'team_a', $session),
+                'team_b' => $this->formatTeam($submission->openPlayMatch, 'team_b', $session),
+                'recorded_score' => $submission->openPlayMatch->score,
+                'recorded_winner_side' => $submission->openPlayMatch->winner_side,
+                'submitted_score' => $submission->score,
+                'submitted_winner_side' => $submission->winner_side,
+                'submitted_by' => $submission->submitter?->name ?? 'The scorer',
+                'submitted_at' => $submission->updated_at?->toIso8601String(),
             ])
             ->values()
             ->all();

@@ -48,12 +48,15 @@ class SendTransactionalEmailJob implements ShouldQueue
         public readonly ?string $actionLabel = null,
         ?string $correlationId = null,
         public readonly ?string $mailer = null,
+        public readonly ?string $unsubscribeUrl = null,
     ) {
         $this->correlationId = $correlationId !== null && trim($correlationId) !== ''
             ? trim($correlationId)
             : (string) Str::uuid();
 
         $this->onQueue((string) config('mail.queue', 'default'));
+        // Sent only once the change that caused it is saved.
+        $this->afterCommit();
     }
 
     /**
@@ -89,6 +92,7 @@ class SendTransactionalEmailJob implements ShouldQueue
             actionUrl: $this->actionUrl,
             actionLabel: $this->actionLabel,
             correlationId: $this->correlationId,
+            unsubscribeUrl: $this->unsubscribeUrl,
         );
 
         $mailerName = $this->mailer;

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Traits\BelongsToTenant;
+use App\Models\Traits\HasEventVenue;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -10,10 +11,13 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Tournament extends Model
 {
-    use BelongsToTenant, HasFactory;
+    use BelongsToTenant, HasEventVenue, HasFactory;
 
     protected $fillable = [
         'tenant_id',
+        'venue_mode',
+        'court_request_status',
+        'court_request_reason',
         'venue_id',
         'organizer_id',
         'host_type',
@@ -25,7 +29,9 @@ class Tournament extends Model
         'format',
         'match_type',
         'court_ids',
+        'court_rules',
         'game',
+        'grand_final_reset',
         'starts_at',
         'ends_at',
         'registration_deadline',
@@ -54,6 +60,8 @@ class Tournament extends Model
             'entry_fee' => 'decimal:2',
             'max_teams' => 'integer',
             'court_ids' => 'array',
+            'court_rules' => 'array',
+            'grand_final_reset' => 'boolean',
             'game' => 'array',
             'capacity' => 'integer',
             'pools' => 'integer',
@@ -93,6 +101,12 @@ class Tournament extends Model
     public function categories(): HasMany
     {
         return $this->hasMany(TournamentCategory::class);
+    }
+
+    /** Categories with their own entries and draw. The rest are only labels. */
+    public function divisions(): HasMany
+    {
+        return $this->categories()->whereNotNull('format')->orderBy('sort_order')->orderBy('id');
     }
 
     public function participants(): HasMany

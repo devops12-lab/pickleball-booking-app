@@ -5,8 +5,10 @@ namespace App\Http\Controllers\Api\V1\Compat;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\GeoLocation;
+use App\Models\PlayerLocationHistory;
 use App\Models\PlayerProfile;
 use App\Support\Compat\Contract;
+use App\Support\Compat\PlatformView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -166,7 +168,27 @@ class PlayerProfileController extends Controller
             );
         }
 
-        if ((string) $profile->barangay_id !== $barangayId) {
+        $moving = (string) $profile->barangay_id !== $barangayId;
+
+        if ($moving) {
+            // Anti-abuse: a home barangay decides which leaderboards a player
+            // appears on, so moves are rate-limited and always recorded.
+            $cooldownError = $this->locationCooldownError((int) $request->user()->id);
+
+            if ($cooldownError !== null) {
+                return $this->errorResponse(
+                    message: 'The given data was invalid.',
+                    errors: ['barangay_id' => [$cooldownError]],
+                    code: Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
+
+            PlayerLocationHistory::create([
+                'user_id' => $request->user()->id,
+                'from_barangay_id' => $profile->barangay_id,
+                'to_barangay_id' => $barangayId,
+            ]);
+
             // A new home location needs checking again before it counts for local rankings (§4.4).
             $profile->location_verified = false;
         }
@@ -184,6 +206,40 @@ class PlayerProfileController extends Controller
         $profile->save();
 
         return $this->successResponse(data: $this->payload($profile->refresh()));
+    }
+
+    /**
+     * The cooldown message when this player moved home too recently, or null
+     * when the move may proceed. A cooldown of 0 days means unrestricted.
+     */
+    private function locationCooldownError(int $userId): ?string
+    {
+        $days = PlatformView::locationChangeCooldownDays();
+
+        if ($days === 0) {
+            return null;
+        }
+
+        $lastMove = PlayerLocationHistory::query()
+            ->where('user_id', $userId)
+            ->latest('id')
+            ->first();
+
+        if ($lastMove === null) {
+            return null;
+        }
+
+        $earliest = $lastMove->created_at->copy()->addDays($days);
+
+        if (now()->greaterThanOrEqualTo($earliest)) {
+            return null;
+        }
+
+        $left = (int) ceil(now()->diffInDays($earliest, false));
+
+        return "You moved your home location recently. Try again in {$left} "
+            .($left === 1 ? 'day' : 'days')
+            .', or contact CourtFlex support if you moved for real.';
     }
 
     /**

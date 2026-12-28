@@ -43,10 +43,7 @@ trait HasStateMachine
         }
 
         if (! $currentState->canTransitionTo($newState)) {
-            throw new InvalidArgumentException(
-                "Cannot transition {$column} from '{$currentState->value}' to '{$newState->value}' on "
-                .static::class." #{$this->getKey()}."
-            );
+            throw InvalidStateTransitionException::between($this, $column, $currentState, $newState);
         }
 
         $previousState = $currentState->value;
@@ -82,10 +79,7 @@ trait HasStateMachine
         $path = $this->stateTransitionPath($currentState, $newState);
 
         if ($path === null) {
-            throw new InvalidArgumentException(
-                "Cannot transition {$column} from '{$currentState->value}' to '{$newState->value}' on "
-                .static::class." #{$this->getKey()}."
-            );
+            throw InvalidStateTransitionException::between($this, $column, $currentState, $newState);
         }
 
         $lastIndex = count($path) - 1;

@@ -3,6 +3,7 @@
 namespace App\Services\OpenPlay\Strategies;
 
 use App\Models\OpenPlayCourtAllocation;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
@@ -19,6 +20,7 @@ class KingOfCourtStrategy extends FairQueueStrategy
         OpenPlaySession $session,
         Collection $rankedQueue,
         int $availableCourts,
+        ?OpenPlayGroup $group = null,
     ): Collection {
         $matchups = collect();
         $usedPlayerIds = [];
@@ -39,6 +41,7 @@ class KingOfCourtStrategy extends FairQueueStrategy
         $recentByTier = OpenPlayMatch::query()
             ->where('open_play_session_id', $session->id)
             ->where('status', 'completed')
+            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
             ->whereNotNull('winner_side')
             ->whereNotNull('court_tier')
             ->orderByDesc('ended_at')
@@ -95,7 +98,7 @@ class KingOfCourtStrategy extends FairQueueStrategy
                 fn (OpenPlayParticipant $p) => in_array((int) $p->id, $usedPlayerIds, true)
             );
 
-            $fairQueue = parent::generateMatchups($session, $available, $remaining);
+            $fairQueue = parent::generateMatchups($session, $available, $remaining, $group);
             $matchups = $matchups->merge($fairQueue);
         }
 

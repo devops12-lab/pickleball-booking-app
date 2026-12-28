@@ -21,8 +21,8 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="dark">
-    <meta name="supported-color-schemes" content="dark">
+    <meta name="color-scheme" content="dark light">
+    <meta name="supported-color-schemes" content="dark light">
     <title>{{ $subjectLine }}</title>
     <style>
         @media only screen and (max-width: 600px) {
@@ -44,7 +44,7 @@
                 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:580px;">
                     <tr>
                         <td style="padding:0 8px 22px;">
-                            <img src="{{ $logo }}" width="154" height="46" alt="CourtFlex" style="display:block;width:154px;height:46px;max-width:100%;border:0;outline:none;text-decoration:none;">
+                            <img src="{{ $logo }}" width="200" height="35" alt="CourtFlex" style="display:block;width:200px;height:35px;max-width:100%;border:0;outline:none;text-decoration:none;">
                         </td>
                     </tr>
                     <tr>
@@ -52,7 +52,7 @@
                             <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                                 <tr>
                                     <td style="padding:0 0 14px;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:11px;line-height:1.4;letter-spacing:0.16em;text-transform:uppercase;color:#2dd4bf;font-weight:700;">
-                                        Night session · CourtFlex
+                                        CourtFlex
                                     </td>
                                 </tr>
                                 <tr>
@@ -111,6 +111,12 @@
                                             </table>
                                         </td>
                                     </tr>
+                                    <tr>
+                                        <td style="padding:16px 0 0;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:13px;line-height:1.6;color:#94a3b8;">
+                                            If the button doesn't work, copy this link into your browser:<br>
+                                            <a href="{{ $actionUrl }}" style="color:#6ee7b7;text-decoration:underline;word-break:break-all;">{{ $actionUrl }}</a>
+                                        </td>
+                                    </tr>
                                 @endif
                             </table>
                         </td>
@@ -121,10 +127,24 @@
                                 <tr>
                                     <td style="border-top:1px solid #1d4466;padding:18px 0 0;">
                                         <p style="margin:0 0 6px;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:12px;line-height:1.5;font-weight:700;color:#e9eef4;">
-                                            CourtFlex · Night session
+                                            CourtFlex · Book, play, score, compete
                                         </p>
-                                        <p style="margin:0;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#97a8bf;">
-                                            This is a transactional message about your CourtFlex account. If you did not request it, you can ignore this email.
+                                        <p style="margin:0 0 8px;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#b4c2d4;">
+                                            Questions? Write to <a href="mailto:{{ $supportEmail }}" style="color:#6ee7b7;text-decoration:underline;">{{ $supportEmail }}</a>.
+                                        </p>
+                                        <p style="margin:0 0 8px;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#b4c2d4;">
+                                            <a href="{{ $websiteUrl }}" style="color:#6ee7b7;text-decoration:underline;">courtflex.online</a>
+                                            &nbsp;·&nbsp;
+                                            <a href="{{ $privacyUrl }}" style="color:#6ee7b7;text-decoration:underline;">Privacy policy</a>
+                                            &nbsp;·&nbsp;
+                                            <a href="{{ $termsUrl }}" style="color:#6ee7b7;text-decoration:underline;">Terms and conditions</a>
+                                        </p>
+                                        <p style="margin:0;font-family:'Inter','Segoe UI',Arial,Helvetica,sans-serif;font-size:12px;line-height:1.6;color:#b4c2d4;">
+                                            @if ($unsubscribeUrl)
+                                                You get these emails because of your notification settings. <a href="{{ $unsubscribeUrl }}" style="color:#6ee7b7;text-decoration:underline;">Stop emails like this</a>.
+                                            @else
+                                                This is a message about your CourtFlex account. If you didn't expect it, you can ignore it.
+                                            @endif
                                         </p>
                                     </td>
                                 </tr>

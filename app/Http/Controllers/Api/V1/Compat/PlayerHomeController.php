@@ -8,6 +8,7 @@ use App\Models\Booking;
 use App\Models\OpenPlayParticipant;
 use App\Models\PlayerProfile;
 use App\Support\Compat\Contract;
+use App\Support\EventPlace;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -73,7 +74,7 @@ class PlayerHomeController extends Controller
                 'kind' => 'open_play',
                 'session_id' => (string) $session->id,
                 'title' => (string) $session->title,
-                'venue_name' => (string) ($session->tenant?->name ?? ''),
+                'venue_name' => EventPlace::name($session),
                 'starts_at' => $session->starts_at->toIso8601String(),
                 'ends_at' => $session->ends_at->toIso8601String(),
                 'status' => $registration->status,

@@ -223,7 +223,7 @@ test('configured playoff slots mark qualified and eliminated players', function 
 
 test('the leaderboard endpoint returns entries and filters for a viewer', function (): void {
     $session = OpenPlaySession::factory()->inProgress()->create();
-    $viewer = User::factory()->create();
+    $viewer = $session->host;
 
     $winner = leaderboardParticipant($session, 'Endpoint Winner');
     $loser = leaderboardParticipant($session, 'Endpoint Loser');

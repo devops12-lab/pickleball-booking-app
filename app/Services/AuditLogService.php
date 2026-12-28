@@ -22,7 +22,8 @@ class AuditLogService
         $currentUser = $user ?? auth()->user();
 
         return AuditLog::create([
-            'tenant_id' => $tenantId,
+            // An event at an outside place has no venue; its id arrives here as 0.
+            'tenant_id' => $tenantId ?: null,
             'user_id' => $currentUser?->id,
             'action' => $action,
             'entity_type' => $entity ? get_class($entity) : 'system',

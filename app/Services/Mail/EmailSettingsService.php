@@ -217,6 +217,8 @@ class EmailSettingsService
         array $lines,
         ?string $actionUrl = null,
         ?string $actionLabel = null,
+        ?string $correlationId = null,
+        ?string $unsubscribeUrl = null,
     ): bool {
         if (! $this->isConfigured()) {
             Log::info('Queued email skipped (SMTP not configured)', [
@@ -233,6 +235,8 @@ class EmailSettingsService
             lines: $lines,
             actionUrl: $actionUrl,
             actionLabel: $actionLabel,
+            correlationId: $correlationId,
+            unsubscribeUrl: $unsubscribeUrl,
         );
 
         return true;

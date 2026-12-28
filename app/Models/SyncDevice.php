@@ -18,6 +18,10 @@ class SyncDevice extends Model
         'app_version',
         'last_seen_at',
         'revoked_at',
+        'pending_count',
+        'failed_count',
+        'conflict_count',
+        'queue_reported_at',
     ];
 
     /**
@@ -27,6 +31,7 @@ class SyncDevice extends Model
     {
         return [
             'last_seen_at' => 'datetime',
+            'queue_reported_at' => 'datetime',
             'revoked_at' => 'datetime',
         ];
     }

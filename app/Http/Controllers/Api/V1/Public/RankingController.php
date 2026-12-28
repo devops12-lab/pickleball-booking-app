@@ -26,8 +26,10 @@ class RankingController extends Controller
             ->paginate($request->integer('per_page', 20));
 
         if ($rankings->isEmpty()) {
-            // Fall back to top rated players from player_statistics
+            // Fall back to top rated players from player_statistics. Players
+            // who aren't ranked yet in either format are left out.
             $topPlayers = PlayerStatistic::with('user:id,name,avatar')
+                ->ranked()
                 ->orderByDesc('current_rating')
                 ->paginate($request->integer('per_page', 20));
 

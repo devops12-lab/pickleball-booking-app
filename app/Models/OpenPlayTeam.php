@@ -19,6 +19,7 @@ class OpenPlayTeam extends Model
 
     protected $fillable = [
         'open_play_session_id',
+        'open_play_group_id',
         'name',
         'seed',
         'is_playoff_team',

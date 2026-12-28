@@ -3,6 +3,8 @@
 namespace App\Services\OpenPlay;
 
 use App\Models\OpenPlaySession;
+use App\Models\Tournament;
+use App\Support\EventVisibility;
 use Illuminate\Support\Str;
 
 /**
@@ -38,18 +40,54 @@ class ShareService
     /**
      * Generate the QR code payload for the session.
      *
-     * @return array{url: string, slug: string, session_id: int}
+     * @return array{url: string|null, visibility: string, access: string, page_url: string|null, slug: string|null, session_id: int}
      */
     public function qrPayload(OpenPlaySession $session): array
     {
-        $url = $session->visibility === 'private'
-            ? $this->privateUrl($session)
-            : $this->liveUrl($session);
+        // A private session has no link unless one was shared before.
+        $url = match (true) {
+            EventVisibility::of($session) === 'public' => $this->liveUrl($session),
+            EventVisibility::of($session) === 'unlisted', filled($session->share_token) => $this->privateUrl($session),
+            default => null,
+        };
 
         return [
             'url' => $url,
+            'visibility' => EventVisibility::of($session),
+            'access' => EventVisibility::access($session),
+            // The session's own page, where people join.
+            'page_url' => match (EventVisibility::access($session)) {
+                'public' => $this->playerUrl("/sessions/{$session->id}"),
+                'unlisted' => $this->playerUrl("/sessions/{$session->id}?token={$session->share_token}"),
+                default => null,
+            },
             'slug' => $session->slug,
             'session_id' => $session->id,
+        ];
+    }
+
+    /**
+     * @return array{url: string|null, visibility: string, access: string, page_url: string|null, slug: string}
+     */
+    public function tournamentPayload(Tournament $tournament): array
+    {
+        $visibility = EventVisibility::of($tournament);
+        $url = $this->playerUrl("/tournaments/{$tournament->slug}");
+
+        return [
+            'url' => match ($visibility) {
+                'public' => $url,
+                'unlisted' => "{$url}?token={$tournament->share_token}",
+                default => null,
+            },
+            'visibility' => $visibility,
+            'access' => $visibility,
+            'page_url' => match ($visibility) {
+                'public' => $url,
+                'unlisted' => "{$url}?token={$tournament->share_token}",
+                default => null,
+            },
+            'slug' => (string) $tournament->slug,
         ];
     }
 
@@ -58,11 +96,8 @@ class ShareService
      */
     public function canAccess(OpenPlaySession $session, ?string $token = null): bool
     {
-        if ($session->visibility !== 'private') {
-            return true;
-        }
-
-        return $token !== null && $token === $session->share_token;
+        return EventVisibility::of($session) === 'public'
+            || EventVisibility::hasValidToken($session, $token);
     }
 
     /**

@@ -29,12 +29,17 @@ class PlayerSearchController extends Controller
             return $this->successResponse(data: []);
         }
 
+        $pattern = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search).'%';
+        $runsEvents = ! $request->user()->isPlayerOnly();
+
         $players = User::query()
             ->with('playerProfile')
             ->whereHas('playerProfile')
             ->where(fn ($query) => $query
-                ->whereRaw('lower(name) like ?', ['%'.$search.'%'])
-                ->orWhereRaw('lower(email) like ?', ['%'.$search.'%']))
+                ->whereRaw("lower(name) like ? escape '!'", [$pattern])
+                // A player needs the whole address, so typing parts of one can't reveal it.
+                ->when($runsEvents, fn ($q) => $q->orWhereRaw("lower(email) like ? escape '!'", [$pattern]))
+                ->when(! $runsEvents, fn ($q) => $q->orWhereRaw('lower(email) = ?', [$search])))
             ->orderBy('name')
             ->limit(8)
             ->get();

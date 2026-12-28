@@ -105,6 +105,22 @@ class PlatformController extends Controller
             $errors['booking_hold_minutes'] = ['Choose 1 to 60 minutes.'];
         }
 
+        // How often a player may move their ranking home barangay (0 = freely).
+        $cooldownInput = $request->input('location_change_cooldown_days');
+        $cooldownDays = null;
+
+        if (is_int($cooldownInput)) {
+            $cooldownDays = $cooldownInput;
+        } elseif (is_float($cooldownInput) && floor($cooldownInput) === $cooldownInput) {
+            $cooldownDays = (int) $cooldownInput;
+        } elseif (is_string($cooldownInput) && ctype_digit($cooldownInput)) {
+            $cooldownDays = (int) $cooldownInput;
+        }
+
+        if ($cooldownDays === null || $cooldownDays < 0 || $cooldownDays > 365) {
+            $errors['location_change_cooldown_days'] = ['Choose 0 to 365 days.'];
+        }
+
         $email = mb_strtolower(trim((string) $request->input('support_email', '')));
         if (! filter_var($email, FILTER_VALIDATE_EMAIL)) {
             $errors['support_email'] = ['Enter a valid email.'];
@@ -147,6 +163,7 @@ class PlatformController extends Controller
             'trial_days' => (int) $trialDays,
             'booking_hold_minutes' => (int) $holdMinutes,
             'max_player_clubs' => (int) $maxClubs,
+            'location_change_cooldown_days' => (int) $cooldownDays,
             'venue_signups_open' => $signupsOpen,
             'support_email' => $email,
             'support_phone' => $phone,
@@ -164,6 +181,9 @@ class PlatformController extends Controller
             }
             if ($before['max_player_clubs'] !== $after['max_player_clubs']) {
                 $changes[] = 'players can join '.$after['max_player_clubs'].' clubs (was '.$before['max_player_clubs'].')';
+            }
+            if ($before['location_change_cooldown_days'] !== $after['location_change_cooldown_days']) {
+                $changes[] = 'ranking location cooldown '.$after['location_change_cooldown_days'].' days (was '.$before['location_change_cooldown_days'].')';
             }
             if ($before['venue_signups_open'] !== $after['venue_signups_open']) {
                 $changes[] = 'new venue sign-ups '.($after['venue_signups_open'] ? 'opened' : 'closed');
@@ -183,6 +203,7 @@ class PlatformController extends Controller
                     ['trial_days', (string) $after['trial_days'], 'integer'],
                     ['booking_hold_minutes', (string) $after['booking_hold_minutes'], 'integer'],
                     ['max_player_clubs', (string) $after['max_player_clubs'], 'integer'],
+                    ['location_change_cooldown_days', (string) $after['location_change_cooldown_days'], 'integer'],
                     ['venue_signups_open', $after['venue_signups_open'] ? '1' : '0', 'boolean'],
                     ['support_email', $after['support_email'], 'string'],
                     ['support_phone', $after['support_phone'], 'string'],

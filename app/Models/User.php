@@ -3,7 +3,9 @@
 namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
+use App\Support\PersonName;
 use Database\Factories\UserFactory;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -88,10 +90,20 @@ class User extends Authenticatable
     {
         return [
             'email_verified_at' => 'datetime',
+            'last_active_at' => 'datetime',
+            'feed_seen_at' => 'datetime',
             'organizer_approved_at' => 'datetime',
             'password' => 'hashed',
             'mfa_enabled' => 'boolean',
         ];
+    }
+
+    /**
+     * The name as people see it: every word starts with a capital. The stored text is kept as typed.
+     */
+    protected function name(): Attribute
+    {
+        return Attribute::make(get: fn (?string $value): ?string => $value === null ? null : PersonName::display($value));
     }
 
     /**

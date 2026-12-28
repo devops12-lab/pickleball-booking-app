@@ -115,7 +115,7 @@ class PlayerBookingController extends Controller
         $booking = DB::transaction(function () use ($request, $tenant, $court, $startsLocal, $endsLocal, $notes, $method, $hold, $total) {
             // null, not the clashing booking: returning that row would hand one
             // player another player's booking.
-            if ($this->overlap($court, $startsLocal, $endsLocal) !== null) {
+            if ($this->isTaken($court, $startsLocal, $endsLocal)) {
                 return null;
             }
 
@@ -705,6 +705,8 @@ class PlayerBookingController extends Controller
             $clash = Booking::query()
                 ->where('user_id', $playerId)
                 ->whereIn('status', ['pending', 'confirmed'])
+                // An event can need several courts at once, a player only one.
+                ->when($request->user()?->isOrganizer(), fn ($query) => $query->where('court_id', $court->id))
                 ->where('starts_at', '<', $endUtc->toDateTimeString())
                 ->where('ends_at', '>', $startLocal->setTimezone('UTC')->toDateTimeString())
                 ->with('court')
@@ -750,7 +752,8 @@ class PlayerBookingController extends Controller
             );
         }
 
-        if (! PlayerProfile::query()->where('user_id', $user->id)->exists()) {
+        // Organizers book courts for their events and may not play themselves.
+        if (! $user->isOrganizer() && ! PlayerProfile::query()->where('user_id', $user->id)->exists()) {
             return $this->errorResponse(
                 message: 'Finish setting up your player profile before you book a court.',
                 code: Response::HTTP_FORBIDDEN,
@@ -783,6 +786,18 @@ class PlayerBookingController extends Controller
         }
 
         return $methods;
+    }
+
+    /**
+     * Whether a booking, a session or a tournament has the court. The caller
+     * must hold a transaction: the court row stays locked until it ends.
+     */
+    protected function isTaken(Court $court, CarbonImmutable $start, CarbonImmutable $end): bool
+    {
+        Court::query()->lockForUpdate()->find($court->id);
+
+        return $this->overlap($court, $start, $end) !== null
+            || $this->availability->hasConflictingEvent($court, $start, $end);
     }
 
     protected function overlap(Court $court, CarbonImmutable $start, CarbonImmutable $end): ?Booking

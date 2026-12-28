@@ -6,9 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Club;
 use App\Models\Tenant;
-use App\Models\TenantUser;
+use App\Models\User;
 use App\Support\Compat\CommunityView;
 use App\Support\Compat\OrganizerLedgerView;
+use App\Support\EventMoneyAccess;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -26,7 +27,9 @@ class OrganizerMoneyController extends Controller
     use ApiResponse;
 
     /**
-     * `GET /organizers/:type/:id/payments?from=&to=&kind=`
+     * `GET /organizers/:type/:id/payments?from=&to=&kind=&search=&page=&per_page=&sort_by=&sort_direction=`
+     * Server-side filtered, sorted and paginated. The summary always covers
+     * the filtered set, never just the visible page.
      */
     public function payments(Request $request, string $type, int $id): JsonResponse
     {
@@ -59,11 +62,59 @@ class OrganizerMoneyController extends Controller
             ));
         }
 
-        return $this->successResponse(data: $entries);
+        $search = mb_strtolower(trim((string) $request->query('search', '')));
+
+        if ($search !== '') {
+            $entries = array_values(array_filter(
+                $entries,
+                fn (array $entry): bool => str_contains(mb_strtolower((string) $entry['description']), $search)
+                    || str_contains(mb_strtolower((string) $entry['payer']), $search)
+                    || str_contains(mb_strtolower((string) ($entry['reference_number'] ?? '')), $search),
+            ));
+        }
+
+        $sortBy = in_array($request->query('sort_by'), ['received_at', 'amount'], true)
+            ? (string) $request->query('sort_by')
+            : 'received_at';
+        $direction = strtolower((string) $request->query('sort_direction', 'desc')) === 'asc' ? 'asc' : 'desc';
+
+        usort($entries, function (array $a, array $b) use ($sortBy, $direction): int {
+            $cmp = $sortBy === 'amount'
+                ? (float) $a['amount'] <=> (float) $b['amount']
+                : strcmp((string) $a['received_at'], (string) $b['received_at']);
+
+            return $direction === 'asc' ? $cmp : -$cmp;
+        });
+
+        $totalAmount = 0.0;
+
+        foreach ($entries as $entry) {
+            $totalAmount += (float) $entry['amount'] - (float) $entry['refunded'];
+        }
+
+        $perPage = min(max($request->integer('per_page', 20), 1), 100);
+        $total = count($entries);
+        $lastPage = max(1, (int) ceil($total / $perPage));
+        $page = min(max($request->integer('page', 1), 1), $lastPage);
+        $slice = array_slice($entries, ($page - 1) * $perPage, $perPage);
+
+        return $this->successResponse(
+            data: $slice,
+            meta: [
+                'current_page' => $page,
+                'last_page' => $lastPage,
+                'per_page' => $perPage,
+                'total' => $total,
+                'summary' => [
+                    'count' => $total,
+                    'total_amount' => number_format($totalAmount, 2, '.', ''),
+                ],
+            ],
+        );
     }
 
     /**
-     * `GET /organizers/:type/:id/reports/revenue?from=&to=`
+     * `GET /organizers/:type/:id/reports/revenue?from=&to=&kind=`
      */
     public function revenue(Request $request, string $type, int $id): JsonResponse
     {
@@ -86,10 +137,19 @@ class OrganizerMoneyController extends Controller
             return $invalid;
         }
 
+        $kind = trim((string) $request->query('kind', ''));
         $entries = OrganizerLedgerView::entries($type, $id, $from, $to);
 
+        if ($kind !== '') {
+            $entries = array_values(array_filter(
+                $entries,
+                fn (array $entry): bool => $entry['kind'] === $kind,
+            ));
+        }
+
         return $this->successResponse(
-            data: OrganizerLedgerView::report($from->toDateString(), $to->toDateString(), $entries),
+            data: OrganizerLedgerView::report($from->toDateString(), $to->toDateString(), $entries)
+                + ['pending' => OrganizerLedgerView::pending($type, $id)],
         );
     }
 
@@ -114,6 +174,14 @@ class OrganizerMoneyController extends Controller
                 : [$tenant, null];
         }
 
+        if ($type === 'personal') {
+            $user = User::query()->find($id);
+
+            return $user === null
+                ? [null, $this->errorResponse(message: 'Organizer not found.', code: Response::HTTP_NOT_FOUND)]
+                : [$user, null];
+        }
+
         return [null, $this->errorResponse(message: 'Club not found.', code: Response::HTTP_NOT_FOUND)];
     }
 
@@ -125,18 +193,22 @@ class OrganizerMoneyController extends Controller
             return false;
         }
 
+        // Platform admins read every host's ledger to settle disputes.
+        if ($user->isAdmin() || $user->isSysadmin()) {
+            return true;
+        }
+
         if ($type === 'community') {
             $club = Club::query()->find($id);
 
             return $club !== null && $user->isOrganizer() && CommunityView::canManageCommunity($club, (int) $user->id);
         }
 
-        return TenantUser::query()
-            ->where('tenant_id', $id)
-            ->where('user_id', $user->id)
-            ->where('status', 'active')
-            ->whereHas('role', fn ($query) => $query->where('name', 'owner'))
-            ->exists();
+        if ($type === 'personal') {
+            return (int) $user->id === $id && $user->isOrganizer();
+        }
+
+        return EventMoneyAccess::hasVenueRole($id, (int) $user->id, ['manager']);
     }
 
     /**

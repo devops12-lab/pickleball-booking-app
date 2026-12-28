@@ -45,26 +45,34 @@ describe('SysAdmin Web Panel (/sysadmin/panel)', function (): void {
             'password' => 'Password123!',
         ])->assertSessionHasErrors('email');
 
-        $this->assertGuest('web');
+        $this->assertGuest('sysadmin');
 
-        $this->actingAs($this->superAdmin, 'web')
+        $this->actingAs($this->superAdmin, 'sysadmin')
             ->get('/sysadmin/panel')
             ->assertRedirect(route('sysadmin.panel.login'))
             ->assertSessionHasErrors('email');
 
-        $this->actingAs($this->player, 'web')
+        $this->actingAs($this->player, 'sysadmin')
             ->get('/sysadmin/panel')
             ->assertRedirect(route('sysadmin.panel.login'));
 
         // Login page renders for non-sysadmin sessions (no redirect loop).
-        $this->actingAs($this->player, 'web')
+        $this->actingAs($this->player, 'sysadmin')
             ->get('/sysadmin/login')
             ->assertOk();
 
         // JSON panel API keeps returning a JSON 403 for the panel script.
-        $this->actingAs($this->player, 'web')
+        $this->actingAs($this->player, 'sysadmin')
             ->getJson('/sysadmin/panel/api/health')
             ->assertForbidden();
+    });
+
+    test('being signed in to the main app does not open the panel', function (): void {
+        $this->actingAs($this->sysadmin, 'web')
+            ->get('/sysadmin/panel')
+            ->assertRedirect(route('sysadmin.panel.login'));
+
+        $this->getJson('/sysadmin/panel/api/health')->assertUnauthorized();
     });
 
     test('unauthenticated /sysadmin root and panel API respond appropriately', function (): void {
@@ -79,7 +87,7 @@ describe('SysAdmin Web Panel (/sysadmin/panel)', function (): void {
             'password' => 'Password123!',
         ])->assertRedirect(route('sysadmin.panel'));
 
-        $this->assertAuthenticatedAs($this->sysadmin, 'web');
+        $this->assertAuthenticatedAs($this->sysadmin, 'sysadmin');
 
         $panel = $this->get('/sysadmin/panel');
         $panel->assertOk()
@@ -95,11 +103,11 @@ describe('SysAdmin Web Panel (/sysadmin/panel)', function (): void {
         $this->post('/sysadmin/logout')
             ->assertRedirect(route('sysadmin.panel.login'));
 
-        $this->assertGuest('web');
+        $this->assertGuest('sysadmin');
     });
 
     test('same-origin /sysadmin/panel/api endpoints work over web session on any host (e.g. Herd .test) and use .env locally', function (): void {
-        $this->actingAs($this->sysadmin, 'web');
+        $this->actingAs($this->sysadmin, 'sysadmin');
 
         $this->getJson('http://pickleball-booking-app.test/sysadmin/panel/api/health')->assertOk();
         $this->getJson('http://pickleball-booking-app.test/sysadmin/panel/api/logs/audit')->assertOk();

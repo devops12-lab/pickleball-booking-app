@@ -30,7 +30,13 @@ class SyncPushRequest extends FormRequest
             'operations.*.depends_on_operation_id' => ['nullable', 'string', 'max:64'],
             'operations.*.operation' => ['required', 'string', Rule::in(['CREATE', 'UPDATE', 'DELETE', 'create', 'update', 'delete'])],
             'operations.*.base_version' => ['nullable', 'integer', 'min:0'],
-            'operations.*.payload' => ['required', 'array'],
+            // Present but may be empty: a result decided by the score sends no fields.
+            'operations.*.payload' => ['present', 'array', function (string $attribute, mixed $value, \Closure $fail): void {
+                // One change is a few fields; anything far larger isn't a real change.
+                if (is_array($value) && strlen((string) json_encode($value)) > (int) config('sync.max_operation_bytes', 16384)) {
+                    $fail('This change is too large to sync.');
+                }
+            }],
         ];
     }
 }

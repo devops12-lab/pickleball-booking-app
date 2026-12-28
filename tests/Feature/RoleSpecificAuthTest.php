@@ -7,6 +7,7 @@ use App\Models\StaffInvitation;
 use App\Models\Tenant;
 use App\Models\TenantUser;
 use App\Models\User;
+use App\Models\UserAuthProvider;
 use App\Services\Auth\GoogleAuthenticationService;
 use Database\Seeders\PlatformAdminSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -289,6 +290,8 @@ describe('Facility Staff Authentication', function (): void {
             'name' => 'Dave Desk',
             'email' => 'dave@metro.test',
             'password' => Hash::make('Password123!'),
+            'auth_provider' => User::AUTH_PROVIDER_GOOGLE,
+            'google_id' => 'google-dave-id',
             'account_status' => 'active',
         ]);
         TenantUser::create([
@@ -296,6 +299,13 @@ describe('Facility Staff Authentication', function (): void {
             'user_id' => $staffUser->id,
             'role_id' => $this->staffRole->id,
             'status' => 'active',
+        ]);
+
+        UserAuthProvider::create([
+            'user_id' => $staffUser->id,
+            'provider' => 'google',
+            'provider_user_id' => 'google-dave-id',
+            'provider_email' => 'dave@metro.test',
         ]);
 
         GoogleAuthenticationService::fake([

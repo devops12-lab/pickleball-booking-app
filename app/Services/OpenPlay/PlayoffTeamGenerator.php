@@ -3,10 +3,12 @@
 namespace App\Services\OpenPlay;
 
 use App\Enums\CompetitionStage;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\OpenPlayTeam;
 use App\Models\OpenPlayTeamMember;
+use App\Support\OpenPlay\GroupPlayoffs;
 use App\Support\OpenPlay\RetriesTransactions;
 use Illuminate\Support\Collection;
 use RuntimeException;
@@ -51,20 +53,22 @@ class PlayoffTeamGenerator
         ?string $pairingStrategy = null,
         ?int $actorId = null,
         ?int $overrideQualifyCount = null,
+        ?OpenPlayGroup $group = null,
     ): Collection {
-        return $this->transaction(function () use ($session, $pairingStrategy, $actorId, $overrideQualifyCount): Collection {
+        return $this->transaction(function () use ($session, $pairingStrategy, $actorId, $overrideQualifyCount, $group): Collection {
             $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+            $group = $group?->fresh();
 
-            if ($locked->competitionStage() === CompetitionStage::Playoffs) {
-                throw new RuntimeException('Cannot regenerate playoff teams after the playoff bracket has already started.');
+            if (($group ?? $locked)->competitionStage() === CompetitionStage::Playoffs) {
+                throw new RuntimeException("The playoffs have already started, so the teams can't change.");
             }
 
-            $snapshot = $locked->qualificationSnapshots()->latest('id')->first();
+            $snapshot = $this->qualificationService->latestSnapshot($locked, $group);
             if ($snapshot === null || ($overrideQualifyCount !== null && (int) $snapshot->qualify_count !== $overrideQualifyCount)) {
-                $snapshot = $this->qualificationService->freezeStandings($locked, $actorId, $overrideQualifyCount);
+                $snapshot = $this->qualificationService->freezeStandings($locked, $actorId, $overrideQualifyCount, group: $group);
             }
 
-            $playoffConfig = is_array($locked->playoff_config) ? $locked->playoff_config : [];
+            $playoffConfig = GroupPlayoffs::config($locked, $group);
             $strategy = $pairingStrategy ?? (string) ($playoffConfig['pairing_strategy'] ?? $snapshot->pairing_strategy ?? 'balanced_seed');
             if (! in_array($strategy, self::PAIRING_STRATEGIES, true)) {
                 $strategy = 'balanced_seed';
@@ -76,12 +80,13 @@ class PlayoffTeamGenerator
                 ->values();
 
             if ($qualifiedRows->count() < 2) {
-                throw new RuntimeException('At least 2 qualified participants are required to build playoff teams.');
+                throw new RuntimeException('You need at least 2 qualified players to make playoff teams.');
             }
 
-            // Clear any previously generated draft playoff teams for this session.
+            // Clear the draft playoff teams made before, but never another group's.
             OpenPlayTeam::query()
                 ->where('open_play_session_id', $locked->id)
+                ->where('open_play_group_id', $group?->id)
                 ->where('is_playoff_team', true)
                 ->delete();
 
@@ -90,7 +95,9 @@ class PlayoffTeamGenerator
 
             if ($playMode === 'singles') {
                 $pairs = $qualifiedRows->map(fn (array $row): array => [$row])->values()->all();
-            } elseif ($this->shouldUseFixedPartners($locked)) {
+            } elseif ($group !== null && GroupPlayoffs::hasFixedTeams($locked)) {
+                $pairs = $this->fixedPairs($locked, $qualifiedRows);
+            } elseif ($group === null && $this->shouldUseFixedPartners($locked)) {
                 $pairs = $this->pairFixedPartners($locked, $qualifiedRows);
             } else {
                 if ($qualifiedRows->count() % 2 !== 0) {
@@ -98,7 +105,7 @@ class PlayoffTeamGenerator
                 }
 
                 if ($qualifiedRows->count() < 4) {
-                    throw new RuntimeException('At least 4 qualified players (2 doubles teams) are required for doubles playoffs.');
+                    throw new RuntimeException('You need at least 4 qualified players for doubles playoffs.');
                 }
 
                 [$pairs, $randomSeed] = $this->pairIndividuals($qualifiedRows, $strategy);
@@ -129,9 +136,21 @@ class PlayoffTeamGenerator
                     })
                     ->implode(' / ');
 
+                // Two pairs can share the same first names, and team names are unique.
+                $isTaken = fn (string $name): bool => OpenPlayTeam::query()
+                    ->where('open_play_session_id', $locked->id)
+                    ->where('name', $name)
+                    ->exists();
+                $names = $names === '' ? "Seed #{$seed}" : $names;
+
+                foreach (["{$names} (seed {$seed})", "{$names} ({$group?->name}, seed {$seed})"] as $other) {
+                    $names = $isTaken($names) ? $other : $names;
+                }
+
                 $team = OpenPlayTeam::query()->create([
                     'open_play_session_id' => $locked->id,
-                    'name' => $names !== '' ? $names : "Seed #{$seed}",
+                    'open_play_group_id' => $group?->id,
+                    'name' => $names,
                     'seed' => $seed,
                     'is_playoff_team' => true,
                     'status' => 'active',
@@ -155,6 +174,7 @@ class PlayoffTeamGenerator
                 $actorId,
                 [
                     'snapshot_id' => $snapshot->id,
+                    'group' => $group?->name,
                     'pairing_strategy' => $strategy,
                     'random_seed' => $randomSeed,
                     'team_count' => $created->count(),
@@ -249,6 +269,26 @@ class PlayoffTeamGenerator
      */
     private function pairFixedPartners(OpenPlaySession $session, Collection $qualifiedRows): array
     {
+        $pairs = $this->fixedPairs($session, $qualifiedRows);
+
+        if (count($pairs) >= 2) {
+            return $pairs;
+        }
+
+        // Fall back to balanced_seed if fixed teams were incomplete.
+        [$fallback] = $this->pairIndividuals($qualifiedRows, 'balanced_seed');
+
+        return $fallback;
+    }
+
+    /**
+     * The registered teams with both partners qualified, best ranked first.
+     *
+     * @param  Collection<int, array<string, mixed>>  $qualifiedRows
+     * @return list<list<array<string, mixed>>>
+     */
+    private function fixedPairs(OpenPlaySession $session, Collection $qualifiedRows): array
+    {
         $rowByParticipant = $qualifiedRows->keyBy('participant_id');
         $existingTeams = OpenPlayTeam::query()
             ->where('open_play_session_id', $session->id)
@@ -257,7 +297,6 @@ class PlayoffTeamGenerator
             ->get();
 
         $pairs = [];
-        $usedIds = [];
 
         foreach ($existingTeams as $team) {
             $memberRows = [];
@@ -270,21 +309,12 @@ class PlayoffTeamGenerator
 
             if (count($memberRows) === 2) {
                 $pairs[] = $memberRows;
-                $usedIds[] = (int) $memberRows[0]['participant_id'];
-                $usedIds[] = (int) $memberRows[1]['participant_id'];
             }
         }
 
         // Sort fixed teams by their highest-ranked member.
         usort($pairs, fn (array $a, array $b): int => min($a[0]['rank'], $a[1]['rank']) <=> min($b[0]['rank'], $b[1]['rank']));
 
-        if (count($pairs) >= 2) {
-            return $pairs;
-        }
-
-        // Fall back to balanced_seed if fixed teams were incomplete.
-        [$fallback] = $this->pairIndividuals($qualifiedRows, 'balanced_seed');
-
-        return $fallback;
+        return $pairs;
     }
 }

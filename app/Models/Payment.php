@@ -17,12 +17,15 @@ class Payment extends Model
         'tenant_id',
         'booking_id',
         'user_id',
+        'payer_id',
+        'recorded_by',
         'amount',
         'currency',
         'payment_method',
         'transaction_reference',
         'status',
         'proof_attachment',
+        'idempotency_key',
     ];
 
     protected function casts(): array
@@ -40,6 +43,17 @@ class Payment extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /** The player the money came from. A guest has no account, so it can be empty. */
+    public function payer(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'payer_id');
+    }
+
+    public function recorder(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'recorded_by');
     }
 
     public function verification(): HasOne

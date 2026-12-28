@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Support\PersonName;
+use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -40,6 +42,14 @@ class PlayerProfile extends Model
             'location_verified' => 'boolean',
             'onboarded_at' => 'datetime',
         ];
+    }
+
+    /**
+     * The display name as people see it: every word starts with a capital. The stored text is kept as typed.
+     */
+    protected function displayName(): Attribute
+    {
+        return Attribute::make(get: fn (?string $value): ?string => $value === null ? null : PersonName::display($value));
     }
 
     public function user(): BelongsTo

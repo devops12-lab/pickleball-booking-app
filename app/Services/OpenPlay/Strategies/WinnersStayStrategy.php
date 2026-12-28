@@ -2,6 +2,7 @@
 
 namespace App\Services\OpenPlay\Strategies;
 
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
@@ -18,6 +19,7 @@ class WinnersStayStrategy extends FairQueueStrategy
         OpenPlaySession $session,
         Collection $rankedQueue,
         int $availableCourts,
+        ?OpenPlayGroup $group = null,
     ): Collection {
         $matchups = collect();
         $usedPlayerIds = [];
@@ -29,6 +31,7 @@ class WinnersStayStrategy extends FairQueueStrategy
         $recentMatches = OpenPlayMatch::query()
             ->where('open_play_session_id', $session->id)
             ->where('status', 'completed')
+            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
             ->whereNotNull('winner_side')
             ->orderByDesc('ended_at')
             ->limit($availableCourts)
@@ -88,7 +91,7 @@ class WinnersStayStrategy extends FairQueueStrategy
                 fn (OpenPlayParticipant $p) => in_array((int) $p->id, $usedPlayerIds, true)
             );
 
-            $fairQueue = parent::generateMatchups($session, $available, $remaining);
+            $fairQueue = parent::generateMatchups($session, $available, $remaining, $group);
             $matchups = $matchups->merge($fairQueue);
         }
 

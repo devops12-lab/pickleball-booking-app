@@ -6,8 +6,14 @@ use App\Models\Court;
 use App\Models\GameMatch;
 use App\Models\MatchPlayer;
 use App\Models\Tournament;
+use App\Models\TournamentCategory;
 use App\Models\TournamentMatch;
 use App\Models\TournamentParticipant;
+use App\Services\UmpireAssignmentManager;
+use App\Support\Tournaments\CourtRules;
+use App\Support\Tournaments\Divisions;
+use App\Support\Tournaments\DrawFormats;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -26,15 +32,28 @@ class TournamentDraw
     /** @var array<int, TournamentParticipant> */
     private static array $activeParticipants = [];
 
-    /** @var list<int>|null */
-    private static ?array $activeCourtIds = null;
+    private static ?CourtRules $activeRules = null;
+
+    /** @var array<int, int> Matches given to each court while a draw is made. */
+    private static array $activeLoad = [];
 
     /**
+     * Make the draw of the tournament, or of one of its divisions. Divisions
+     * after the first carry on where the last court was given out.
+     *
      * @param  Collection<int, TournamentParticipant>  $entries
      */
-    public static function build(Tournament $tournament, Collection $entries): void
-    {
-        self::$courtCursor = 0;
+    public static function build(
+        Tournament $tournament,
+        Collection $entries,
+        ?TournamentCategory $division = null,
+        bool $isFirst = true,
+    ): void {
+        if ($isFirst) {
+            self::$courtCursor = 0;
+            self::$activeLoad = [];
+        }
+
         $seeded = $entries->values();
         self::$drawing = true;
         self::$activeTournament = $tournament;
@@ -42,59 +61,143 @@ class TournamentDraw
         foreach ($seeded as $entry) {
             self::$activeParticipants[(int) $entry->id] = $entry;
         }
-        $rawCourts = is_array($tournament->court_ids) ? array_values($tournament->court_ids) : [];
-        if ($rawCourts === []) {
-            $rawCourts = Court::query()
-                ->where('tenant_id', $tournament->venue_id ?? $tournament->tenant_id)
-                ->pluck('id')
-                ->all();
-        }
-        self::$activeCourtIds = array_values(array_map('intval', $rawCourts));
+        self::$activeRules = CourtRules::of($tournament);
 
         try {
-            match (CompetitionView::format($tournament->format)) {
-                'round_robin' => self::roundRobin($tournament, $seeded, 'round_robin', null),
-                'pool_knockout' => self::pools($tournament, $seeded),
-                default => self::knockout($tournament, $seeded),
+            $format = CompetitionView::format($division?->format ?? $tournament->format);
+
+            match (true) {
+                $format === DrawFormats::ROUND_ROBIN => self::roundRobin($tournament, $division, $seeded, 'round_robin', null),
+                DrawFormats::hasPools($format) => self::pools($tournament, $division, $seeded),
+                default => self::bracket($tournament, $division, $seeded),
             };
         } finally {
             self::$drawing = false;
             self::$activeTournament = null;
             self::$activeParticipants = [];
-            self::$activeCourtIds = null;
+            self::$activeRules = null;
         }
+    }
+
+    /** The matches of one draw: a division's, or all of them when there are none. */
+    private static function slots(int $tournamentId, ?int $divisionId): Builder
+    {
+        return TournamentMatch::query()
+            ->where('tournament_id', $tournamentId)
+            ->when($divisionId !== null, fn (Builder $query) => $query->where('tournament_category_id', $divisionId));
+    }
+
+    private static function divisionOf(TournamentMatch $slot, Tournament $tournament): ?TournamentCategory
+    {
+        return Divisions::find($tournament, $slot->tournament_category_id);
     }
 
     /**
      * @param  Collection<int, TournamentParticipant>  $seeded
      */
-    private static function knockout(Tournament $tournament, Collection $seeded): void
+    private static function bracket(Tournament $tournament, ?TournamentCategory $division, Collection $seeded): void
+    {
+        $format = CompetitionView::format($division?->format ?? $tournament->format);
+
+        DrawFormats::isDouble($format)
+            ? self::doubleElimination($tournament, $division, $seeded)
+            : self::knockout($tournament, $division, $seeded);
+    }
+
+    /**
+     * The winners bracket is seeded like a single elimination. A first loss drops
+     * a team into the losers bracket, whose winner plays the grand final. When
+     * that team wins it, both have lost once and the reset match decides.
+     *
+     * @param  Collection<int, TournamentParticipant>  $seeded
+     */
+    private static function doubleElimination(Tournament $tournament, ?TournamentCategory $division, Collection $seeded): void
     {
         $size = self::bracketSize($seeded->count());
         $rounds = (int) round(log($size, 2));
-        $order = self::seedOrder($size);
-        /** @var array<int, array<int, TournamentMatch>> $roundsMap */
-        $roundsMap = [];
+        $losersRounds = ($rounds - 1) * 2;
+        $slotFor = fn (string $side, int $round, int $slot): TournamentMatch => self::create(
+            $tournament,
+            $division,
+            'knockout',
+            null,
+            $round,
+            $slot,
+            $side,
+            DrawFormats::doubleRoundName($side, $round, $rounds, $losersRounds),
+        );
+        /** @var array<int, list<TournamentMatch>> $winners */
+        $winners = [];
+        /** @var array<int, list<TournamentMatch>> $losers */
+        $losers = [];
 
         for ($round = 1; $round <= $rounds; $round++) {
-            $count = intdiv($size, 2 ** $round);
-            for ($slot = 0; $slot < $count; $slot++) {
-                $roundsMap[$round][$slot] = self::create($tournament, 'knockout', null, $round, $slot + 1);
+            for ($slot = 0; $slot < intdiv($size, 2 ** $round); $slot++) {
+                $winners[$round][$slot] = $slotFor('winners', $round, $slot + 1);
             }
         }
 
-        foreach ($roundsMap as $round => $matches) {
-            if ($round === $rounds) {
-                continue;
+        for ($round = 1; $round <= $losersRounds; $round++) {
+            for ($slot = 0; $slot < intdiv($size, 2 ** (intdiv($round + 1, 2) + 1)); $slot++) {
+                $losers[$round][$slot] = $slotFor('losers', $round, $slot + 1);
             }
+        }
 
+        $final = $slotFor('grand_final', $rounds + 1, 1);
+
+        if ($division?->grand_final_reset ?? $tournament->grand_final_reset ?? true) {
+            $slotFor('grand_final_reset', $rounds + 2, 1);
+        }
+
+        foreach ($winners as $round => $matches) {
             foreach ($matches as $slot => $match) {
-                $next = $roundsMap[$round + 1][intdiv($slot, 2)];
+                $next = $round < $rounds ? $winners[$round + 1][intdiv($slot, 2)] : $final;
                 $match->next_match_id = $next->id;
-                $match->next_side = $slot % 2;
+                $match->next_side = $round < $rounds ? $slot % 2 : 0;
+
+                if ($losersRounds === 0) {
+                    // With two teams the loser goes straight to the grand final.
+                    $drop = $final;
+                    $side = 1;
+                } elseif ($round === 1) {
+                    $drop = $losers[1][intdiv($slot, 2)];
+                    $side = $slot % 2;
+                } else {
+                    $row = $losers[($round - 1) * 2];
+                    // Every other round drops in from the far end, so teams that just met don't meet again.
+                    $drop = $row[$round % 2 === 0 ? count($row) - 1 - $slot : $slot];
+                    $side = 1;
+                }
+
+                $match->loser_next_match_id = $drop->id;
+                $match->loser_next_side = $side;
                 $match->save();
             }
         }
+
+        foreach ($losers as $round => $matches) {
+            foreach ($matches as $slot => $match) {
+                $row = $losers[$round + 1] ?? null;
+                $isSameSize = $row !== null && count($row) === count($matches);
+                $match->next_match_id = $row === null ? $final->id : $row[$isSameSize ? $slot : intdiv($slot, 2)]->id;
+                $match->next_side = $row === null ? 1 : ($isSameSize ? 0 : $slot % 2);
+                $match->save();
+            }
+        }
+
+        self::seat($winners, $seeded, $size);
+        self::settleMissingOpponents((int) $tournament->id, $division === null ? null : (int) $division->id);
+    }
+
+    /**
+     * Put the seeds in the first round, then move on whoever has no opponent.
+     *
+     * @param  array<int, array<int, TournamentMatch>>  $roundsMap
+     * @param  Collection<int, TournamentParticipant>  $seeded
+     */
+    private static function seat(array $roundsMap, Collection $seeded, int $size): void
+    {
+        $order = self::seedOrder($size);
 
         foreach ($roundsMap[1] as $slot => $match) {
             $first = $order[$slot * 2] ?? null;
@@ -111,8 +214,8 @@ class TournamentDraw
 
         // A bye moves its player forward immediately, including byes created
         // by another bye in the next round.
-        for ($round = 1; $round <= $rounds; $round++) {
-            foreach ($roundsMap[$round] as $match) {
+        foreach ($roundsMap as $matches) {
+            foreach ($matches as $match) {
                 if ($match->winner_id !== null) {
                     self::advance($match);
                 }
@@ -121,15 +224,95 @@ class TournamentDraw
     }
 
     /**
+     * A bye has no loser to drop, so a losers bracket match can be left with one
+     * team, or none. The team goes through and the match isn't played.
+     */
+    private static function settleMissingOpponents(int $tournamentId, ?int $divisionId): void
+    {
+        do {
+            $slots = self::slots($tournamentId, $divisionId)->where('stage', 'knockout')->orderBy('id')->get();
+            $short = $slots->first(fn (TournamentMatch $slot): bool => $slot->bracket_side === 'losers'
+                && $slot->winner_id === null
+                && ! $slot->bye
+                && ($slot->participant1_id === null || $slot->participant2_id === null)
+                && ! self::canStillFill($slots, $slot, 0)
+                && ! self::canStillFill($slots, $slot, 1));
+
+            if ($short === null) {
+                return;
+            }
+
+            $short->bye = true;
+            $short->winner_id = $short->participant1_id ?? $short->participant2_id;
+            $short->status = $short->winner_id === null ? 'cancelled' : 'bye';
+            $short->save();
+
+            if ($short->winner_id !== null) {
+                self::advance($short);
+            }
+        } while (true);
+    }
+
+    /**
+     * Whether an earlier match can still send a team to an empty place.
+     *
+     * @param  Collection<int, TournamentMatch>  $slots
+     */
+    private static function canStillFill(Collection $slots, TournamentMatch $target, int $side): bool
+    {
+        if (($side === 0 ? $target->participant1_id : $target->participant2_id) !== null) {
+            return false;
+        }
+
+        return $slots->contains(fn (TournamentMatch $feeder): bool => ! $feeder->bye && (
+            ((int) $feeder->next_match_id === (int) $target->id && (int) $feeder->next_side === $side)
+            || ((int) $feeder->loser_next_match_id === (int) $target->id && (int) $feeder->loser_next_side === $side)
+        ));
+    }
+
+    /**
      * @param  Collection<int, TournamentParticipant>  $seeded
      */
-    private static function pools(Tournament $tournament, Collection $seeded): void
+    private static function knockout(Tournament $tournament, ?TournamentCategory $division, Collection $seeded): void
     {
-        $pools = max(2, min(4, (int) ($tournament->pools ?? 2)));
+        $size = self::bracketSize($seeded->count());
+        $rounds = (int) round(log($size, 2));
+        /** @var array<int, array<int, TournamentMatch>> $roundsMap */
+        $roundsMap = [];
+
+        for ($round = 1; $round <= $rounds; $round++) {
+            $count = intdiv($size, 2 ** $round);
+            for ($slot = 0; $slot < $count; $slot++) {
+                $roundsMap[$round][$slot] = self::create($tournament, $division, 'knockout', null, $round, $slot + 1);
+            }
+        }
+
+        foreach ($roundsMap as $round => $matches) {
+            if ($round === $rounds) {
+                continue;
+            }
+
+            foreach ($matches as $slot => $match) {
+                $next = $roundsMap[$round + 1][intdiv($slot, 2)];
+                $match->next_match_id = $next->id;
+                $match->next_side = $slot % 2;
+                $match->save();
+            }
+        }
+
+        self::seat($roundsMap, $seeded, $size);
+    }
+
+    /**
+     * @param  Collection<int, TournamentParticipant>  $seeded
+     */
+    private static function pools(Tournament $tournament, ?TournamentCategory $division, Collection $seeded): void
+    {
+        $pools = max(2, min(4, (int) ($division?->pools ?? $tournament->pools ?? 2)));
 
         foreach (self::snakePools($seeded->count(), $pools) as $index => $pool) {
             $entries = collect($pool)->map(fn (int $entry): TournamentParticipant => $seeded[$entry]);
-            self::roundRobin($tournament, $entries, 'pool', chr(65 + $index));
+            self::roundRobin($tournament, $division, $entries, 'pool', chr(65 + $index));
         }
     }
 
@@ -138,13 +321,14 @@ class TournamentDraw
      */
     private static function roundRobin(
         Tournament $tournament,
+        ?TournamentCategory $division,
         Collection $seeded,
         string $stage,
         ?string $pool,
     ): void {
         foreach (self::roundRobinPairs($seeded->count()) as $round => $pairs) {
             foreach ($pairs as $slot => [$first, $second]) {
-                $match = self::create($tournament, $stage, $pool, $round + 1, $slot + 1);
+                $match = self::create($tournament, $division, $stage, $pool, $round + 1, $slot + 1);
                 $match->participant1_id = $seeded[$first]->id;
                 $match->participant2_id = $seeded[$second]->id;
                 self::fill($match);
@@ -154,14 +338,20 @@ class TournamentDraw
 
     private static function create(
         Tournament $tournament,
+        ?TournamentCategory $division,
         string $stage,
         ?string $pool,
         int $round,
         int $slot,
+        string $side = 'winners',
+        ?string $name = null,
     ): TournamentMatch {
         return TournamentMatch::query()->create([
             'tournament_id' => $tournament->id,
+            'tournament_category_id' => $division?->id,
             'stage' => $stage,
+            'bracket_side' => $side,
+            'round_name' => $name,
             'pool' => $pool,
             'round_number' => $round,
             'match_number' => $slot,
@@ -177,7 +367,7 @@ class TournamentDraw
 
         if ($hasBoth) {
             if ($match->court_id === null) {
-                $match->court_id = self::nextCourt($match->tournament_id);
+                $match->court_id = self::nextCourt($match);
             }
 
             // Both sides are known, so a slot that was waiting (or briefly
@@ -195,7 +385,8 @@ class TournamentDraw
         }
 
         $one = $match->participant1_id ?? $match->participant2_id;
-        $openingRound = $match->stage === 'knockout' && (int) $match->round_number === 1;
+        $openingRound = $match->stage === 'knockout' && (int) $match->round_number === 1
+            && ($match->bracket_side ?? 'winners') === 'winners';
 
         // Only the opening knockout round can have a bye. A later slot with
         // one known side is simply waiting for its other feeder match.
@@ -261,25 +452,27 @@ class TournamentDraw
             return null;
         }
 
+        $division = self::divisionOf($slot, $tournament);
+        $matchType = CompetitionView::matchType($division?->match_type ?? $tournament->match_type);
         $teamA = array_values(array_unique(array_filter([$one->user_id, $one->partner_id])));
         $teamB = array_values(array_unique(array_filter([$two->user_id, $two->partner_id])));
-        $size = CompetitionView::matchType($tournament->match_type) === 'singles' ? 1 : 2;
+        $size = $matchType === 'singles' ? 1 : 2;
 
         if (count($teamA) !== $size || count($teamB) !== $size || array_intersect($teamA, $teamB) !== []) {
             return null;
         }
 
-        $createGame = function () use ($slot, $teamA, $teamB, $tournament): GameMatch {
+        $createGame = function () use ($slot, $teamA, $teamB, $tournament, $division, $matchType): GameMatch {
             $game = GameMatch::query()->create([
-                'match_type' => CompetitionView::matchType($tournament->match_type),
+                'match_type' => $matchType,
                 'category' => 'tournament',
-                'format' => CompetitionView::game($tournament->game),
+                'format' => CompetitionView::game($division?->game ?? $tournament->game),
                 'status' => 'scheduled',
                 'venue_id' => $tournament->venue_id ?? $tournament->tenant_id,
                 'court_id' => $slot->court_id,
                 'tournament_id' => $tournament->id,
                 'first_serving' => 0,
-                'scorer_id' => $tournament->organizer_id,
+                'scorer_id' => app(UmpireAssignmentManager::class)->tournamentScorerId($tournament, $slot->court_id),
                 'created_by' => $tournament->organizer_id,
                 'score' => '',
             ]);
@@ -316,6 +509,12 @@ class TournamentDraw
                     "{$tournament->name}: your next match",
                     $pairing,
                     "/matches/{$game->id}",
+                    about: array_filter([
+                        'event_type' => 'tournament',
+                        'event_id' => (string) $tournament->id,
+                        'match_id' => (string) $game->id,
+                        'court_id' => $court === null ? null : (string) $court->id,
+                    ]),
                 );
             }
         }
@@ -375,9 +574,17 @@ class TournamentDraw
         $slot->status = 'completed';
         $slot->save();
 
+        $division = self::divisionOf($slot, $tournament);
+
+        if ($slot->stage === 'knockout' && self::isDoubleDraw($slot)) {
+            self::advanceDouble($tournament, $division, $slot, $winnerId);
+            app(UmpireAssignmentManager::class)->announceTournamentMatches($tournament);
+
+            return;
+        }
+
         if ($slot->stage === 'knockout') {
-            $rounds = (int) TournamentMatch::query()
-                ->where('tournament_id', $tournament->id)
+            $rounds = (int) self::slots((int) $tournament->id, $slot->tournament_category_id)
                 ->where('stage', 'knockout')
                 ->max('round_number');
 
@@ -389,8 +596,7 @@ class TournamentDraw
                 $thirdPlaceId = null;
 
                 if ($rounds >= 2) {
-                    $thirdPlaceId = TournamentMatch::query()
-                        ->where('tournament_id', $tournament->id)
+                    $thirdPlaceId = self::slots((int) $tournament->id, $slot->tournament_category_id)
                         ->where('stage', 'knockout')
                         ->where('round_number', $rounds - 1)
                         ->whereNotNull('winner_id')
@@ -402,20 +608,121 @@ class TournamentDraw
                         ->first();
                 }
 
-                $tournament->update([
-                    'champion_participant_id' => $winnerId,
-                    'runner_up_participant_id' => $loserId,
-                    'third_place_participant_id' => $thirdPlaceId,
-                    'status' => 'completed',
-                ]);
+                self::finish($tournament, $division, $winnerId, $loserId, $thirdPlaceId);
             } else {
                 self::advanceWinner($slot, $winnerId);
+                app(UmpireAssignmentManager::class)->announceTournamentMatches($tournament);
             }
 
             return;
         }
 
-        self::finishGroup($tournament, (string) $slot->stage);
+        self::finishGroup($tournament, $division, (string) $slot->stage);
+        app(UmpireAssignmentManager::class)->announceTournamentMatches($tournament);
+    }
+
+    /** Whether the match is part of a double elimination draw. */
+    private static function isDoubleDraw(TournamentMatch $slot): bool
+    {
+        return self::slots((int) $slot->tournament_id, $slot->tournament_category_id)
+            ->where('stage', 'knockout')
+            ->where('bracket_side', 'grand_final')
+            ->exists();
+    }
+
+    /** Move both teams on: the winner forward, the loser of a first loss to the losers bracket. */
+    private static function advanceDouble(
+        Tournament $tournament,
+        ?TournamentCategory $division,
+        TournamentMatch $slot,
+        int $winnerId,
+    ): void {
+        $loserId = (int) $slot->participant1_id === $winnerId ? $slot->participant2_id : $slot->participant1_id;
+        $loserId = $loserId === null ? null : (int) $loserId;
+
+        if (! in_array($slot->bracket_side, ['grand_final', 'grand_final_reset'], true)) {
+            self::advanceWinner($slot, $winnerId);
+
+            if ($slot->loser_next_match_id !== null && $loserId !== null) {
+                self::place((int) $slot->loser_next_match_id, (int) $slot->loser_next_side, $loserId);
+            }
+
+            self::settleMissingOpponents((int) $tournament->id, $slot->tournament_category_id);
+
+            return;
+        }
+
+        $reset = $slot->bracket_side === 'grand_final_reset' ? null : self::slots((int) $tournament->id, $slot->tournament_category_id)
+            ->where('bracket_side', 'grand_final_reset')
+            ->whereNull('winner_id')
+            ->first();
+
+        // The first side comes unbeaten from the winners bracket.
+        if ($reset !== null && $winnerId === (int) $slot->participant2_id) {
+            $reset->participant1_id = $slot->participant1_id;
+            $reset->participant2_id = $slot->participant2_id;
+            $reset->save();
+            self::fill($reset);
+
+            return;
+        }
+
+        $reset?->update(['status' => 'cancelled', 'bye' => true]);
+
+        $lastLosers = self::slots((int) $tournament->id, $slot->tournament_category_id)
+            ->where('bracket_side', 'losers')
+            ->orderByDesc('round_number')
+            ->first();
+        $third = $lastLosers?->winner_id === null
+            ? null
+            : ((int) $lastLosers->winner_id === (int) $lastLosers->participant1_id ? $lastLosers->participant2_id : $lastLosers->participant1_id);
+
+        self::finish($tournament, $division, $winnerId, $loserId, $third === null ? null : (int) $third);
+    }
+
+    /**
+     * A draw has its champion. A tournament with divisions ends when the last of
+     * them does, and has a champion of its own only when there is just one.
+     */
+    private static function finish(
+        Tournament $tournament,
+        ?TournamentCategory $division,
+        int $championId,
+        ?int $runnerUpId,
+        ?int $thirdPlaceId,
+    ): void {
+        $result = [
+            'champion_participant_id' => $championId,
+            'runner_up_participant_id' => $runnerUpId,
+            'third_place_participant_id' => $thirdPlaceId,
+            'status' => 'completed',
+        ];
+
+        if ($division === null) {
+            $tournament->update($result);
+
+            return;
+        }
+
+        $division->update($result);
+        self::finishTournament($tournament);
+    }
+
+    /** End the tournament once every division that is played has a champion. */
+    public static function finishTournament(Tournament $tournament): void
+    {
+        $played = $tournament->divisions()->where('status', '!=', 'cancelled')->get();
+
+        if ($played->isEmpty() || $played->contains(fn (TournamentCategory $division): bool => $division->status !== 'completed')) {
+            return;
+        }
+
+        $tournament->update([
+            'status' => 'completed',
+            ...($played->count() === 1 ? $played->first()->only([
+                'champion_participant_id', 'runner_up_participant_id', 'third_place_participant_id',
+            ]) : []),
+        ]);
     }
 
     public static function replaceVoided(GameMatch $game): void
@@ -431,34 +738,40 @@ class TournamentDraw
         $slot->status = 'scheduled';
         $slot->save();
         self::ensureMatch($slot);
+
+        if ($slot->tournament !== null) {
+            app(UmpireAssignmentManager::class)->announceTournamentMatches($slot->tournament);
+        }
     }
 
     private static function advanceWinner(TournamentMatch $slot, int $winnerId): void
     {
-        if ($slot->next_match_id === null) {
-            return;
+        if ($slot->next_match_id !== null) {
+            self::place((int) $slot->next_match_id, (int) $slot->next_side, $winnerId);
         }
+    }
 
-        $next = TournamentMatch::query()->find($slot->next_match_id);
+    private static function place(int $slotId, int $side, int $entryId): void
+    {
+        $next = TournamentMatch::query()->find($slotId);
 
         if ($next === null) {
             return;
         }
 
-        if ((int) $slot->next_side === 0) {
-            $next->participant1_id = $winnerId;
+        if ($side === 0) {
+            $next->participant1_id = $entryId;
         } else {
-            $next->participant2_id = $winnerId;
+            $next->participant2_id = $entryId;
         }
 
         $next->save();
         self::fill($next);
     }
 
-    private static function finishGroup(Tournament $tournament, string $stage): void
+    private static function finishGroup(Tournament $tournament, ?TournamentCategory $division, string $stage): void
     {
-        $slots = TournamentMatch::query()
-            ->where('tournament_id', $tournament->id)
+        $slots = self::slots((int) $tournament->id, $division === null ? null : (int) $division->id)
             ->where('stage', $stage)
             ->get();
 
@@ -467,7 +780,7 @@ class TournamentDraw
         }
 
         $tournament->load('matches');
-        $tables = CompetitionView::standings($tournament);
+        $tables = CompetitionView::standings($division === null ? $tournament : Divisions::scoped($tournament, $division));
 
         if ($stage === 'round_robin') {
             $rows = $tables[0]['rows'] ?? [];
@@ -476,19 +789,19 @@ class TournamentDraw
             $thirdPlace = $rows[2]['entry']['id'] ?? null;
 
             if ($champion !== null) {
-                $tournament->update([
-                    'champion_participant_id' => (int) $champion,
-                    'runner_up_participant_id' => $runnerUp !== null ? (int) $runnerUp : null,
-                    'third_place_participant_id' => $thirdPlace !== null ? (int) $thirdPlace : null,
-                    'status' => 'completed',
-                ]);
+                self::finish(
+                    $tournament,
+                    $division,
+                    (int) $champion,
+                    $runnerUp !== null ? (int) $runnerUp : null,
+                    $thirdPlace !== null ? (int) $thirdPlace : null,
+                );
             }
 
             return;
         }
 
-        $alreadyDrawn = TournamentMatch::query()
-            ->where('tournament_id', $tournament->id)
+        $alreadyDrawn = self::slots((int) $tournament->id, $division === null ? null : (int) $division->id)
             ->where('stage', 'knockout')
             ->exists();
 
@@ -518,34 +831,86 @@ class TournamentDraw
             ->filter()
             ->values();
 
-        self::$courtCursor = 0;
-        self::knockout($tournament, $seeded);
+        self::bracket($tournament, $division, $seeded);
     }
 
-    public static function nextCourt(int $tournamentId): ?int
+    /**
+     * The court for a match whose teams are known. While a draw is made without
+     * court rules the courts take turns. Otherwise it is the allowed court with
+     * the fewest matches left to play.
+     */
+    public static function nextCourt(TournamentMatch $slot): ?int
     {
-        if (self::$drawing && self::$activeCourtIds !== null) {
-            $ids = self::$activeCourtIds;
-        } else {
-            $tournament = Tournament::query()->find($tournamentId);
-            $ids = is_array($tournament?->court_ids) ? array_values($tournament->court_ids) : [];
+        $isDrawing = self::$drawing && self::$activeTournament !== null && self::$activeRules !== null;
+        $tournament = $isDrawing ? self::$activeTournament : Tournament::query()->find($slot->tournament_id);
 
-            if ($ids === []) {
-                $ids = Court::query()
-                    ->where('tenant_id', $tournament?->venue_id ?? $tournament?->tenant_id)
-                    ->pluck('id')
-                    ->all();
-            }
+        if ($tournament === null) {
+            return null;
+        }
+
+        $rules = $isDrawing ? self::$activeRules : CourtRules::of($tournament);
+        $ids = $rules->courtIds();
+
+        if ($isDrawing && $rules->isEmpty()) {
+            return $ids === [] ? null : $ids[self::$courtCursor++ % count($ids)];
+        }
+
+        if (! $rules->isEmpty()) {
+            $ids = $rules->courtsFor(self::divisionOf($slot, $tournament), self::stageOf($slot), (int) $slot->round_number);
         }
 
         if ($ids === []) {
             return null;
         }
 
-        $id = $ids[self::$courtCursor % count($ids)];
-        self::$courtCursor++;
+        $load = $isDrawing ? self::$activeLoad : self::openMatches((int) $tournament->id, $slot->id === null ? null : (int) $slot->id);
+        // The first of equals wins, so the organizer's order of courts decides.
+        $court = array_reduce(
+            $ids,
+            fn (?int $best, int $id): int => $best === null || ($load[$id] ?? 0) < ($load[$best] ?? 0) ? $id : $best,
+        );
+        self::$activeLoad[$court] = (self::$activeLoad[$court] ?? 0) + 1;
 
-        return (int) $id;
+        return $court;
+    }
+
+    /** The stage of a match, as the court rules name it. */
+    public static function stageOf(TournamentMatch $slot): string
+    {
+        if ($slot->stage !== 'knockout') {
+            return 'group';
+        }
+
+        $bracket = self::slots((int) $slot->tournament_id, $slot->tournament_category_id)
+            ->where('stage', 'knockout')
+            ->get(['id', 'bracket_side', 'round_number']);
+
+        return CourtRules::stageOf(
+            $slot,
+            (int) $bracket->where('bracket_side', 'winners')->max('round_number'),
+            $bracket->contains('bracket_side', 'grand_final'),
+        );
+    }
+
+    /**
+     * Matches still to play on each court.
+     *
+     * @return array<int, int>
+     */
+    private static function openMatches(int $tournamentId, ?int $exceptSlotId): array
+    {
+        return TournamentMatch::query()
+            ->where('tournament_id', $tournamentId)
+            ->whereNotNull('court_id')
+            ->whereNotNull('participant1_id')
+            ->whereNotNull('participant2_id')
+            ->whereNull('winner_id')
+            ->when($exceptSlotId !== null, fn (Builder $query) => $query->whereKeyNot($exceptSlotId))
+            ->groupBy('court_id')
+            ->selectRaw('court_id, count(*) as open_matches')
+            ->pluck('open_matches', 'court_id')
+            ->map(fn ($count): int => (int) $count)
+            ->all();
     }
 
     private static function bracketSize(int $entries): int

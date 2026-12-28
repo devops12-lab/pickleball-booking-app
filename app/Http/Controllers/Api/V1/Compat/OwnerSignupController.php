@@ -22,6 +22,7 @@ use App\Services\Auth\AccountProvisioningService;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlatformView;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -306,6 +307,12 @@ class OwnerSignupController extends Controller
         $courts = (array) $request->input('courts', []);
         $owner = (array) $request->input('owner', []);
 
+        // A retry after a lost "venue created" answer: the code was used for this email
+        // and that person now owns a venue. Say so, instead of listing errors.
+        if ($signedIn === null && $this->wasAlreadyCreated($owner)) {
+            return $this->alreadyCreated();
+        }
+
         $name = trim((string) ($venue['name'] ?? ''));
         $latitude = $venue['latitude'] ?? null;
         $longitude = $venue['longitude'] ?? null;
@@ -439,12 +446,75 @@ class OwnerSignupController extends Controller
         $trialDays = (int) PlatformSetting::get('trial_days', 14);
         $timezone = 'Asia/Manila';
 
-        $result = DB::transaction(function () use (
+        try {
+            $result = $this->createVenue(
+                $signedIn, $newAccount, $ownerName, $ownerEmail, $ownerPassword, $verification,
+                $name, $slug, $phone, $contactEmail, $address, $chain, $barangayId,
+                $latitude, $longitude, $courtCount, $indoorOutdoor, $opensAt, $closesAt,
+                $hourlyRate, $plan, $trialDays, $timezone,
+            );
+        } catch (UniqueConstraintViolationException) {
+            // Two taps at once: the first created the account and venue, the unique indexes stopped the second.
+            return $this->alreadyCreated();
+        }
+
+        if ($result === null) {
+            return $this->alreadyCreated();
+        }
+
+        if ($newAccount) {
+            Auth::guard('web')->login($result['user']);
+
+            if ($request->hasSession()) {
+                $request->session()->regenerate();
+            }
+        }
+
+        NotificationService::notifyAdmins(
+            null,
+            'clubs',
+            'venue_signup',
+            'New venue signup',
+            "{$result['tenant']->name} signed up and is now live.",
+            "/venues/{$result['tenant']->id}",
+        );
+
+        return $this->successResponse(data: [
+            'club_id' => (string) $result['tenant']->id,
+            'club_slug' => $result['tenant']->slug,
+            'club_name' => $result['tenant']->name,
+            'status' => 'active',
+        ], code: Response::HTTP_CREATED);
+    }
+
+    /**
+     * Everything a new venue needs, in one transaction. `null` when the email
+     * code was used by another request while this one was checking.
+     *
+     * @param  array<string, GeoLocation>  $chain
+     * @return array{user: User, tenant: Tenant}|null
+     */
+    private function createVenue(
+        ?User $signedIn, bool $newAccount, string $ownerName, string $ownerEmail, string $ownerPassword, ?OwnerSignupCode $verification,
+        string $name, string $slug, string $phone, string $contactEmail, string $address, array $chain, string $barangayId,
+        mixed $latitude, mixed $longitude, int $courtCount, string $indoorOutdoor, string $opensAt, string $closesAt,
+        mixed $hourlyRate, ?SubscriptionPlan $plan, int $trialDays, string $timezone,
+    ): ?array {
+        return DB::transaction(function () use (
             $signedIn, $newAccount, $ownerName, $ownerEmail, $ownerPassword, $verification,
             $name, $slug, $phone, $contactEmail, $address, $chain, $barangayId,
             $latitude, $longitude, $courtCount, $indoorOutdoor, $opensAt, $closesAt,
             $hourlyRate, $plan, $trialDays, $timezone,
-        ): array {
+        ): ?array {
+            if ($newAccount) {
+                // One code, one venue: lock it so a second request for the same code waits, then sees it used.
+                $verification = OwnerSignupCode::query()->lockForUpdate()->find($verification->id);
+
+                if ($verification === null || $verification->isUsed()) {
+                    return null;
+                }
+            }
+
             $user = $signedIn ?? $this->provisioning->provisionPlayer([
                 'name' => $ownerName,
                 'email' => $ownerEmail,
@@ -568,30 +638,35 @@ class OwnerSignupController extends Controller
 
             return ['user' => $user, 'tenant' => $tenant];
         });
+    }
 
-        if ($newAccount) {
-            Auth::guard('web')->login($result['user']);
+    /**
+     * @param  array<string, mixed>  $owner
+     */
+    private function wasAlreadyCreated(array $owner): bool
+    {
+        $email = mb_strtolower(trim((string) ($owner['email'] ?? '')));
+        $verification = OwnerSignupCode::query()->find((int) ($owner['verification_id'] ?? 0));
 
-            if ($request->hasSession()) {
-                $request->session()->regenerate();
-            }
+        if ($email === '' || $verification === null || ! $verification->isUsed() || $verification->email !== $email) {
+            return false;
         }
 
-        NotificationService::notifyAdmins(
-            null,
-            'clubs',
-            'venue_signup',
-            'New venue signup',
-            "{$result['tenant']->name} signed up and is now live.",
-            "/venues/{$result['tenant']->id}",
-        );
+        return User::query()
+            ->where('email', $email)
+            ->whereHas('tenantUsers', fn ($query) => $query->whereHas('role', fn ($role) => $role->where('name', 'owner')))
+            ->exists();
+    }
 
-        return $this->successResponse(data: [
-            'club_id' => (string) $result['tenant']->id,
-            'club_slug' => $result['tenant']->slug,
-            'club_name' => $result['tenant']->name,
-            'status' => 'active',
-        ], code: Response::HTTP_CREATED);
+    private function alreadyCreated(): JsonResponse
+    {
+        $message = 'Your venue is already set up. Sign in to continue.';
+
+        return $this->errorResponse(
+            message: $message,
+            errors: ['already_created' => [$message]],
+            code: Response::HTTP_CONFLICT,
+        );
     }
 
     /**

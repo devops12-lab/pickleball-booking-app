@@ -19,7 +19,7 @@ class QueueView
      */
     public static function state(OpenPlaySession $session): array
     {
-        $session->loadMissing(['participants.user', 'courts', 'court', 'queueGames']);
+        $session->loadMissing(['participants.user.playerProfile', 'courts', 'court', 'queueGames']);
 
         $participants = $session->participants->keyBy('id');
         $games = $session->queueGames->sortBy('id');
@@ -129,7 +129,7 @@ class QueueView
         $profile = $participant->user?->playerProfile;
 
         return [
-            'id' => (string) $participant->user_id,
+            'id' => $participant->playerKey(),
             'name' => (string) ($participant->user?->name ?? 'Player'),
             'avatar_url' => Contract::avatarUrl($participant->user?->avatar),
             'avatar_style' => Contract::avatarStyle($participant->user),

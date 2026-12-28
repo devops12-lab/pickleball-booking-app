@@ -178,7 +178,6 @@ test('compat player-only endpoints reject all non-player roles', function (): vo
         '/api/v1/player/home',
         '/api/v1/player/profile',
         '/api/v1/player/clubs',
-        '/api/v1/player/bookings',
     ];
 
     foreach ($playerEndpoints as $url) {
@@ -187,6 +186,16 @@ test('compat player-only endpoints reject all non-player roles', function (): vo
         foreach (['owner', 'staff', 'organizer', 'admin', 'sysadmin'] as $role) {
             $this->actingAs($this->actors[$role])->getJson($url)->assertForbidden();
         }
+    }
+});
+
+test('players and organizers have their own court bookings but venue and platform accounts do not', function (): void {
+    foreach (['player' => $this->player, 'organizer' => $this->organizer] as $user) {
+        $this->actingAs($user)->getJson('/api/v1/player/bookings')->assertOk();
+    }
+
+    foreach (['owner', 'staff', 'admin', 'sysadmin'] as $role) {
+        $this->actingAs($this->actors[$role])->getJson('/api/v1/player/bookings')->assertForbidden();
     }
 });
 

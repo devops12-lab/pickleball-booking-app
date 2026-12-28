@@ -17,6 +17,7 @@ class Refund extends Model
         'reason',
         'status',
         'adjustment_type',
+        'idempotency_key',
     ];
 
     protected function casts(): array

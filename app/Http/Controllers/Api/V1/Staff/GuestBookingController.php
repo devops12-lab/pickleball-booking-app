@@ -10,7 +10,6 @@ use App\Models\Booking;
 use App\Models\Court;
 use App\Services\BookingAvailabilityService;
 use App\Services\TenantContextService;
-use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -74,7 +73,10 @@ class GuestBookingController extends Controller
         }
 
         $booking = DB::transaction(function () use ($validated, $tenantId, $court, $request) {
-            if ($this->availability->hasConflictingBooking($court, Carbon::parse($validated['starts_at']), Carbon::parse($validated['ends_at']))) {
+            // Lock the court row so two bookings can't pass the check together.
+            Court::query()->lockForUpdate()->find($court->id);
+
+            if (! $this->availability->isAvailable($court, $validated['starts_at'], $validated['ends_at'])) {
                 return null;
             }
 

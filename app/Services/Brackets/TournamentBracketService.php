@@ -3,13 +3,20 @@
 namespace App\Services\Brackets;
 
 use App\Models\Court;
+use App\Models\GameMatch;
 use App\Models\MatchResultAudit;
-use App\Models\TenantUser;
 use App\Models\Tournament;
+use App\Models\TournamentCategory;
 use App\Models\TournamentMatch;
 use App\Models\TournamentParticipant;
 use App\Models\User;
 use App\Services\Sync\SyncChangeTracker;
+use App\Support\Compat\CompetitionView;
+use App\Support\Compat\MatchEngine;
+use App\Support\Compat\TournamentDraw;
+use App\Support\EventPlace;
+use App\Support\PublicPlayer;
+use App\Support\Tournaments\Divisions;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -51,19 +58,7 @@ class TournamentBracketService
             return true;
         }
 
-        if ((int) $tournament->organizer_id === (int) $user->id) {
-            return true;
-        }
-
-        if ($tournament->tenant_id !== null) {
-            return TenantUser::query()
-                ->where('user_id', $user->id)
-                ->where('tenant_id', $tournament->tenant_id)
-                ->where('status', 'active')
-                ->exists();
-        }
-
-        return false;
+        return CompetitionView::canManage($tournament, (int) $user->id);
     }
 
     /**
@@ -75,7 +70,11 @@ class TournamentBracketService
     public function generate(Tournament $tournament, User $actor, array $options = []): array
     {
         if (! $this->canManage($actor, $tournament)) {
-            throw new AccessDeniedHttpException('You do not have permission to generate brackets for this tournament.');
+            throw new AccessDeniedHttpException("You don't have permission to make the draw for this tournament.");
+        }
+
+        if (Divisions::has($tournament)) {
+            throw new ConflictHttpException('This tournament has divisions, each with its own draw. Start it from the tournament page.');
         }
 
         return DB::transaction(function () use ($tournament, $actor, $options): array {
@@ -87,17 +86,21 @@ class TournamentBracketService
 
             if ($existingMatches->isNotEmpty()) {
                 $hasStarted = $existingMatches->contains(
-                    fn (TournamentMatch $m): bool => in_array($m->status, ['in_progress', 'completed', 'walkover'], true)
-                );
+                    fn (TournamentMatch $m): bool => in_array($m->status, ['in_progress', 'completed', 'walkover', 'disputed'], true)
+                ) || GameMatch::query()
+                    ->where('tournament_id', $lockedTournament->id)
+                    ->whereNotIn('status', ['scheduled', 'voided'])
+                    ->exists();
 
                 if ($hasStarted) {
-                    throw new ConflictHttpException('Bracket cannot be regenerated after matches have started or completed.');
+                    throw new ConflictHttpException("Matches have already started, so the draw can't be made again.");
                 }
 
                 if (! (bool) ($options['confirm_regenerate'] ?? false)) {
-                    throw new ConflictHttpException('A bracket already exists. Pass confirm_regenerate=true to regenerate before play begins.');
+                    throw new ConflictHttpException('This tournament already has a draw. Confirm that you want to replace it.');
                 }
 
+                GameMatch::query()->where('tournament_id', $lockedTournament->id)->delete();
                 TournamentMatch::query()->where('tournament_id', $lockedTournament->id)->delete();
             }
 
@@ -130,7 +133,7 @@ class TournamentBracketService
             };
 
             if ($uniqueEntries->count() < $minRequired) {
-                throw new UnprocessableEntityHttpException("At least {$minRequired} eligible participants are required for {$format}.");
+                throw new UnprocessableEntityHttpException("This format needs at least {$minRequired} confirmed entries.");
             }
 
             $seeded = $this->applySeeding($uniqueEntries, (string) ($lockedTournament->seeding_mode ?? 'rating'), $options['manual_seeds'] ?? null);
@@ -144,6 +147,8 @@ class TournamentBracketService
                 'round_robin' => $this->buildRoundRobin($lockedTournament, $seeded, $courtIds, $startsAt, 'round_robin', null),
                 'pool_play', 'pool_knockout', 'pool_double_elimination' => $this->buildPools($lockedTournament, $seeded, $courtIds, $startsAt),
             };
+
+            $this->settleMissingOpponents((int) $lockedTournament->id);
 
             $lockedTournament->status = 'in_progress';
             $lockedTournament->champion_participant_id = null;
@@ -185,11 +190,11 @@ class TournamentBracketService
     public function submitResult(Tournament $tournament, TournamentMatch $match, User $actor, array $data): array
     {
         if (! $this->canManage($actor, $tournament)) {
-            throw new AccessDeniedHttpException('You are not authorized to record official tournament match results.');
+            throw new AccessDeniedHttpException("You don't have permission to record results for this tournament.");
         }
 
         if ((int) $match->tournament_id !== (int) $tournament->id) {
-            throw new UnprocessableEntityHttpException('Match does not belong to this tournament.');
+            throw new UnprocessableEntityHttpException("That match isn't part of this tournament.");
         }
 
         return DB::transaction(function () use ($tournament, $match, $actor, $data): array {
@@ -198,23 +203,23 @@ class TournamentBracketService
 
             $isCorrection = (bool) ($data['is_correction'] ?? false);
             if (in_array($slot->status, ['completed', 'walkover'], true) && ! $isCorrection) {
-                throw new ConflictHttpException('This match already has an official result. Pass is_correction=true to correct it.');
+                throw new ConflictHttpException('This match already has an official result. Use the correction option to change it.');
             }
 
             if ($slot->participant1_id === null || $slot->participant2_id === null) {
-                throw new UnprocessableEntityHttpException('Both participants must be assigned before recording a result.');
+                throw new UnprocessableEntityHttpException('Both sides need to be known before you can record a result.');
             }
 
             $walkover = (bool) ($data['walkover'] ?? false);
             $score = trim((string) ($data['score'] ?? ''));
 
             if (! $walkover && ! $this->isValidScoreString($score)) {
-                throw new UnprocessableEntityHttpException('Invalid score format. Expected set scores like "11-7" or "11-8, 9-11, 11-6".');
+                throw new UnprocessableEntityHttpException('Enter the score like "11-7", or "11-8, 9-11, 11-6" for more than one game.');
             }
 
             $winnerId = (int) ($data['winner_id'] ?? 0);
             if (! in_array($winnerId, [(int) $slot->participant1_id, (int) $slot->participant2_id], true)) {
-                throw new UnprocessableEntityHttpException('Winner must be one of the match participants.');
+                throw new UnprocessableEntityHttpException('Choose one of the two sides as the winner.');
             }
 
             $loserId = $winnerId === (int) $slot->participant1_id
@@ -228,6 +233,12 @@ class TournamentBracketService
                 'version' => (int) ($slot->getAttributes()['version'] ?? 1),
             ];
 
+            $game = $slot->match_id === null ? null : GameMatch::query()->lockForUpdate()->find($slot->match_id);
+
+            if ($slot->winner_id !== null && (int) $slot->winner_id !== $winnerId) {
+                $this->ensureWinnerCanChange($slot, $game);
+            }
+
             $newVersion = $previousState['version'] + 1;
             $slot->score = $walkover ? ($score !== '' ? $score : 'W/O') : $score;
             $slot->winner_id = $winnerId;
@@ -238,17 +249,27 @@ class TournamentBracketService
             $slot->version = $newVersion;
             $slot->save();
 
-            // Advance winner into next match
-            if ($slot->next_match_id !== null) {
-                $this->advanceIntoSlot((int) $slot->next_match_id, (int) ($slot->next_side ?? 0), $winnerId);
+            if ($game === null && $slot->tournament_category_id !== null && Divisions::has($lockedTournament)) {
+                throw new ConflictHttpException('Open this match from the tournament page to score it.');
             }
 
-            // Advance loser into losers bracket (Double Elimination)
-            if ($slot->loser_next_match_id !== null) {
-                $this->advanceIntoSlot((int) $slot->loser_next_match_id, (int) ($slot->loser_next_side ?? 0), $loserId);
-            }
+            if ($game !== null) {
+                $this->recordOnLiveMatch($slot, $game, $actor, $winnerId, $walkover);
+            } else {
+                // Advance winner into next match
+                if ($slot->next_match_id !== null) {
+                    $this->advanceIntoSlot((int) $slot->next_match_id, (int) ($slot->next_side ?? 0), $winnerId);
+                }
 
-            $this->evaluateStageCompletion($lockedTournament, $slot, $winnerId, $loserId);
+                // Advance loser into losers bracket (Double Elimination)
+                if ($slot->loser_next_match_id !== null) {
+                    $this->advanceIntoSlot((int) $slot->loser_next_match_id, (int) ($slot->loser_next_side ?? 0), $loserId);
+                }
+
+                $this->settleMissingOpponents((int) $lockedTournament->id);
+                $this->evaluateStageCompletion($lockedTournament, $slot, $winnerId, $loserId);
+                $this->settleMissingOpponents((int) $lockedTournament->id);
+            }
 
             MatchResultAudit::query()->create([
                 'entity_type' => 'tournament_match',
@@ -279,6 +300,151 @@ class TournamentBracketService
     }
 
     /**
+     * Refuse a new winner once anything after this match depends on the old one.
+     */
+    private function ensureWinnerCanChange(TournamentMatch $slot, ?GameMatch $game): void
+    {
+        if ($game !== null && $game->status === 'completed') {
+            throw new ConflictHttpException("This result is official and already counts toward player ratings, so its winner can't be changed.");
+        }
+
+        if ($slot->stage === 'pool') {
+            $knockoutDrawn = TournamentMatch::query()
+                ->where('tournament_id', $slot->tournament_id)
+                ->where('stage', 'knockout')
+                ->exists();
+
+            if ($knockoutDrawn) {
+                throw new ConflictHttpException("The knockout round is already drawn from the pool results, so this winner can't be changed.");
+            }
+        }
+
+        $laterIds = array_filter([$slot->next_match_id, $slot->loser_next_match_id]);
+        $laterStarted = TournamentMatch::query()
+            ->whereIn('id', $laterIds)
+            ->lockForUpdate()
+            ->get()
+            ->contains(function (TournamentMatch $later): bool {
+                if ($later->winner_id !== null || in_array($later->status, ['in_progress', 'completed', 'walkover', 'disputed'], true)) {
+                    return true;
+                }
+
+                return $later->match_id !== null && GameMatch::query()
+                    ->whereKey($later->match_id)
+                    ->whereNotIn('status', ['scheduled', 'voided'])
+                    ->exists();
+            });
+
+        if ($laterStarted) {
+            throw new ConflictHttpException("The next match has already started, so this winner can't be changed.");
+        }
+    }
+
+    /**
+     * Draw matches are scored on a live match. Finish it with the same result
+     * so the scorer, the ratings and the bracket agree, and so the next
+     * round's live match is created.
+     */
+    private function recordOnLiveMatch(
+        TournamentMatch $slot,
+        GameMatch $game,
+        User $actor,
+        int $winnerId,
+        bool $walkover,
+    ): void {
+        if ($game->status === 'completed') {
+            $game->score = $slot->score;
+            $game->save();
+
+            return;
+        }
+
+        $status = $slot->status;
+        $winnerSide = $winnerId === (int) $slot->participant1_id ? 0 : 1;
+
+        if ($walkover || $game->status === 'voided') {
+            // Nobody played, so ratings stay as they are.
+            if ($game->status !== 'voided') {
+                $game->status = 'voided';
+                $game->void_reason = 'Walkover';
+                $game->ended_at ??= now();
+                $game->save();
+            }
+
+            TournamentDraw::recordWinner($slot, $winnerId, (string) $slot->score);
+        } elseif (! MatchEngine::completeWithWinner($game, (int) $actor->id, $winnerSide, $slot->score)) {
+            throw new ConflictHttpException('This match already has a result.');
+        }
+
+        $slot->refresh();
+        $slot->status = $status;
+        $slot->save();
+    }
+
+    /**
+     * Move a team on when its losers bracket opponent can never arrive. A bye
+     * in the winners bracket has no loser to send down, so without this the
+     * draw stops for any entry count that isn't 4, 8, 16 and so on.
+     */
+    private function settleMissingOpponents(int $tournamentId): void
+    {
+        do {
+            $changed = false;
+            $slots = TournamentMatch::query()
+                ->where('tournament_id', $tournamentId)
+                ->where('stage', 'knockout')
+                ->orderBy('id')
+                ->get();
+
+            foreach ($slots as $slot) {
+                if ($slot->bracket_side !== 'losers' || $slot->winner_id !== null || $slot->bye
+                    || ! in_array($slot->status, ['pending', 'ready', 'scheduled'], true)) {
+                    continue;
+                }
+
+                $teams = array_values(array_filter([$slot->participant1_id, $slot->participant2_id]));
+
+                if (count($teams) === 2
+                    || $this->canStillReceiveEntry($slots, $slot, 0)
+                    || $this->canStillReceiveEntry($slots, $slot, 1)) {
+                    continue;
+                }
+
+                $slot->bye = true;
+                $slot->winner_id = $teams[0] ?? null;
+                $slot->status = $teams === [] ? 'cancelled' : 'bye';
+                $slot->save();
+
+                if ($slot->winner_id !== null && $slot->next_match_id !== null) {
+                    $this->advanceIntoSlot((int) $slot->next_match_id, (int) ($slot->next_side ?? 0), (int) $slot->winner_id);
+                }
+
+                // Later rounds read the places this just changed.
+                $changed = true;
+
+                break;
+            }
+        } while ($changed);
+    }
+
+    /**
+     * Whether an earlier match can still send an entry to an empty place.
+     *
+     * @param  Collection<int, TournamentMatch>  $slots
+     */
+    private function canStillReceiveEntry(Collection $slots, TournamentMatch $target, int $side): bool
+    {
+        if (($side === 0 ? $target->participant1_id : $target->participant2_id) !== null) {
+            return false;
+        }
+
+        return $slots->contains(fn (TournamentMatch $feeder): bool => ! $feeder->bye && (
+            ((int) $feeder->next_match_id === (int) $target->id && (int) $feeder->next_side === $side)
+            || ((int) $feeder->loser_next_match_id === (int) $target->id && (int) $feeder->loser_next_side === $side)
+        ));
+    }
+
+    /**
      * Mark a tournament match result as disputed with audit logging.
      *
      * @return array<string, mixed>
@@ -292,7 +458,11 @@ class TournamentBracketService
             ->exists();
 
         if (! $isParticipant && ! $this->canManage($actor, $tournament)) {
-            throw new AccessDeniedHttpException('Only match participants or tournament organizers can dispute a result.');
+            throw new AccessDeniedHttpException('Only the players in this match and the organizers can dispute its result.');
+        }
+
+        if ((int) $match->tournament_id !== (int) $tournament->id) {
+            throw new UnprocessableEntityHttpException("That match isn't part of this tournament.");
         }
 
         return DB::transaction(function () use ($tournament, $match, $actor, $reason): array {
@@ -329,7 +499,7 @@ class TournamentBracketService
     public function updateSettings(Tournament $tournament, User $actor, array $data): array
     {
         if (! $this->canManage($actor, $tournament)) {
-            throw new AccessDeniedHttpException('Not authorized to update bracket settings.');
+            throw new AccessDeniedHttpException("You don't have permission to change this bracket.");
         }
 
         if (isset($data['format']) && in_array($data['format'], self::FORMATS, true)) {
@@ -369,7 +539,7 @@ class TournamentBracketService
     public function setPublication(Tournament $tournament, User $actor, bool $publish, ?string $visibility = null): array
     {
         if (! $this->canManage($actor, $tournament)) {
-            throw new AccessDeniedHttpException('Not authorized to publish or unpublish this bracket.');
+            throw new AccessDeniedHttpException("You don't have permission to share this bracket.");
         }
 
         if ($publish) {
@@ -400,14 +570,18 @@ class TournamentBracketService
     /**
      * Build the bracket payload for either organizers or sanitized public viewers.
      *
+     * Only people in the tournament see the full names of players who limited their
+     * profile, and why a result is disputed.
+     *
      * @return array<string, mixed>
      */
-    public function buildBracketPayload(Tournament $tournament, bool $includePrivate = false): array
+    public function buildBracketPayload(Tournament $tournament, bool $includePrivate = false, bool $isInTournament = false): array
     {
+        $isTrusted = $includePrivate || $isInTournament;
         $tournament->loadMissing(['tenant']);
 
         $entries = TournamentParticipant::query()
-            ->with(['user:id,name', 'partner:id,name'])
+            ->with(['user:id,name,avatar,gender', 'user.playerProfile', 'partner:id,name,avatar,gender', 'partner.playerProfile'])
             ->where('tournament_id', $tournament->id)
             ->orderByRaw('CASE WHEN seed IS NULL THEN 999999 ELSE seed END ASC')
             ->orderBy('id')
@@ -418,6 +592,8 @@ class TournamentBracketService
         $matches = TournamentMatch::query()
             ->with(['court:id,name'])
             ->where('tournament_id', $tournament->id)
+            // Places nobody can reach, and a reset match that wasn't needed.
+            ->where('status', '!=', 'cancelled')
             ->orderBy('stage')
             ->orderBy('bracket_side')
             ->orderBy('pool')
@@ -425,11 +601,12 @@ class TournamentBracketService
             ->orderBy('match_number')
             ->get();
 
-        $formatEntry = static function (?TournamentParticipant $p): ?array {
+        $formatEntry = static function (?TournamentParticipant $p) use ($isTrusted): ?array {
             if ($p === null) {
                 return null;
             }
-            $name = $p->team_name ?: trim(($p->user?->name ?? 'Player').($p->partner ? ' / '.$p->partner->name : ''));
+            $name = $p->team_name ?: PublicPlayer::card($p->user, $isTrusted)['name']
+                .($p->partner ? ' / '.PublicPlayer::card($p->partner, $isTrusted)['name'] : '');
 
             return [
                 'id' => (string) $p->id,
@@ -444,7 +621,13 @@ class TournamentBracketService
         $publicUrl = "{$publicBase}/tournaments/{$tournament->slug}/bracket"
             .($visibility === 'unlisted' && $shareToken ? "?token={$shareToken}" : '');
 
-        $standings = $this->computeStandings($entries, $matches, $formatEntry);
+        $divisions = Divisions::of($tournament);
+        $standings = $divisions->isEmpty()
+            ? $this->computeStandings($entries, $matches, $formatEntry)
+            : $divisions->flatMap(fn (TournamentCategory $division): array => array_map(
+                fn (array $table): array => $table + ['division_id' => (string) $division->id],
+                $this->computeStandings($entries, $matches->where('tournament_category_id', $division->id), $formatEntry),
+            ))->values()->all();
 
         $champion = $tournament->champion_participant_id ? $formatEntry($entryMap->get($tournament->champion_participant_id)) : null;
         $runnerUp = $tournament->runner_up_participant_id ? $formatEntry($entryMap->get($tournament->runner_up_participant_id)) : null;
@@ -468,7 +651,7 @@ class TournamentBracketService
                 'ends_at' => $tournament->ends_at?->toIso8601String(),
                 'venue' => [
                     'id' => $tournament->tenant_id !== null ? (string) $tournament->tenant_id : null,
-                    'name' => $tournament->tenant?->name ?? 'CourtFlex Venue',
+                    'name' => EventPlace::name($tournament),
                 ],
                 'visibility' => $visibility,
                 'published_at' => $tournament->published_at?->toIso8601String(),
@@ -481,11 +664,25 @@ class TournamentBracketService
                 'name' => $formatEntry($p)['name'] ?? 'Player',
                 'seed' => $p->seed !== null ? (int) $p->seed : null,
                 'status' => $p->status,
+                'division_id' => $p->tournament_category_id !== null ? (string) $p->tournament_category_id : null,
+            ])->values()->all(),
+            'divisions' => $divisions->map(fn (TournamentCategory $division): array => [
+                'id' => (string) $division->id,
+                'name' => $division->name,
+                'format' => $division->format,
+                'match_type' => $division->match_type,
+                'status' => Divisions::status($tournament, $division),
+                'podium' => $this->places(
+                    $formatEntry($entryMap->get($division->champion_participant_id)),
+                    $formatEntry($entryMap->get($division->runner_up_participant_id)),
+                    $formatEntry($entryMap->get($division->third_place_participant_id)),
+                ),
             ])->values()->all(),
             'matches' => $matches->map(fn (TournamentMatch $m): array => [
                 'id' => (string) $m->id,
                 'match_id' => $m->match_id !== null ? (string) $m->match_id : null,
                 'stage' => $m->stage,
+                'division_id' => $m->tournament_category_id !== null ? (string) $m->tournament_category_id : null,
                 'bracket_side' => $m->getAttributes()['bracket_side'] ?? 'winners',
                 'pool' => $m->pool,
                 'round' => (int) $m->round_number,
@@ -504,18 +701,29 @@ class TournamentBracketService
                 'loser_next_match_id' => ($m->getAttributes()['loser_next_match_id'] ?? null) !== null ? (string) $m->getAttributes()['loser_next_match_id'] : null,
                 'score' => $m->score,
                 'status' => $m->status,
-                'dispute_reason' => $m->getAttributes()['dispute_reason'] ?? null,
+                'dispute_reason' => $isTrusted ? ($m->getAttributes()['dispute_reason'] ?? null) : null,
                 'version' => (int) ($m->getAttributes()['version'] ?? 1),
             ])->values()->all(),
             'standings' => $standings,
             'champion' => $champion,
-            'podium' => array_values(array_filter([
-                $champion ? ['position' => 1, 'label' => 'Champion', 'entry' => $champion] : null,
-                $runnerUp ? ['position' => 2, 'label' => 'Runner-up', 'entry' => $runnerUp] : null,
-                $thirdPlace ? ['position' => 3, 'label' => '3rd Place', 'entry' => $thirdPlace] : null,
-            ])),
+            'podium' => $this->places($champion, $runnerUp, $thirdPlace),
             'last_updated_at' => $lastUpdated ? Carbon::parse($lastUpdated)->toIso8601String() : now()->toIso8601String(),
         ];
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $champion
+     * @param  array<string, mixed>|null  $runnerUp
+     * @param  array<string, mixed>|null  $thirdPlace
+     * @return list<array{position: int, label: string, entry: array<string, mixed>}>
+     */
+    private function places(?array $champion, ?array $runnerUp, ?array $thirdPlace): array
+    {
+        return array_values(array_filter([
+            $champion ? ['position' => 1, 'label' => 'Champion', 'entry' => $champion] : null,
+            $runnerUp ? ['position' => 2, 'label' => 'Runner-up', 'entry' => $runnerUp] : null,
+            $thirdPlace ? ['position' => 3, 'label' => '3rd Place', 'entry' => $thirdPlace] : null,
+        ]));
     }
 
     /**
@@ -766,6 +974,11 @@ class TournamentBracketService
                             $slot->loser_next_side = 1;
                         }
                     }
+                } else {
+                    // With two entries there is no losers bracket: the loser
+                    // gets a second chance in the grand final.
+                    $slot->loser_next_match_id = $grandFinal->id;
+                    $slot->loser_next_side = 1;
                 }
 
                 $slot->save();

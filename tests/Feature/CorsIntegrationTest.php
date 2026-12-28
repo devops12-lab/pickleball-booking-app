@@ -139,7 +139,7 @@ describe('Authentication & React Compatibility', function (): void {
         $response->assertStatus(401)
             ->assertHeader('Access-Control-Allow-Origin', 'http://localhost:5173')
             ->assertJsonPath('success', false)
-            ->assertJsonPath('message', 'Unauthenticated.');
+            ->assertJsonPath('message', 'Sign in to continue.');
     });
 
     test('unauthorized role request returns 403 standard JSON envelope with CORS headers', function (): void {

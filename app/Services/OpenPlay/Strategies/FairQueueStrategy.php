@@ -3,6 +3,7 @@
 namespace App\Services\OpenPlay\Strategies;
 
 use App\Contracts\OpenPlay\MatchmakingStrategy;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
 use App\Models\OpenPlaySession;
@@ -22,6 +23,7 @@ class FairQueueStrategy implements MatchmakingStrategy
         OpenPlaySession $session,
         Collection $rankedQueue,
         int $availableCourts,
+        ?OpenPlayGroup $group = null,
     ): Collection {
         $matchups = collect();
         $usedPlayerIds = [];
@@ -91,12 +93,20 @@ class FairQueueStrategy implements MatchmakingStrategy
         $history = $this->getRotationHistory($session, $ids);
 
         $bestMatchup = null;
-        $bestScore = PHP_FLOAT_MIN;
+        // Repeats push scores below zero in a long session. The best option still
+        // plays: a court never waits while enough players are free.
+        $bestScore = -INF;
 
         // Evaluate groups of 4 from the top candidates
         $groups = $this->generateGroups($ids, 4);
 
         foreach ($groups as $group) {
+            // Whoever is first in line always plays next, so fresh partners for
+            // others can't keep them waiting.
+            if ($group[0] !== $ids[0]) {
+                continue;
+            }
+
             // For each group of 4, evaluate 3 possible team splits
             $splits = [
                 [[$group[0], $group[1]], [$group[2], $group[3]]],

@@ -107,12 +107,14 @@ test('photos can be uploaded, reordered and removed from a court', function (): 
         ->assertJsonCount(1, 'data.images');
 });
 
-test('the last photo on a court cannot be removed', function (): void {
+test('an owner can remove the last photo on a court', function (): void {
     clubImageFixture($this, 1);
 
     $this->actingAs($this->owner)
         ->deleteJson("/api/v1/clubs/{$this->club->id}/courts/{$this->court->id}/images/{$this->court->images()->first()->id}")
-        ->assertUnprocessable();
+        ->assertOk();
+
+    expect($this->court->images()->count())->toBe(0);
 });
 
 test('the court listing carries its photos for the portal gallery', function (): void {

@@ -186,7 +186,8 @@ it('detects concurrent live scoring divergence, preserves history, and syncs acr
     MatchPlayer::create(['match_id' => $match->id, 'user_id' => $this->playerA->id, 'side' => 0, 'position' => 0]);
     MatchPlayer::create(['match_id' => $match->id, 'user_id' => $this->playerB->id, 'side' => 1, 'position' => 0]);
 
-    // Device 1 records rally at base_version 1 -> succeeds and bumps match version to 2
+    // Both devices last saw the match with no taps (base_version counts taps, as the app's match `version` does).
+    // Device 1 records a rally -> succeeds and bumps the match's sync version to 2
     $push1 = $this->actingAs($this->staff, 'sanctum')->postJson('/api/v1/sync/push', [
         'device_id' => 'ref-tablet-1',
         'operations' => [[
@@ -195,7 +196,7 @@ it('detects concurrent live scoring divergence, preserves history, and syncs acr
             'entity_type' => 'match_score_event',
             'entity_id' => (string) $match->id,
             'operation' => 'CREATE',
-            'base_version' => 1,
+            'base_version' => 0,
             'payload' => [
                 'match_id' => (string) $match->id,
                 'event_uuid' => 'ev-rally-1',
@@ -209,16 +210,16 @@ it('detects concurrent live scoring divergence, preserves history, and syncs acr
         ->assertJsonPath('data.results.0.status', 'applied')
         ->assertJsonPath('data.results.0.server_version', 2);
 
-    // Device 2 submits a stale concurrent score at base_version 1 -> creates score_divergence conflict
-    $push2 = $this->actingAs($this->playerA, 'sanctum')->postJson('/api/v1/sync/push', [
-        'device_id' => 'player-phone-2',
+    // Device 2 still thinks there are no taps -> creates score_divergence conflict
+    $push2 = $this->actingAs($this->staff, 'sanctum')->postJson('/api/v1/sync/push', [
+        'device_id' => 'ref-phone-2',
         'operations' => [[
             'id' => 'score-2',
             'idempotency_key' => 'ev-rally-2',
             'entity_type' => 'match_score_event',
             'entity_id' => (string) $match->id,
             'operation' => 'CREATE',
-            'base_version' => 1,
+            'base_version' => 0,
             'payload' => [
                 'match_id' => (string) $match->id,
                 'event_uuid' => 'ev-rally-2',

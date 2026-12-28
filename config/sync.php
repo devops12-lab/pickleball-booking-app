@@ -36,7 +36,16 @@ return [
     | Batch, Pull & Bootstrap Limits
     |--------------------------------------------------------------------------
     */
+    /*
+    | How long one device holds an open play session or tournament for offline
+    | running before the hold lapses (renewed each time the event is prepared).
+    */
+    'event_hold_hours' => (int) env('COURTFLEX_SYNC_EVENT_HOLD_HOURS', 24),
+
     'max_push_batch_size' => (int) env('COURTFLEX_SYNC_MAX_PUSH_BATCH', 50),
+
+    // The largest single change a device may send (its JSON size in bytes).
+    'max_operation_bytes' => (int) env('COURTFLEX_SYNC_MAX_OPERATION_BYTES', 16384),
     'default_pull_limit' => (int) env('COURTFLEX_SYNC_PULL_LIMIT', 100),
     'max_pull_limit' => (int) env('COURTFLEX_SYNC_MAX_PULL_LIMIT', 250),
 

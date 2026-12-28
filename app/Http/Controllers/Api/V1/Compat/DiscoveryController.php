@@ -86,7 +86,7 @@ class DiscoveryController extends Controller
         $tenants = Tenant::query()
             ->with(['venueProfile', 'subscription', 'courts.operatingHours', 'courts.priceRules', 'courts.images'])
             ->withCount(['openPlaySessions as upcoming_session_count' => function ($query): void {
-                $query->where('starts_at', '>=', now())->where('status', '!=', 'cancelled');
+                $query->where('starts_at', '>=', now())->where('status', '!=', 'cancelled')->where('access', 'public');
             }])
             ->get();
 

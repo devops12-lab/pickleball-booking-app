@@ -4,10 +4,17 @@ namespace App\Services\OpenPlay;
 
 use App\Enums\CompetitionStage;
 use App\Enums\MatchLifecycleStatus;
+use App\Enums\ParticipantState;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
+use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\OpenPlayTeam;
+use App\Support\Compat\Contract;
+use App\Support\OpenPlay\GroupPlayoffs;
+use App\Support\OpenPlay\ResultConflictException;
 use App\Support\OpenPlay\RetriesTransactions;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Collection;
 use RuntimeException;
 
@@ -25,6 +32,7 @@ class PlayoffBracketEngine
         private readonly PlayoffTeamGenerator $teamGenerator,
         private readonly CourtAllocator $courtAllocator,
         private readonly AutomationLogger $automationLogger,
+        private readonly QualificationService $qualificationService,
     ) {}
 
     /**
@@ -37,35 +45,39 @@ class PlayoffBracketEngine
         ?int $actorId = null,
         ?int $overrideQualifyCount = null,
         ?string $pairingStrategy = null,
+        ?OpenPlayGroup $group = null,
     ): Collection {
-        return $this->transaction(function () use ($session, $actorId, $overrideQualifyCount, $pairingStrategy): Collection {
+        return $this->transaction(function () use ($session, $actorId, $overrideQualifyCount, $pairingStrategy, $group): Collection {
             $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+            $group = $group === null ? null : OpenPlayGroup::query()->with('courts')->lockForUpdate()->findOrFail($group->id);
 
-            $existingPlayoffMatches = $locked->matches()
-                ->where('stage', 'playoff')
+            $existingPlayoffMatches = $this->playoffMatches($locked, $group)
                 ->whereNotIn('status', [MatchLifecycleStatus::Cancelled->value, MatchLifecycleStatus::Voided->value])
                 ->exists();
 
             if ($existingPlayoffMatches) {
-                throw new RuntimeException('A playoff bracket has already been generated for this session.');
+                throw new RuntimeException($group === null ? 'This session already has a playoff bracket.' : "{$group->name} already has a playoff bracket.");
             }
+
+            $this->qualificationService->checkScope($locked, $group);
 
             $teams = OpenPlayTeam::query()
                 ->where('open_play_session_id', $locked->id)
+                ->where('open_play_group_id', $group?->id)
                 ->where('is_playoff_team', true)
                 ->with('members')
                 ->orderBy('seed')
                 ->get();
 
             if ($teams->isEmpty() || $overrideQualifyCount !== null) {
-                $teams = $this->teamGenerator->generateTeams($locked, $pairingStrategy, $actorId, $overrideQualifyCount);
+                $teams = $this->teamGenerator->generateTeams($locked, $pairingStrategy, $actorId, $overrideQualifyCount, $group);
             }
 
             if ($teams->count() < 2) {
-                throw new RuntimeException('At least 2 playoff teams are required to generate a bracket.');
+                throw new RuntimeException('You need at least 2 playoff teams to make a bracket.');
             }
 
-            $playoffConfig = is_array($locked->playoff_config) ? $locked->playoff_config : [];
+            $playoffConfig = GroupPlayoffs::config($locked, $group);
             $format = (string) ($playoffConfig['format'] ?? 'single_elimination');
             $thirdPlace = (bool) ($playoffConfig['third_place_match'] ?? false);
             $grandFinalReset = (bool) ($playoffConfig['grand_final_reset'] ?? true);
@@ -78,14 +90,18 @@ class PlayoffBracketEngine
                 default => $this->buildSingleElimination($locked, $teams, $baseMatchNumber, $thirdPlace),
             };
 
-            $locked->competition_stage = CompetitionStage::Playoffs->value;
-            $locked->save();
+            if ($group !== null) {
+                OpenPlayMatch::query()->whereIn('id', $matches->pluck('id'))->update(['open_play_group_id' => $group->id]);
+            }
+
+            $this->moveTo($locked, $group, CompetitionStage::Playoffs);
 
             // Resolve Round 1 BYEs immediately so recipients advance cleanly.
-            $this->resolveByes($locked);
+            $this->resolveByes($locked, $group);
+            $this->settleMissingOpponents($locked, $group);
 
             // Auto-assign any free session courts to ready playoff matches.
-            $this->assignAvailableCourts($locked);
+            $this->assignAvailableCourts($locked, $group);
 
             $this->automationLogger->record(
                 $locked,
@@ -93,6 +109,7 @@ class PlayoffBracketEngine
                 $actorId,
                 [
                     'format' => $format,
+                    'group' => $group?->name,
                     'team_count' => $teams->count(),
                     'match_count' => $matches->count(),
                     'third_place_match' => $thirdPlace,
@@ -100,8 +117,7 @@ class PlayoffBracketEngine
                 ],
             );
 
-            return $locked->matches()
-                ->where('stage', 'playoff')
+            return $this->playoffMatches($locked, $group)
                 ->orderBy('round_number')
                 ->orderBy('slot_index')
                 ->get();
@@ -125,6 +141,7 @@ class PlayoffBracketEngine
         $this->transaction(function () use ($match, $actorId): void {
             $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
             $session = OpenPlaySession::query()->lockForUpdate()->findOrFail($locked->open_play_session_id);
+            $group = $this->groupOf($locked);
 
             $winnerSide = (int) $locked->winner_side;
             $winnerTeamId = $winnerSide === 0 ? $locked->team_a_playoff_id : $locked->team_b_playoff_id;
@@ -134,7 +151,7 @@ class PlayoffBracketEngine
 
             // Double Elimination Grand Final special logic
             if ($locked->bracket_side === 'grand_final') {
-                $this->handleGrandFinalCompletion($session, $locked, $winnerSide, $winnerTeamId, $loserTeamId, $actorId);
+                $this->handleGrandFinalCompletion($session, $group, $locked, $winnerSide, $winnerTeamId, $loserTeamId, $actorId);
 
                 return;
             }
@@ -143,7 +160,7 @@ class PlayoffBracketEngine
                 if ($loserTeamId !== null) {
                     OpenPlayTeam::query()->whereKey($loserTeamId)->update(['eliminated_at' => now()]);
                 }
-                $this->markChampionshipComplete($session, $winnerTeamId, $actorId);
+                $this->markChampionshipComplete($session, $group, $winnerTeamId, $actorId);
 
                 return;
             }
@@ -166,9 +183,10 @@ class PlayoffBracketEngine
                 OpenPlayTeam::query()->whereKey($loserTeamId)->update(['eliminated_at' => now()]);
             }
 
+            $this->settleMissingOpponents($session, $group);
+
             // Check if all playoff matches are now complete
-            $remaining = $session->matches()
-                ->where('stage', 'playoff')
+            $remaining = $this->playoffMatches($session, $group)
                 ->whereNotIn('status', [
                     MatchLifecycleStatus::Completed->value,
                     MatchLifecycleStatus::Cancelled->value,
@@ -177,9 +195,10 @@ class PlayoffBracketEngine
                 ->count();
 
             if ($remaining === 0) {
-                $this->markChampionshipComplete($session, $winnerTeamId, $actorId);
+                // A third-place match can finish last, so read the final itself.
+                $this->markChampionshipComplete($session, $group, $this->championTeamId($session, $group), $actorId);
             } else {
-                $this->assignAvailableCourts($session);
+                $this->assignAvailableCourts($session, $group);
             }
 
             $this->automationLogger->record(
@@ -197,14 +216,166 @@ class PlayoffBracketEngine
     }
 
     /**
-     * Assign available session courts to any ready playoff matches that have both teams populated.
+     * Take back what a finished playoff match sent on, so another winner can
+     * be recorded. Later matches that haven't started give up their court and
+     * the team they received.
+     *
+     * @throws ResultConflictException When a later match already started or ended.
      */
-    public function assignAvailableCourts(OpenPlaySession $session): void
+    public function undoAdvancement(OpenPlayMatch $match): void
+    {
+        $this->transaction(function () use ($match): void {
+            $session = OpenPlaySession::query()->lockForUpdate()->findOrFail($match->open_play_session_id);
+            $loserTeamId = (int) $match->winner_side === 0 ? $match->team_b_playoff_id : $match->team_a_playoff_id;
+
+            if ($match->bracket_side === 'grand_final') {
+                $this->reopenGrandFinalReset($match);
+            } else {
+                $this->clearSlot($match->winner_next_match_id, $match->winner_next_side);
+                $this->clearSlot($match->loser_next_match_id, $match->loser_next_side);
+            }
+
+            if ($loserTeamId !== null) {
+                OpenPlayTeam::query()->whereKey($loserTeamId)->update(['eliminated_at' => null]);
+            }
+
+            $group = $this->groupOf($match);
+
+            if (($group ?? $session)->competitionStage() === CompetitionStage::Completed) {
+                $this->moveTo($session, $group, CompetitionStage::Playoffs);
+            }
+        });
+    }
+
+    /**
+     * Empty one place in a later match.
+     */
+    private function clearSlot(?int $matchId, ?int $side): void
+    {
+        $next = $matchId === null || $side === null
+            ? null
+            : OpenPlayMatch::query()->lockForUpdate()->find($matchId);
+
+        if ($next === null) {
+            return;
+        }
+
+        if ($next->is_bye) {
+            // The team went straight through here, so take it back further on too.
+            $this->clearSlot($next->winner_next_match_id, $next->winner_next_side);
+            $next->is_bye = false;
+            $next->winner_side = null;
+            $next->score = null;
+            $next->ended_at = null;
+            $next->processed_at = null;
+        } else {
+            $this->releaseUnstartedMatch($next);
+        }
+
+        $next->status = MatchLifecycleStatus::Generated->value;
+
+        if ($side === 0) {
+            $next->team_a = [];
+            $next->team_a_playoff_id = null;
+        } else {
+            $next->team_b = [];
+            $next->team_b_playoff_id = null;
+        }
+
+        $next->save();
+    }
+
+    /**
+     * Put the deciding match of a double elimination final back to waiting.
+     */
+    private function reopenGrandFinalReset(OpenPlayMatch $grandFinal): void
+    {
+        $reset = $grandFinal->winner_next_match_id === null
+            ? null
+            : OpenPlayMatch::query()->lockForUpdate()->find($grandFinal->winner_next_match_id);
+
+        if ($reset === null) {
+            return;
+        }
+
+        // The upper bracket champion won, so the deciding match was called off.
+        $wasCalledOff = (int) $grandFinal->winner_side === 0 && $reset->status === MatchLifecycleStatus::Cancelled;
+
+        if (! $wasCalledOff) {
+            $this->releaseUnstartedMatch($reset);
+        }
+
+        $reset->status = MatchLifecycleStatus::Generated->value;
+        $reset->team_a = [];
+        $reset->team_b = [];
+        $reset->team_a_playoff_id = null;
+        $reset->team_b_playoff_id = null;
+        $reset->save();
+    }
+
+    /**
+     * Free the court and players of a match that was called but not started.
+     *
+     * @throws ResultConflictException When the match already started or ended.
+     */
+    private function releaseUnstartedMatch(OpenPlayMatch $match): void
+    {
+        if (! $match->status->isPreStart()) {
+            throw new ResultConflictException("The bracket already moved past this match, so its winner can't be changed. You can still correct the score.");
+        }
+
+        $allocation = $this->courtAllocator->findByMatch($match);
+
+        if ($allocation !== null) {
+            $this->courtAllocator->releaseCourt($allocation);
+        }
+
+        OpenPlayParticipant::query()
+            ->where('open_play_session_id', $match->open_play_session_id)
+            ->whereIn('id', $match->allPlayerIds())
+            ->whereIn('participant_state', [
+                ParticipantState::Reserved->value,
+                ParticipantState::Called->value,
+                ParticipantState::OnCourt->value,
+            ])
+            ->get()
+            ->each(fn (OpenPlayParticipant $participant) => $participant->transitionThroughTo(ParticipantState::Waiting));
+
+        $match->court_id = null;
+        $match->called_at = null;
+        $match->queued_next_at = null;
+    }
+
+    /** Give every bracket being played the courts that just became free to it. */
+    public function fillCourts(OpenPlaySession $session): void
+    {
+        if (! $session->status->acceptsMatchmaking()) {
+            return;
+        }
+
+        if ($session->competitionStage() === CompetitionStage::Playoffs) {
+            $this->assignAvailableCourts($session);
+        }
+
+        OpenPlayGroup::query()
+            ->where('open_play_session_id', $session->id)
+            ->where('competition_stage', CompetitionStage::Playoffs->value)
+            ->with('courts')
+            ->orderBy('sort_order')
+            ->get()
+            ->each(fn (OpenPlayGroup $group) => $this->assignAvailableCourts($session, $group));
+    }
+
+    /**
+     * Assign free courts to any ready playoff matches that have both teams populated.
+     * A group's bracket stays on the group's own courts.
+     */
+    public function assignAvailableCourts(OpenPlaySession $session, ?OpenPlayGroup $group = null): void
     {
         $this->courtAllocator->initializeCourts($session);
+        $courtIds = $group?->courtIds();
 
-        $readyMatches = $session->matches()
-            ->where('stage', 'playoff')
+        $readyMatches = $this->playoffMatches($session, $group)
             ->whereNull('court_id')
             ->where('is_bye', false)
             ->whereIn('status', [
@@ -218,11 +389,11 @@ class PlayoffBracketEngine
             ->filter(fn (OpenPlayMatch $m): bool => ! empty($m->team_a) && ! empty($m->team_b));
 
         foreach ($readyMatches as $playoffMatch) {
-            if ($this->courtAllocator->availableCourtCount($session) <= 0) {
+            if ($this->courtAllocator->availableCourtCount($session, $courtIds) <= 0) {
                 break;
             }
 
-            $allocation = $this->courtAllocator->reserveCourt($session);
+            $allocation = $this->courtAllocator->reserveCourt($session, null, $courtIds);
             $this->courtAllocator->assignCourt($allocation, $playoffMatch);
             $playoffMatch->transitionThroughTo(MatchLifecycleStatus::Called);
             $playoffMatch->called_at = now();
@@ -235,22 +406,22 @@ class PlayoffBracketEngine
      *
      * @return array<string, mixed>
      */
-    public function bracketPayload(OpenPlaySession $session): array
+    public function bracketPayload(OpenPlaySession $session, ?OpenPlayGroup $group = null): array
     {
-        $playoffConfig = is_array($session->playoff_config) ? $session->playoff_config : [];
+        $playoffConfig = GroupPlayoffs::config($session, $group);
         $format = (string) ($playoffConfig['format'] ?? 'single_elimination');
 
         $teams = OpenPlayTeam::query()
             ->where('open_play_session_id', $session->id)
+            ->where('open_play_group_id', $group?->id)
             ->where('is_playoff_team', true)
-            ->with('members.participant.user')
+            ->with('members.participant.user.playerProfile')
             ->orderBy('seed')
             ->get();
 
         $teamMap = $teams->keyBy('id');
 
-        $matches = $session->matches()
-            ->where('stage', 'playoff')
+        $matches = $this->playoffMatches($session, $group)
             ->with(['court', 'scorerUser'])
             ->orderBy('round_number')
             ->orderBy('slot_index')
@@ -272,7 +443,7 @@ class PlayoffBracketEngine
                     'participant_id' => (string) $m->open_play_participant_id,
                     'user_id' => (string) ($m->participant?->user_id ?? ''),
                     'name' => $m->participant?->user?->name ?? 'Player',
-                ])->values()->all(),
+                ] + Contract::avatarFields($m->participant?->user))->values()->all(),
             ];
         };
 
@@ -331,7 +502,9 @@ class PlayoffBracketEngine
         $podium = $this->computePodium($matches, $serializeTeam);
 
         return [
-            'competition_stage' => $session->competitionStage()->value,
+            'group_id' => $group === null ? null : (string) $group->id,
+            'name' => $group === null ? null : ($playoffConfig['name'] ?? "{$group->name} playoffs"),
+            'competition_stage' => ($group ?? $session)->competitionStage()->value,
             'format' => $format,
             'teams' => $teams->map(fn (OpenPlayTeam $t): ?array => $serializeTeam($t->id))->values()->all(),
             'winners_rounds' => $winnersRounds,
@@ -671,10 +844,9 @@ class PlayoffBracketEngine
     /**
      * Resolve BYE matches in Round 1 immediately so real teams advance.
      */
-    private function resolveByes(OpenPlaySession $session): void
+    private function resolveByes(OpenPlaySession $session, ?OpenPlayGroup $group): void
     {
-        $byes = $session->matches()
-            ->where('stage', 'playoff')
+        $byes = $this->playoffMatches($session, $group)
             ->where('is_bye', true)
             ->where('status', MatchLifecycleStatus::Generated->value)
             ->get();
@@ -715,8 +887,94 @@ class PlayoffBracketEngine
         }
     }
 
+    /**
+     * Finish lower bracket and third-place matches that can never get a second
+     * team. An upper bracket bye has no loser to send down, so with 5, 6 or 7
+     * teams some of these places stay empty and would block the bracket.
+     */
+    private function settleMissingOpponents(OpenPlaySession $session, ?OpenPlayGroup $group): void
+    {
+        do {
+            $changed = false;
+            $matches = $this->playoffMatches($session, $group)->orderBy('id')->get();
+
+            foreach ($matches as $match) {
+                if (! in_array($match->bracket_side, ['losers', 'third_place'], true) || ! $match->status->isPreStart()) {
+                    continue;
+                }
+
+                $hasTeam = [$match->team_a_playoff_id !== null, $match->team_b_playoff_id !== null];
+                $canGetTeam = [
+                    $this->canStillReceiveTeam($matches, $match, 0),
+                    $this->canStillReceiveTeam($matches, $match, 1),
+                ];
+
+                if ($hasTeam === [true, true] || $canGetTeam[0] || $canGetTeam[1]) {
+                    continue;
+                }
+
+                $match->is_bye = true;
+                $match->ended_at = now();
+                $match->processed_at = now();
+
+                if ($hasTeam === [false, false]) {
+                    $match->status = MatchLifecycleStatus::Cancelled->value;
+                    $match->save();
+                } else {
+                    $winnerSide = $hasTeam[0] ? 0 : 1;
+                    $match->winner_side = $winnerSide;
+                    $match->score = 'BYE';
+                    $match->status = MatchLifecycleStatus::Completed->value;
+                    $match->save();
+
+                    $next = $match->winner_next_match_id === null
+                        ? null
+                        : OpenPlayMatch::query()->lockForUpdate()->find($match->winner_next_match_id);
+
+                    if ($next !== null) {
+                        $this->placeTeamInSlot(
+                            $next,
+                            (int) $match->winner_next_side,
+                            $winnerSide === 0 ? $match->team_a_playoff_id : $match->team_b_playoff_id,
+                            ($winnerSide === 0 ? $match->team_a : $match->team_b) ?? [],
+                        );
+                    }
+                }
+
+                // Later rounds read the places this just changed.
+                $changed = true;
+
+                break;
+            }
+        } while ($changed);
+    }
+
+    /**
+     * Whether an earlier match can still send a team to an empty place.
+     *
+     * @param  Collection<int, OpenPlayMatch>  $matches
+     */
+    private function canStillReceiveTeam(Collection $matches, OpenPlayMatch $target, int $side): bool
+    {
+        if (($side === 0 ? $target->team_a_playoff_id : $target->team_b_playoff_id) !== null) {
+            return false;
+        }
+
+        return $matches->contains(function (OpenPlayMatch $feeder) use ($target, $side): bool {
+            $sendsWinner = (int) $feeder->winner_next_match_id === (int) $target->id
+                && (int) $feeder->winner_next_side === $side;
+            $sendsLoser = (int) $feeder->loser_next_match_id === (int) $target->id
+                && (int) $feeder->loser_next_side === $side;
+
+            // A bye never has a loser, and a match closed as a bye has already
+            // sent its winner on. Any other feeder may still deliver a team.
+            return ($sendsWinner || $sendsLoser) && ! $feeder->is_bye;
+        });
+    }
+
     private function handleGrandFinalCompletion(
         OpenPlaySession $session,
+        ?OpenPlayGroup $group,
         OpenPlayMatch $grandFinal,
         int $winnerSide,
         ?int $winnerTeamId,
@@ -738,8 +996,13 @@ class PlayoffBracketEngine
                 OpenPlayTeam::query()->whereKey($loserTeamId)->update(['eliminated_at' => now()]);
             }
 
-            $this->markChampionshipComplete($session, $winnerTeamId, $actorId);
+            $this->markChampionshipComplete($session, $group, $winnerTeamId, $actorId);
 
+            return;
+        }
+
+        // The deciding match is already under way or over, so leave it alone.
+        if (! $resetMatch->status->isPreStart()) {
             return;
         }
 
@@ -750,7 +1013,7 @@ class PlayoffBracketEngine
         $resetMatch->team_b_playoff_id = $grandFinal->team_b_playoff_id;
         $resetMatch->save();
 
-        $this->assignAvailableCourts($session);
+        $this->assignAvailableCourts($session, $group);
 
         $this->automationLogger->record(
             $session,
@@ -763,17 +1026,68 @@ class PlayoffBracketEngine
         );
     }
 
-    private function markChampionshipComplete(OpenPlaySession $session, ?int $championTeamId, ?int $actorId): void
+    /**
+     * One bracket's matches: a skill group's, or the session's own.
+     *
+     * @return HasMany<OpenPlayMatch, OpenPlaySession>
+     */
+    private function playoffMatches(OpenPlaySession $session, ?OpenPlayGroup $group): HasMany
     {
-        $session->competition_stage = CompetitionStage::Completed->value;
-        $session->save();
+        return $session->matches()
+            ->where('stage', 'playoff')
+            ->where('open_play_group_id', $group?->id);
+    }
+
+    private function groupOf(OpenPlayMatch $match): ?OpenPlayGroup
+    {
+        return $match->open_play_group_id === null
+            ? null
+            : OpenPlayGroup::query()->with('courts')->find($match->open_play_group_id);
+    }
+
+    /** A group in its playoffs never stops the other groups' games. */
+    private function moveTo(OpenPlaySession $session, ?OpenPlayGroup $group, CompetitionStage $stage): void
+    {
+        $scope = $group ?? $session;
+        $scope->competition_stage = $stage->value;
+        $scope->save();
+    }
+
+    private function markChampionshipComplete(OpenPlaySession $session, ?OpenPlayGroup $group, ?int $championTeamId, ?int $actorId): void
+    {
+        $this->moveTo($session, $group, CompetitionStage::Completed);
 
         $this->automationLogger->record(
             $session,
             'championship_completed',
             $actorId,
-            ['champion_team_id' => $championTeamId],
+            ['champion_team_id' => $championTeamId, 'group' => $group?->name],
         );
+    }
+
+    private function championTeamId(OpenPlaySession $session, ?OpenPlayGroup $group): ?int
+    {
+        $final = $this->championshipMatch($this->playoffMatches($session, $group)->get());
+
+        if ($final?->winner_side === null) {
+            return null;
+        }
+
+        return $final->winner_side === 0 ? $final->team_a_playoff_id : $final->team_b_playoff_id;
+    }
+
+    /**
+     * The finished match that decided the title, if it was played.
+     *
+     * @param  Collection<int, OpenPlayMatch>  $matches
+     */
+    private function championshipMatch(Collection $matches): ?OpenPlayMatch
+    {
+        $finished = $matches->filter(fn (OpenPlayMatch $m): bool => $m->status === MatchLifecycleStatus::Completed);
+
+        return $finished->first(fn (OpenPlayMatch $m): bool => $m->bracket_side === 'grand_final_reset')
+            ?? $finished->first(fn (OpenPlayMatch $m): bool => $m->bracket_side === 'grand_final')
+            ?? $finished->first(fn (OpenPlayMatch $m): bool => $m->bracket_side === 'winners' && $m->winner_next_match_id === null);
     }
 
     /**
@@ -781,6 +1095,11 @@ class PlayoffBracketEngine
      */
     private function placeTeamInSlot(OpenPlayMatch $target, int $side, ?int $teamId, array $playerIds): void
     {
+        // Teams never change once a match has started or finished.
+        if (! $target->status->isPreStart()) {
+            return;
+        }
+
         if ($side === 0) {
             $target->team_a = array_values(array_map('intval', $playerIds));
             $target->team_a_playoff_id = $teamId;
@@ -857,17 +1176,7 @@ class PlayoffBracketEngine
         $second = null;
         $third = null;
 
-        $reset = $matches->first(fn (OpenPlayMatch $m): bool => $m->bracket_side === 'grand_final_reset' && $m->status === MatchLifecycleStatus::Completed);
-        $grandFinal = $matches->first(fn (OpenPlayMatch $m): bool => $m->bracket_side === 'grand_final' && $m->status === MatchLifecycleStatus::Completed);
-
-        $championship = $reset ?? $grandFinal;
-
-        if ($championship === null) {
-            $winnersFinal = $matches
-                ->filter(fn (OpenPlayMatch $m): bool => $m->bracket_side === 'winners' && $m->winner_next_match_id === null && $m->status === MatchLifecycleStatus::Completed)
-                ->first();
-            $championship = $winnersFinal;
-        }
+        $championship = $this->championshipMatch($matches);
 
         if ($championship !== null && $championship->winner_side !== null) {
             $firstId = $championship->winner_side === 0 ? $championship->team_a_playoff_id : $championship->team_b_playoff_id;

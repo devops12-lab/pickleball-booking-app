@@ -413,7 +413,7 @@
                                 <div class="field"><label>Timezone</label><input type="text" name="app_timezone" placeholder="UTC or Asia/Manila"></div>
                                 <div class="field"><label>APP_URL (Backend)</label><input type="url" name="app_url" placeholder="https://api.courtflex.online"></div>
                                 <div class="field"><label>FRONTEND_URL</label><input type="url" name="frontend_url" placeholder="https://courtflex.online"></div>
-                                <div class="field"><label>TRUSTED_PROXIES</label><input type="text" name="trusted_proxies" placeholder="* or proxy CIDRs"></div>
+                                <div class="field"><label>TRUSTED_PROXIES</label><input type="text" name="trusted_proxies" placeholder="10.0.0.0/8,172.16.0.0/12"></div>
                             </div>
                             <div class="grid grid-2">
                                 <label class="check-row"><input type="checkbox" name="api_docs_enabled"><span>Enable API Docs portal (/docs-api-endpoints)</span></label>

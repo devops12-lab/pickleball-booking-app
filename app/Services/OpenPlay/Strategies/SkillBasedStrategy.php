@@ -2,13 +2,16 @@
 
 namespace App\Services\OpenPlay\Strategies;
 
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Collection;
 
 /**
  * Skill-Based Rotation: group players by rating band, then apply fair queue within bands.
- * Unrated players are placed in a default band.
+ * Unrated players are placed in a default band. Bands never share a match unless
+ * the host allows mixed skill for the session; a host can still add one by hand.
  */
 class SkillBasedStrategy extends FairQueueStrategy
 {
@@ -24,11 +27,15 @@ class SkillBasedStrategy extends FairQueueStrategy
         OpenPlaySession $session,
         Collection $rankedQueue,
         int $availableCourts,
+        ?OpenPlayGroup $group = null,
     ): Collection {
         $matchups = collect();
         $usedPlayerIds = [];
         $playMode = $session->play_mode ?? 'doubles';
         $playersPerMatch = $playMode === 'singles' ? 2 : 4;
+
+        // The queue arrives without profiles, and the level is on the profile.
+        (new EloquentCollection($rankedQueue->all()))->loadMissing('user.playerProfile');
 
         // Group by skill level
         $bands = $this->groupBySkillBand($rankedQueue);
@@ -50,7 +57,7 @@ class SkillBasedStrategy extends FairQueueStrategy
             }
 
             $remaining = $availableCourts - $matchups->count();
-            $bandMatchups = parent::generateMatchups($session, $available, $remaining);
+            $bandMatchups = parent::generateMatchups($session, $available, $remaining, $group);
 
             foreach ($bandMatchups as $matchup) {
                 $matchups->push($matchup);
@@ -58,18 +65,23 @@ class SkillBasedStrategy extends FairQueueStrategy
             }
         }
 
-        // If still have courts available, mix bands
+        // Mix bands on the courts left over only when the host allows it.
         $remaining = $availableCourts - $matchups->count();
-        if ($remaining > 0) {
+        if ($remaining > 0 && self::allowsMixedSkill($session)) {
             $available = $rankedQueue->reject(
                 fn (OpenPlayParticipant $p) => in_array((int) $p->id, $usedPlayerIds, true)
             );
 
-            $mixedMatchups = parent::generateMatchups($session, $available, $remaining);
+            $mixedMatchups = parent::generateMatchups($session, $available, $remaining, $group);
             $matchups = $matchups->merge($mixedMatchups);
         }
 
         return $matchups;
+    }
+
+    public static function allowsMixedSkill(OpenPlaySession $session): bool
+    {
+        return (bool) data_get($session->settings, 'allow_mixed_skill', false);
     }
 
     /**
@@ -81,9 +93,7 @@ class SkillBasedStrategy extends FairQueueStrategy
     private function groupBySkillBand(Collection $participants): Collection
     {
         return $participants->groupBy(function (OpenPlayParticipant $p): string {
-            // Use the session's skill_level if available on the user relationship
-            $user = $p->relationLoaded('user') ? $p->user : null;
-            $level = $user?->playerProfile?->skill_level ?? 'unrated';
+            $level = $p->user?->playerProfile?->skill_level ?? 'unrated';
 
             return match ($level) {
                 'beginner', 'novice' => 'beginner',

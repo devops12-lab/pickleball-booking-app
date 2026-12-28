@@ -12,6 +12,7 @@ class OpenPlayQualificationSnapshot extends Model
      */
     protected $fillable = [
         'open_play_session_id',
+        'open_play_group_id',
         'frozen_by',
         'tiebreaker_policy',
         'standings_snapshot',

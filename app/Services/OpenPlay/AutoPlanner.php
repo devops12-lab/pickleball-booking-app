@@ -5,10 +5,15 @@ namespace App\Services\OpenPlay;
 use App\Enums\AutomationMode;
 use App\Enums\CompetitionStage;
 use App\Enums\MatchLifecycleStatus;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
+use App\Models\OpenPlayScheduleMatch;
 use App\Models\OpenPlaySession;
+use App\Services\Sync\OfflineHoldService;
+use App\Support\OpenPlay\Matchup;
 use App\Support\OpenPlay\RetriesTransactions;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Context;
 
 /**
  * Plans matches automatically for every free court in a live session.
@@ -33,6 +38,16 @@ class AutoPlanner
         private readonly ?AutomationLogger $automationLogger = null,
     ) {}
 
+    private function skillGroups(): SkillGroups
+    {
+        return app(SkillGroups::class);
+    }
+
+    private function roundSchedules(): RoundSchedules
+    {
+        return app(RoundSchedules::class);
+    }
+
     private function automationLogger(): AutomationLogger
     {
         return $this->automationLogger ?? app(AutomationLogger::class);
@@ -47,14 +62,14 @@ class AutoPlanner
             $lockedMatch = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
 
             if ($lockedMatch->status !== MatchLifecycleStatus::Proposed) {
-                throw new \RuntimeException('Only proposed recommendations can be approved.');
+                throw new \RuntimeException('This suggested match was already handled. Refresh to see the latest list.');
             }
 
             $session = OpenPlaySession::query()->lockForUpdate()->findOrFail($lockedMatch->open_play_session_id);
             $this->courtAllocator->initializeCourts($session);
 
             $preferredCourt = $courtId ?? $lockedMatch->court_id;
-            $allocation = $this->courtAllocator->reserveCourt($session, $preferredCourt);
+            $allocation = $this->courtAllocator->reserveCourt($session, $preferredCourt, $this->skillGroups()->courtsFor($lockedMatch));
             $this->courtAllocator->assignCourt($allocation, $lockedMatch);
             $this->matchmakingEngine->confirmReservation($lockedMatch);
 
@@ -91,6 +106,14 @@ class AutoPlanner
                 return collect();
             }
 
+            // One device runs this session offline: only its own online requests plan
+            // matches. Never another device's, and never a replay of its offline steps,
+            // which name their matches exactly.
+            $hold = app(OfflineHoldService::class)->current(OfflineHoldService::typeOf($locked), (int) $locked->id);
+            if ($hold !== null && (Context::hasHidden('sync_replay') || (string) request()->header('X-Device-Id', '') !== $hold->device_id)) {
+                return collect();
+            }
+
             // Respect automation pause, Manual mode, and non-qualifying stages.
             if ($locked->automation_paused) {
                 return collect();
@@ -114,59 +137,140 @@ class AutoPlanner
                 ? $this->queuedMatchPromoter->promote($locked)
                 : collect();
 
-            $availableCourts = $this->courtAllocator->availableCourtCount($locked);
+            $this->skillGroups()->settle($locked);
+            $groups = $this->skillGroups()->of($locked);
 
-            if ($availableCourts === 0) {
-                return $this->finish($locked, $created);
-            }
-
-            // In Semi-Auto mode, avoid stacking duplicate proposals on the same free courts.
-            if ($mode === AutomationMode::SemiAuto) {
-                $existingProposals = OpenPlayMatch::query()
-                    ->where('open_play_session_id', $locked->id)
-                    ->where('status', 'proposed')
-                    ->count();
-                $availableCourts = max(0, $availableCourts - $existingProposals);
-                if ($availableCourts === 0) {
-                    return $this->finish($locked, $created);
+            // Each skill group fills its own courts from its own line.
+            foreach ($groups->isEmpty() ? [null] : $groups as $group) {
+                if ($group === null || ($group->auto_match && $group->competitionStage() === CompetitionStage::Qualifying)) {
+                    $created = $created->concat($this->planLine($locked, $mode, $group));
                 }
-            }
-
-            $needed = ($locked->play_mode ?? 'doubles') === 'singles' ? 2 : 4;
-
-            if ($this->queueManager->rankQueue($locked)->count() < $needed) {
-                return $this->finish($locked, $created);
-            }
-
-            $this->queueManager->recalculateAllScores($locked);
-            $this->queueManager->syncQueuePositions($locked);
-
-            $matchups = $this->matchmakingEngine->generateMatchups($locked, $availableCourts);
-
-            foreach ($matchups as $matchup) {
-                if ($mode === AutomationMode::SemiAuto) {
-                    $freeCourt = $this->courtAllocator->nextAvailableCourt($locked, $matchup->courtId);
-                    $proposal = $this->matchmakingEngine->proposeMatchup(
-                        $locked,
-                        $matchup,
-                        $freeCourt?->court_id,
-                    );
-                    $created->push($proposal->fresh());
-
-                    continue;
-                }
-
-                $allocation = $this->courtAllocator->reserveCourt($locked, $matchup->courtId);
-                $match = $this->matchmakingEngine->reserveMatchup($locked, $matchup, $allocation->court_id);
-                $this->courtAllocator->assignCourt($allocation, $match);
-
-                // Call the players right away so they know their court and match.
-                $this->matchmakingEngine->confirmReservation($match);
-
-                $created->push($match->fresh());
             }
 
             return $this->finish($locked, $created);
+        });
+    }
+
+    /**
+     * Fill the free courts of one line: the whole session's, or one skill group's.
+     *
+     * @return Collection<int, OpenPlayMatch>
+     */
+    private function planLine(OpenPlaySession $session, AutomationMode $mode, ?OpenPlayGroup $group): Collection
+    {
+        $created = collect();
+        $courtIds = $group?->courtIds();
+        $availableCourts = $this->courtAllocator->availableCourtCount($session, $courtIds);
+
+        // In Semi-Auto mode, avoid stacking duplicate proposals on the same free courts.
+        if ($mode === AutomationMode::SemiAuto && $availableCourts > 0) {
+            $availableCourts -= OpenPlayMatch::query()
+                ->where('open_play_session_id', $session->id)
+                ->where('status', MatchLifecycleStatus::Proposed->value)
+                ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
+                ->count();
+        }
+
+        if ($availableCourts <= 0) {
+            return $created;
+        }
+
+        // A line with a schedule plays the schedule, not the queue.
+        $schedule = $this->roundSchedules()->active($session, $group);
+
+        if ($schedule !== null) {
+            return $this->roundSchedules()->ready($schedule, $availableCourts)
+                ->map(fn (OpenPlayScheduleMatch $slot): OpenPlayMatch => $this->placeSlot($session, $slot, $group, $mode === AutomationMode::SemiAuto));
+        }
+
+        $needed = ($session->play_mode ?? 'doubles') === 'singles' ? 2 : 4;
+
+        if ($this->queueManager->rankQueue($session, $group)->count() < $needed) {
+            return $created;
+        }
+
+        $this->queueManager->recalculateAllScores($session);
+        $this->queueManager->syncQueuePositions($session);
+
+        foreach ($this->matchmakingEngine->generateMatchups($session, $availableCourts, $group) as $matchup) {
+            if ($mode === AutomationMode::SemiAuto) {
+                $freeCourt = $this->courtAllocator->nextAvailableCourt($session, $matchup->courtId, $courtIds);
+                $created->push($this->matchmakingEngine->proposeMatchup($session, $matchup, $freeCourt?->court_id, $group?->id)->fresh());
+
+                continue;
+            }
+
+            $allocation = $this->courtAllocator->reserveCourt($session, $matchup->courtId, $courtIds);
+            $match = $this->matchmakingEngine->reserveMatchup($session, $matchup, $allocation->court_id, $group?->id);
+            $this->courtAllocator->assignCourt($allocation, $match);
+
+            // Call the players right away so they know their court and match.
+            $this->matchmakingEngine->confirmReservation($match);
+
+            $created->push($match->fresh());
+        }
+
+        return $created;
+    }
+
+    /**
+     * Give a planned match its official match on a free court.
+     */
+    private function placeSlot(OpenPlaySession $session, OpenPlayScheduleMatch $slot, ?OpenPlayGroup $group, bool $isProposal = false): OpenPlayMatch
+    {
+        $matchup = new Matchup(teamA: array_map('intval', $slot->team_a), teamB: array_map('intval', $slot->team_b), courtId: $slot->court_id);
+        $courtIds = $group?->courtIds();
+
+        if ($isProposal) {
+            $court = $this->courtAllocator->nextAvailableCourt($session, $slot->court_id, $courtIds);
+            $match = $this->matchmakingEngine->proposeMatchup($session, $matchup, $court?->court_id, $group?->id);
+        } else {
+            $allocation = $this->courtAllocator->reserveCourt($session, $slot->court_id, $courtIds);
+            $match = $this->matchmakingEngine->reserveMatchup($session, $matchup, $allocation->court_id, $group?->id);
+        }
+
+        $match->update(['round_number' => $slot->round_number]);
+        $slot->update(['open_play_match_id' => $match->id, 'skipped_at' => null]);
+
+        if (! $isProposal) {
+            $this->courtAllocator->assignCourt($allocation, $match);
+            $this->matchmakingEngine->confirmReservation($match);
+        }
+
+        return $match->fresh();
+    }
+
+    /**
+     * Put one planned match on court now, ahead of its turn.
+     *
+     * @throws \RuntimeException When its players or every court are busy.
+     */
+    public function playSlot(OpenPlaySession $session, OpenPlayScheduleMatch $slot): OpenPlayMatch
+    {
+        return $this->transaction(function () use ($session, $slot): OpenPlayMatch {
+            $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+
+            if (! $locked->status->acceptsMatchmaking()) {
+                throw new \RuntimeException('Start or resume the session first.');
+            }
+
+            $current = OpenPlayScheduleMatch::query()->with(['match', 'schedule.group.courts'])->findOrFail($slot->id);
+
+            if ($current->state() !== 'planned') {
+                throw new \RuntimeException('That match already started or was skipped. Refresh to see the latest schedule.');
+            }
+
+            $missing = $this->roundSchedules()->missing($current->schedule, $current, $this->roundSchedules()->people($current->schedule));
+
+            if ($missing !== ['gone' => [], 'away' => []]) {
+                throw new \RuntimeException('Not everyone in that match is here. Check them in, or rebuild the schedule without them.');
+            }
+
+            $this->courtAllocator->initializeCourts($locked);
+            $match = $this->placeSlot($locked, $current, $current->schedule->group);
+            $this->finish($locked, collect([$match]));
+
+            return $match;
         });
     }
 

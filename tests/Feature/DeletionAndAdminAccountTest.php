@@ -16,6 +16,7 @@ use App\Models\User;
 use Database\Seeders\PlatformAdminSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 
 uses(RefreshDatabase::class);
@@ -122,6 +123,24 @@ it('lets a club owner delete their own club and its hosted sessions', function (
         ->and(ClubMember::query()->where('club_id', $this->club->id)->count())->toBe(0);
 });
 
+it('keeps a club that has payments on record', function (): void {
+    OpenPlayFeePayment::query()->create([
+        'open_play_session_id' => $this->session->id,
+        'kind' => 'session_fee',
+        'amount' => 100,
+        'method' => 'cash',
+        'status' => 'confirmed',
+        'received_at' => now(),
+    ]);
+
+    $this->withHeaders(tokenFor($this->owner, 'club-delete'))
+        ->deleteJson("/api/v1/communities/{$this->club->id}")
+        ->assertConflict();
+
+    expect(Club::query()->find($this->club->id))->not->toBeNull()
+        ->and(OpenPlayFeePayment::query()->count())->toBe(1);
+});
+
 it('refuses club deletion from someone who does not manage it', function (): void {
     $this->withHeaders(tokenFor($this->player, 'club-delete-denied'))
         ->deleteJson("/api/v1/communities/{$this->club->id}")
@@ -213,7 +232,7 @@ it('lets a super admin edit an account and closes it on delete', function (): vo
     $fresh = $this->player->fresh();
     expect($fresh->account_status)->toBe('deleted')
         ->and($fresh->email)->not->toBe('paula.updated@player.test')
-        ->and($fresh->name)->toBe('Deleted account')
+        ->and($fresh->getRawOriginal('name'))->toBe('Deleted account')
         ->and($fresh->isActive())->toBeFalse();
 
     $this->withHeaders($headers)
@@ -323,4 +342,44 @@ it('refuses to delete a super admin or your own account', function (): void {
         ->assertStatus(409);
 
     expect($other->fresh()->account_status)->toBe('active');
+});
+
+it('refuses every change an admin tries to make to a system admin account', function (string $method, string $path, array $body): void {
+    $sysadmin = createSysadmin();
+    $before = $sysadmin->only(['name', 'email', 'account_status']);
+
+    $this->withHeaders(tokenFor($this->admin, 'admin-sysadmin-guard'))
+        ->json($method, "/api/v1/admin/users/{$sysadmin->id}{$path}", $body)
+        ->assertForbidden()
+        ->assertJsonPath('message', "Only a System Admin can change a System Admin's account.");
+
+    expect($sysadmin->fresh()->only(['name', 'email', 'account_status']))->toBe($before)
+        ->and(DB::table('password_reset_tokens')->where('email', $sysadmin->email)->exists())->toBeFalse();
+})->with([
+    'edit their email' => ['PATCH', '', ['name' => 'Taken Over', 'email' => 'attacker@example.test']],
+    'send a reset link' => ['POST', '/password-reset', []],
+    'suspend' => ['PATCH', '/status', ['status' => 'suspended', 'reason' => 'Trying to lock them out']],
+    'delete' => ['DELETE', '', ['reason' => 'Trying to remove them']],
+]);
+
+it("refuses to change another admin's email but lets them fix their own", function (): void {
+    $other = createSystemAdmin('second-admin@courtflex.test', 'Second Admin');
+    $headers = tokenFor($this->admin, 'admin-peer-email');
+
+    $this->withHeaders($headers)
+        ->patchJson("/api/v1/admin/users/{$other->id}", ['email' => 'attacker@example.test'])
+        ->assertUnprocessable()
+        ->assertJsonPath('errors.email.0', "Only a System Admin can change another admin's email.");
+
+    $this->withHeaders($headers)
+        ->patchJson("/api/v1/admin/users/{$other->id}", ['name' => 'Second Admin Renamed'])
+        ->assertOk();
+
+    $this->withHeaders($headers)
+        ->patchJson("/api/v1/admin/users/{$this->admin->id}", ['email' => 'new-admin@courtflex.test'])
+        ->assertOk();
+
+    expect($other->fresh()->email)->toBe('second-admin@courtflex.test')
+        ->and($other->fresh()->name)->toBe('Second Admin Renamed')
+        ->and($this->admin->fresh()->email)->toBe('new-admin@courtflex.test');
 });

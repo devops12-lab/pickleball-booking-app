@@ -136,6 +136,47 @@ test('player verify-email requires authentication and a valid 6-digit verificati
     expect($player->fresh()->email_verified_at)->not->toBeNull();
 });
 
+test('an expired email code is refused even when it is typed correctly', function (): void {
+    $player = User::create([
+        'name' => 'Late Player',
+        'email' => 'late-player@courtflex.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'active',
+        'email_verified_at' => null,
+    ]);
+    $this->actingAs($player)->postJson('/api/v1/players/auth/email/verification-notification')->assertOk();
+    EmailVerificationCode::where('user_id', $player->id)->first()
+        ->update(['code_hash' => Hash::make('654321'), 'attempts' => 0, 'expires_at' => now()->subMinute()]);
+
+    $this->actingAs($player)->postJson('/api/v1/players/auth/verify-email', ['code' => '654321'])->assertUnprocessable();
+
+    expect($player->fresh()->email_verified_at)->toBeNull();
+});
+
+test('a password reset link stops working once it is too old or has been used', function (): void {
+    $player = User::create([
+        'name' => 'Reset Player',
+        'email' => 'reset-player@courtflex.test',
+        'password' => Hash::make('Password123!'),
+        'account_status' => 'active',
+        'email_verified_at' => now(),
+    ]);
+    $reset = fn (string $token) => $this->postJson('/api/v1/auth/reset-password', [
+        'token' => $token, 'password' => 'NewPassword456!', 'password_confirmation' => 'NewPassword456!',
+    ]);
+    $issue = fn (DateTimeInterface $at) => DB::table('password_reset_tokens')
+        ->updateOrInsert(['email' => $player->email], ['token' => Hash::make('reset-token'), 'created_at' => $at]);
+
+    $issue(now()->subMinutes(31));
+    $reset('reset-token')->assertStatus(410);
+    expect(Hash::check('Password123!', $player->fresh()->password))->toBeTrue();
+
+    $issue(now());
+    $reset('reset-token')->assertOk();
+    $reset('reset-token')->assertStatus(410);
+    expect(Hash::check('NewPassword456!', $player->fresh()->password))->toBeTrue();
+});
+
 test('Google ID token verification validates RS256 cryptographic signatures against Google certs', function (): void {
     if (! function_exists('openssl_pkey_new')) {
         $this->markTestSkipped('OpenSSL extension not available.');

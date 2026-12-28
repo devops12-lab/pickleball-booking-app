@@ -36,11 +36,9 @@ class SubscriptionController extends Controller
 
         $subscription = $club->subscription()->with(['plan', 'invoices'])->first();
 
+        // No plan yet is a normal state, not a missing page: answer with nothing.
         if (! $subscription) {
-            return $this->errorResponse(
-                'This club has no subscription yet.',
-                code: Response::HTTP_NOT_FOUND
-            );
+            return $this->successResponse(data: null, message: 'This club has no subscription yet.');
         }
 
         return $this->successResponse(data: Contract::subscription($club, $subscription));

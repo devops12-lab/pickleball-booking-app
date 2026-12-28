@@ -68,6 +68,24 @@ Schedule::command('database:backup-weekly-report')
     ->withoutOverlapping(30)
     ->onOneServer();
 
+// Booking, event and trial-ending reminders. Each goes out once.
+Schedule::command('notifications:send-reminders')
+    ->hourly()
+    ->withoutOverlapping(30)
+    ->onOneServer();
+
+// Waitlist offers and unpaid spots that ran out go to the next player.
+Schedule::command('open-play:release-spots')
+    ->everyMinute()
+    ->withoutOverlapping(10)
+    ->onOneServer();
+
+// Scheduled feed posts tell the people they tag once they go live.
+Schedule::command('feed:notify-tags')
+    ->everyMinute()
+    ->withoutOverlapping(10)
+    ->onOneServer();
+
 /*
 |--------------------------------------------------------------------------
 | Subscription Lifecycle

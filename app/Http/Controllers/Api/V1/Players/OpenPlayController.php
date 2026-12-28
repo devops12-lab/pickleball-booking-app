@@ -2,10 +2,13 @@
 
 namespace App\Http\Controllers\Api\V1\Players;
 
+use App\Http\Controllers\Api\V1\OpenPlaySessionController;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Support\EventVisibility;
+use App\Support\OpenPlay\JoinRules;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -36,19 +39,17 @@ class OpenPlayController extends Controller
     {
         $user = $request->user();
 
-        if ($session->participants()->count() >= $session->max_participants) {
-            return $this->errorResponse('Open play session is already fully booked.', code: Response::HTTP_UNPROCESSABLE_ENTITY);
+        if (! EventVisibility::canOpen($session, (int) $user->id)) {
+            return $this->errorResponse('Session not found.', code: Response::HTTP_NOT_FOUND);
         }
 
-        $participant = OpenPlayParticipant::firstOrCreate(
-            ['open_play_session_id' => $session->id, 'user_id' => $user->id],
-            ['check_in_status' => 'registered']
-        );
+        if ((float) $session->fee > 0 || $session->members_only || JoinRules::of($session)->needsApproval()) {
+            return $this->errorResponse(
+                "This session has a fee or rules for joining. Register on the session's page.",
+                code: Response::HTTP_CONFLICT,
+            );
+        }
 
-        return $this->successResponse(
-            data: $participant->load('session'),
-            message: "Successfully registered for open play session: {$session->title}.",
-            code: Response::HTTP_CREATED
-        );
+        return app(OpenPlaySessionController::class)->register($request, $session);
     }
 }

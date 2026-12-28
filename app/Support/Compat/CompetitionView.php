@@ -8,10 +8,22 @@ use App\Models\GeoLocation;
 use App\Models\PlayerProfile;
 use App\Models\PlayerStatistic;
 use App\Models\Tenant;
+use App\Models\TenantUser;
 use App\Models\Tournament;
+use App\Models\TournamentCategory;
 use App\Models\TournamentMatch;
 use App\Models\TournamentParticipant;
 use App\Models\User;
+use App\Services\Rankings\RankingSnapshotService;
+use App\Support\EventMoneyAccess;
+use App\Support\EventPlace;
+use App\Support\EventVisibility;
+use App\Support\OpenPlay\GameRules;
+use App\Support\PublicPlayer;
+use App\Support\Tournaments\CourtRules;
+use App\Support\Tournaments\DivisionEligibility;
+use App\Support\Tournaments\Divisions;
+use App\Support\Tournaments\DrawFormats;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Collection;
@@ -33,7 +45,7 @@ class CompetitionView
     public const STATUSES = ['registration', 'in_progress', 'completed', 'cancelled'];
 
     /** @var list<string> */
-    public const FORMATS = ['single_elimination', 'round_robin', 'pool_knockout'];
+    public const FORMATS = DrawFormats::ALL;
 
     /** @var list<string> */
     public const SCOPES = ['barangay', 'city', 'province', 'country', 'global'];
@@ -51,9 +63,11 @@ class CompetitionView
             'venue.venueProfile',
             'participants.user',
             'participants.partner',
+            'divisions',
         ]);
 
         $entries = self::activeEntries($tournament);
+        $divisions = Divisions::of($tournament);
         $venue = $tournament->venue ?? $tournament->tenant;
         $host = self::host($tournament, $venue);
         $champion = $tournament->participants->firstWhere('id', $tournament->champion_participant_id);
@@ -63,19 +77,26 @@ class CompetitionView
             'slug' => (string) $tournament->slug,
             'name' => (string) $tournament->name,
             'host' => $host,
-            'venue' => [
-                'id' => (string) ($venue?->id ?? $tournament->tenant_id),
-                'name' => (string) ($venue?->name ?? 'Venue'),
-                'city' => (string) ($venue?->venueProfile?->city ?? ''),
+            'venue' => EventPlace::of($tournament),
+            // Null when no venue has to agree to the courts.
+            'court_request' => $tournament->court_request_status === null ? null : [
+                'status' => (string) $tournament->court_request_status,
+                'reason' => $tournament->court_request_reason,
             ],
             'format' => self::format($tournament->format),
             'match_type' => self::matchType($tournament->match_type),
             'status' => self::status($tournament->status),
             'starts_at' => self::iso($tournament->starts_at),
+            'ends_at' => $tournament->ends_at === null ? null : self::iso($tournament->ends_at),
             'registration_closes_at' => self::iso(self::registrationClosesAt($tournament)),
             'entries_count' => $entries->count(),
             'capacity' => self::capacity($tournament),
+            // With divisions this is the lowest fee, and the next line the highest.
             'entry_fee' => Contract::money($tournament->entry_fee),
+            'entry_fee_max' => Contract::money($divisions->max(
+                fn (TournamentCategory $division): float => Divisions::fee($tournament, $division),
+            ) ?? $tournament->entry_fee),
+            'division_names' => $divisions->pluck('name')->all(),
             'champion' => self::entryRef($champion),
             'can_manage' => self::canManage($tournament, $viewerId),
         ];
@@ -89,17 +110,20 @@ class CompetitionView
         $tournament->loadMissing([
             'tenant.venueProfile',
             'venue.venueProfile',
-            'participants.user',
-            'participants.partner',
+            'participants.user.playerProfile',
+            'participants.partner.playerProfile',
             'matches.participant1.user',
             'matches.participant1.partner',
             'matches.participant2.user',
             'matches.participant2.partner',
             'matches.court',
             'matches.game.court',
+            'divisions',
         ]);
 
-        $entries = self::activeEntries($tournament)
+        $entries = self::activeEntries($tournament);
+        self::loadRatings($entries);
+        $entries = $entries
             ->sort(function (TournamentParticipant $a, TournamentParticipant $b) use ($tournament): int {
                 $seedA = $a->seed ?? PHP_INT_MAX;
                 $seedB = $b->seed ?? PHP_INT_MAX;
@@ -107,38 +131,132 @@ class CompetitionView
                     return $seedA <=> $seedB;
                 }
 
-                return self::entryRating($b, self::matchType($tournament->match_type))
-                    <=> self::entryRating($a, self::matchType($tournament->match_type));
+                return self::entryRating($b, self::entryMatchType($b, $tournament))
+                    <=> self::entryRating($a, self::entryMatchType($a, $tournament));
             })
             ->values();
+        $divisions = Divisions::of($tournament);
+        $scopes = $divisions->mapWithKeys(fn (TournamentCategory $division): array => [
+            (int) $division->id => Divisions::scoped($tournament, $division),
+        ]);
 
         $mine = self::myEntry($tournament, $viewerId);
         $block = self::registrationBlock($tournament, $viewerId);
         $venue = $tournament->venue ?? $tournament->tenant;
-        $organizer = self::canManage($tournament, $viewerId);
+        $handlesMoney = EventMoneyAccess::canRecord($tournament, $viewerId);
+        $canManage = self::canManage($tournament, $viewerId);
 
         return self::summary($tournament, $viewerId) + [
             'description' => (string) ($tournament->description ?? ''),
-            // The organizer's own channels; the venue's list applies while they have none.
-            'payment_channels' => $venue === null
-                ? []
-                : Contract::hostPaymentChannels((int) $tournament->organizer_id, $venue),
+            'payment_channels' => Contract::channelsFor($viewerId, Contract::hostPaymentChannels(
+                $tournament->host_type,
+                (int) $tournament->organizer_id,
+                $venue,
+            )),
             'game' => self::game($tournament->game),
             'courts' => self::courts($tournament),
             'pools' => $tournament->pools === null ? null : (int) $tournament->pools,
             'entries' => $entries
-                ->map(fn (TournamentParticipant $entry): array => self::entry($entry, $tournament, $organizer))
+                ->map(fn (TournamentParticipant $entry): array => self::entry($entry, $tournament, $handlesMoney, $viewerId, $canManage))
                 ->all(),
-            'matches' => self::matchViews($tournament),
-            'standings' => self::standings($tournament),
-            'leaderboard' => self::tournamentLeaderboard($tournament, $entries),
-            'podium' => self::podium($tournament),
+            'matches' => $scopes->isEmpty()
+                ? self::matchViews($tournament)
+                : $scopes->flatMap(fn (Tournament $scope): array => self::matchViews($scope))->values()->all(),
+            'standings' => $scopes->isEmpty()
+                ? self::standings($tournament)
+                : $scopes->flatMap(fn (Tournament $scope, int $id): array => array_map(
+                    fn (array $table): array => $table + ['division_id' => (string) $id],
+                    self::standings($scope),
+                ))->values()->all(),
+            // Divisions are ranked apart, each in its own list below.
+            'leaderboard' => $scopes->isEmpty() ? self::tournamentLeaderboard($tournament, $entries) : [],
+            'podium' => $scopes->isEmpty() ? self::podium($tournament) : [],
+            'divisions' => $divisions
+                ->map(fn (TournamentCategory $division): array => self::division($scopes[(int) $division->id], $division, $block, $viewerId))
+                ->values()
+                ->all(),
+            'grand_final_reset' => (bool) ($tournament->grand_final_reset ?? true),
+            'court_rules' => $canManage ? self::courtRules($tournament) : null,
+            'can_handle_payments' => $handlesMoney,
             'my_entry_id' => $mine === null ? null : (string) $mine->id,
-            'can_manage' => self::canManage($tournament, $viewerId),
+            'can_manage' => $canManage,
+            // The venue's owner and managers answer a request for their courts.
+            'can_decide_courts' => $tournament->court_request_status === 'pending' && self::canDecideCourts($tournament, $viewerId),
+            'visibility' => EventVisibility::of($tournament),
+            'updated_at' => CarbonImmutable::now()->toIso8601String(),
             'can_register' => $block === null,
             'register_note' => $mine === null ? $block : null,
             'cancel_reason' => $tournament->cancel_reason,
         ];
+    }
+
+    /**
+     * A division as its players and organizers see it.
+     *
+     * @return array<string, mixed>
+     */
+    private static function division(Tournament $scope, TournamentCategory $division, ?string $block, ?int $viewerId): array
+    {
+        $entries = self::activeEntries($scope);
+        $note = $block ?? self::divisionBlock($scope, $division, $viewerId);
+
+        return [
+            'id' => (string) $division->id,
+            'name' => (string) $division->name,
+            'match_type' => self::matchType($scope->match_type),
+            'format' => self::format($scope->format),
+            'pools' => $scope->pools,
+            'game' => self::game($scope->game),
+            'gender_rule' => (string) $division->gender_rule,
+            'levels' => $division->levels,
+            'min_rating' => $division->min_rating,
+            'max_rating' => $division->max_rating,
+            'capacity' => Divisions::capacity($division),
+            'entry_fee' => Contract::money($scope->entry_fee),
+            'grand_final_reset' => (bool) $division->grand_final_reset,
+            'status' => self::status($scope->status),
+            'cancel_reason' => $division->cancel_reason,
+            'entries_count' => $entries->count(),
+            'champion' => self::entryRef($entries->firstWhere('id', $division->champion_participant_id)),
+            'podium' => self::podium($scope),
+            'leaderboard' => self::tournamentLeaderboard($scope, $entries),
+            'can_register' => $note === null,
+            'register_note' => $note,
+        ];
+    }
+
+    /** Why the viewer can't enter this division when the tournament itself would take them. */
+    public static function divisionBlock(Tournament $scope, TournamentCategory $division, ?int $viewerId): ?string
+    {
+        if ($division->status === 'cancelled') {
+            return 'This division was cancelled.';
+        }
+
+        if (self::activeEntries($scope)->count() >= Divisions::capacity($division)) {
+            return "{$division->name} is full.";
+        }
+
+        $viewer = $viewerId === null ? null : User::query()->with('playerProfile')->find($viewerId);
+
+        return $viewer === null ? null : DivisionEligibility::problem($division, $viewer);
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private static function courtRules(Tournament $tournament): array
+    {
+        return array_map(fn (array $rule): array => [
+            ...$rule,
+            'court_id' => (string) $rule['court_id'],
+            'division_ids' => array_map('strval', $rule['division_ids']),
+        ], $tournament->court_rules ?? []);
+    }
+
+    /** Singles or doubles, as the entry's division plays. */
+    private static function entryMatchType(TournamentParticipant $entry, Tournament $tournament): string
+    {
+        return self::matchType(Divisions::find($tournament, $entry->tournament_category_id)?->match_type ?? $tournament->match_type);
     }
 
     public static function status(mixed $status): string
@@ -163,6 +281,17 @@ class CompetitionView
     private static function tournamentLeaderboard(Tournament $tournament, $entries): array
     {
         $stats = [];
+        $knockout = $tournament->matches->where('stage', 'knockout');
+        $isDouble = self::isDoubleDraw($knockout);
+        $played = $losses = [];
+
+        foreach ($knockout as $match) {
+            foreach (array_filter([(int) $match->participant1_id, (int) $match->participant2_id]) as $side) {
+                $played[$side] = true;
+                $losses[$side] = ($losses[$side] ?? 0) + ($match->winner_id !== null && (int) $match->winner_id !== $side ? 1 : 0);
+            }
+        }
+
         foreach ($entries as $entry) {
             $id = (int) $entry->id;
             $stats[$id] = [
@@ -177,6 +306,9 @@ class CompetitionView
                 'point_diff' => 0,
                 'win_pct' => 0.0,
                 'is_champion' => (int) $tournament->champion_participant_id === $id,
+                'qualification' => $knockout->isEmpty() && (int) $tournament->champion_participant_id !== $id
+                    ? null
+                    : self::qualification($tournament, $id, isset($played[$id]), $losses[$id] ?? 0, $isDouble),
             ];
         }
 
@@ -229,22 +361,13 @@ class CompetitionView
             return $row;
         }, $stats));
 
-        usort($rows, function (array $a, array $b): int {
-            if ($a['is_champion'] !== $b['is_champion']) {
-                return $a['is_champion'] ? -1 : 1;
-            }
-            if ($a['wins'] !== $b['wins']) {
-                return $b['wins'] <=> $a['wins'];
-            }
-            if ($a['point_diff'] !== $b['point_diff']) {
-                return $b['point_diff'] <=> $a['point_diff'];
-            }
-            if ($a['points_for'] !== $b['points_for']) {
-                return $b['points_for'] <=> $a['points_for'];
-            }
-
-            return ($a['seed'] ?? PHP_INT_MAX) <=> ($b['seed'] ?? PHP_INT_MAX);
-        });
+        $order = self::leaderboardOrder($tournament);
+        usort($rows, fn (array $a, array $b): int => ($order[$a['entry_id']] ?? PHP_INT_MAX) <=> ($order[$b['entry_id']] ?? PHP_INT_MAX)
+            ?: $b['wins'] <=> $a['wins']
+            ?: $b['point_diff'] <=> $a['point_diff']
+            ?: $b['points_for'] <=> $a['points_for']
+            ?: ($a['seed'] ?? PHP_INT_MAX) <=> ($b['seed'] ?? PHP_INT_MAX)
+            ?: (int) $a['entry_id'] <=> (int) $b['entry_id']);
 
         foreach ($rows as $idx => &$row) {
             $row['rank'] = $idx + 1;
@@ -253,12 +376,85 @@ class CompetitionView
         return $rows;
     }
 
+    /**
+     * What the format itself already decided, before wins and points count: the
+     * podium, a round robin's own table, or how far a team went in the knockout.
+     *
+     * @return array<int|string, int>
+     */
+    private static function leaderboardOrder(Tournament $tournament): array
+    {
+        if (self::format($tournament->format) === 'round_robin') {
+            $rows = self::standings($tournament)[0]['rows'] ?? [];
+
+            return array_flip(array_column($rows, 'id'));
+        }
+
+        $order = [];
+        $knockout = $tournament->matches->where('stage', 'knockout');
+
+        if (self::isDoubleDraw($knockout)) {
+            $losers = $knockout->where('bracket_side', 'losers');
+            $lastLosers = (int) $losers->max('round_number');
+
+            foreach ($losers->whereNotNull('winner_id') as $match) {
+                $loserId = self::loserOf($match);
+
+                if ($loserId !== null) {
+                    $order[$loserId] = 20 + $lastLosers - (int) $match->round_number;
+                }
+            }
+
+            foreach ($knockout as $match) {
+                foreach (array_filter([$match->participant1_id, $match->participant2_id]) as $id) {
+                    $order[(int) $id] ??= 10;
+                }
+            }
+
+            foreach (self::podium($tournament) as $place) {
+                $order[(int) $place['entry']['id']] = $place['position'];
+            }
+
+            return $order;
+        }
+
+        $lastRound = (int) $knockout->max('round_number');
+
+        foreach ($knockout->sortByDesc('round_number') as $match) {
+            foreach (array_filter([$match->participant1_id, $match->participant2_id]) as $id) {
+                $order[(int) $id] ??= 10 + $lastRound - (int) $match->round_number;
+            }
+        }
+
+        foreach (self::podium($tournament) as $place) {
+            $order[(int) $place['entry']['id']] = $place['position'];
+        }
+
+        return $order;
+    }
+
+    /**
+     * Where an entry stands: `champion`, `in` (still playing the knockout),
+     * or `out`. Nobody has a standing before there is a knockout.
+     */
+    private static function qualification(Tournament $tournament, int $entryId, bool $isInKnockout, int $losses, bool $isDouble): string
+    {
+        if ((int) $tournament->champion_participant_id === $entryId) {
+            return 'champion';
+        }
+
+        // A first loss in a double elimination isn't the end.
+        $isOut = ! $isInKnockout
+            || $losses >= ($isDouble ? 2 : 1)
+            || ($isDouble && $tournament->champion_participant_id !== null);
+
+        return $isOut ? 'out' : 'in';
+    }
+
     public static function format(mixed $format): string
     {
         $format = (string) $format;
 
-        // The older backend accepts double_elimination, but the SPA's draw
-        // contract only has these three formats.
         return in_array($format, self::FORMATS, true) ? $format : 'single_elimination';
     }
 
@@ -268,7 +464,9 @@ class CompetitionView
     }
 
     /**
-     * @return array{target: int, win_by: int, best_of: int, scoring: string}
+     * The cap and the time limit are only there when the tournament has one.
+     *
+     * @return array{target: int, win_by: int, best_of: int, scoring: string, cap?: int, time_limit_minutes?: int}
      */
     public static function game(mixed $game): array
     {
@@ -276,12 +474,18 @@ class CompetitionView
         $target = (int) ($stored['target'] ?? 11);
         $bestOf = (int) ($stored['best_of'] ?? 1);
 
+        $target = in_array($target, [11, 15, 21], true) ? $target : 11;
+        $cap = (int) ($stored['cap'] ?? 0);
+
         return [
-            'target' => in_array($target, [11, 15, 21], true) ? $target : 11,
+            'target' => $target,
             'win_by' => 2,
             'best_of' => in_array($bestOf, [1, 3], true) ? $bestOf : 1,
             'scoring' => ($stored['scoring'] ?? 'side_out') === 'rally' ? 'rally' : 'side_out',
-        ];
+        ] + array_filter([
+            'cap' => GameRules::capProblem($cap, $target) === null ? $cap : 0,
+            'time_limit_minutes' => (int) ($stored['time_limit_minutes'] ?? 0),
+        ]);
     }
 
     public static function registrationClosesAt(Tournament $tournament): CarbonImmutable
@@ -311,20 +515,35 @@ class CompetitionView
     /**
      * @return array<string, mixed>
      */
-    public static function entry(TournamentParticipant $entry, Tournament $tournament, bool $organizer = false): array
-    {
+    public static function entry(
+        TournamentParticipant $entry,
+        Tournament $tournament,
+        bool $organizer = false,
+        ?int $viewerId = null,
+        bool $canManage = false,
+    ): array {
+        $isMine = $viewerId !== null
+            && in_array($viewerId, [(int) $entry->user_id, (int) $entry->partner_id], true);
+        // Whether someone paid is between them and the organizers.
+        $seesPayment = $organizer || $canManage || $isMine;
+
         return [
             'id' => (string) $entry->id,
             'name' => self::entryName($entry),
             'seed' => $entry->seed,
-            'players' => self::entryPlayers($entry),
-            'rating' => self::entryRating($entry, self::matchType($tournament->match_type)),
-            'status' => $entry->status ?: 'registered',
-            'payment_method' => $entry->payment_method,
+            'players' => collect([$entry->user, $entry->partner])
+                ->filter()
+                ->map(fn (User $user): array => PublicPlayer::card($user, $canManage || $isMine))
+                ->values()
+                ->all(),
+            'rating' => self::entryRating($entry, self::entryMatchType($entry, $tournament)),
+            'division_id' => $entry->tournament_category_id === null ? null : (string) $entry->tournament_category_id,
+            'status' => $seesPayment ? ($entry->status ?: 'registered') : 'registered',
+            'payment_method' => $seesPayment ? $entry->payment_method : null,
             // The screenshot proves someone's payment, so only the organizers see it.
             'payment_reference' => $organizer ? $entry->payment_reference : null,
-            'receipt_url' => $organizer ? $entry->payment_receipt_url : null,
-            'payment_status' => $entry->payment_status ?: 'none',
+            'receipt_url' => $organizer ? $entry->receiptUrl() : null,
+            'payment_status' => $seesPayment ? ($entry->payment_status ?: 'none') : 'none',
         ];
     }
 
@@ -375,6 +594,25 @@ class CompetitionView
         }
 
         $knockout = $tournament->matches->where('stage', 'knockout');
+
+        if (self::isDoubleDraw($knockout)) {
+            $losers = $knockout->where('bracket_side', 'losers')->sortByDesc('round_number')->values();
+            $fourth = $losers->get(1);
+            $places = [
+                2 => $tournament->runner_up_participant_id,
+                3 => $tournament->third_place_participant_id,
+                4 => $fourth === null ? null : self::loserOf($fourth),
+            ];
+
+            foreach ($places as $position => $entryId) {
+                if ($entryId !== null) {
+                    $add($position, (int) $entryId);
+                }
+            }
+
+            return $podium;
+        }
+
         $finalRound = (int) $knockout->max('round_number');
 
         if ($finalRound < 1) {
@@ -425,6 +663,23 @@ class CompetitionView
         return $podium;
     }
 
+    /**
+     * @param  Collection<int, TournamentMatch>  $knockout
+     */
+    private static function isDoubleDraw(Collection $knockout): bool
+    {
+        return $knockout->contains('bracket_side', 'grand_final');
+    }
+
+    private static function loserOf(TournamentMatch $match): ?int
+    {
+        if ($match->winner_id === null || $match->participant1_id === null || $match->participant2_id === null) {
+            return null;
+        }
+
+        return (int) ((int) $match->winner_id === (int) $match->participant1_id ? $match->participant2_id : $match->participant1_id);
+    }
+
     private static function placementLabel(int $position): string
     {
         return match ($position) {
@@ -469,18 +724,6 @@ class CompetitionView
         return $parts === [] ? 'Entry '.$entry->id : implode(' & ', $parts);
     }
 
-    /**
-     * @return list<array{id: string, name: string}>
-     */
-    public static function entryPlayers(TournamentParticipant $entry): array
-    {
-        return collect([$entry->user, $entry->partner])
-            ->filter()
-            ->map(fn (User $user): array => ['id' => (string) $user->id, 'name' => (string) $user->name])
-            ->values()
-            ->all();
-    }
-
     public static function entryRating(TournamentParticipant $entry, string $type): int
     {
         if ($entry->rating !== null) {
@@ -506,11 +749,43 @@ class CompetitionView
         }
 
         $stat = PlayerStatistic::query()->where('user_id', $userId)->first();
+
+        return self::$ratingCache[$key] = self::statRating($stat, $type);
+    }
+
+    private static function statRating(?PlayerStatistic $stat, string $type): int
+    {
         $value = $type === 'singles'
             ? ($stat?->singles_rating ?? $stat?->current_rating)
             : ($stat?->doubles_rating ?? $stat?->current_rating);
 
-        return self::$ratingCache[$key] = (int) round((float) ($value ?? RatingRules::current()['initial']));
+        return (int) round((float) ($value ?? RatingRules::current()['initial']));
+    }
+
+    /**
+     * Read the ratings of every entry's players in one go, instead of one by one.
+     *
+     * @param  EloquentCollection<int, TournamentParticipant>  $entries
+     */
+    private static function loadRatings(EloquentCollection $entries): void
+    {
+        $userIds = $entries->whereNull('rating')
+            ->flatMap(fn (TournamentParticipant $entry): array => [$entry->user_id, $entry->partner_id])
+            ->filter()
+            ->map(fn ($id): int => (int) $id)
+            ->unique();
+
+        if ($userIds->isEmpty()) {
+            return;
+        }
+
+        $stats = PlayerStatistic::query()->whereIn('user_id', $userIds->all())->get()->keyBy('user_id');
+
+        foreach ($userIds as $userId) {
+            foreach (['singles', 'doubles'] as $type) {
+                self::$ratingCache["{$type}:{$userId}"] = self::statRating($stats->get($userId), $type);
+            }
+        }
     }
 
     /**
@@ -600,7 +875,22 @@ class CompetitionView
             return $club !== null && CommunityView::canManageCommunity($club, $viewerId);
         }
 
-        return self::canManageVenue($hostId, $viewerId);
+        // Only a venue's own tournament is run by the venue's staff. Any other
+        // host just plays on its courts, and its id isn't a venue id.
+        return $hostType === 'venue' && self::canManageVenue($hostId, $viewerId);
+    }
+
+    public static function canDecideCourts(Tournament $tournament, ?int $viewerId): bool
+    {
+        return $viewerId !== null && DB::table('tenant_users')
+            ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
+            ->where('tenant_users.tenant_id', $tournament->tenant_id)
+            ->where('tenant_users.user_id', $viewerId)
+            ->where('tenant_users.status', 'active')
+            ->where(fn ($query) => $query
+                ->where('roles.name', 'owner')
+                ->orWhere(fn ($staff) => $staff->where('roles.name', 'staff')->where('tenant_users.staff_role', 'manager')))
+            ->exists();
     }
 
     public static function canManageVenue(int $tenantId, int $viewerId): bool
@@ -674,6 +964,19 @@ class CompetitionView
             return 'Registration is closed.';
         }
 
+        $access = EventVisibility::of($tournament);
+
+        // A visitor who isn't signed in and got this far has the link.
+        if ($access !== 'public' && ($access === 'private' || $viewerId !== null) && ! EventVisibility::canOpen($tournament, $viewerId)) {
+            return $access === 'private' ? 'This tournament is private.' : "Open the organizer's link to register.";
+        }
+
+        if ($tournament->hasOpenCourtRequest()) {
+            return $tournament->court_request_status === 'pending'
+                ? 'Waiting for the venue to approve the courts. Registration opens after that.'
+                : 'The organizer is choosing another time or venue.';
+        }
+
         if (self::canManage($tournament, $viewerId)) {
             return "You're organizing this tournament, so players register for it from their own account.";
         }
@@ -683,8 +986,13 @@ class CompetitionView
         }
 
         $active = self::activeEntries($tournament);
+        $divisions = Divisions::of($tournament);
+        $isFull = $divisions->isEmpty()
+            ? $active->count() >= self::capacity($tournament)
+            : $divisions->every(fn (TournamentCategory $division): bool => $division->status === 'cancelled'
+                || $active->where('tournament_category_id', $division->id)->count() >= Divisions::capacity($division));
 
-        if ($active->count() >= self::capacity($tournament)) {
+        if ($isFull) {
             return 'The draw is full.';
         }
 
@@ -797,20 +1105,24 @@ class CompetitionView
      */
     public static function matchViews(Tournament $tournament): array
     {
-        $knockoutRounds = (int) $tournament->matches
-            ->where('stage', 'knockout')
-            ->max('round_number');
+        $knockout = $tournament->matches->where('stage', 'knockout');
+        $isDouble = self::isDoubleDraw($knockout);
+        $knockoutRounds = (int) ($isDouble ? $knockout->where('bracket_side', 'winners') : $knockout)->max('round_number');
+        $losersRounds = (int) $knockout->where('bracket_side', 'losers')->max('round_number');
 
-        $matches = $tournament->matches->sort(function (TournamentMatch $a, TournamentMatch $b): int {
+        // Places nobody can reach, and a reset match that wasn't needed, aren't shown.
+        $matches = $tournament->matches->where('status', '!=', 'cancelled')->sort(function (TournamentMatch $a, TournamentMatch $b): int {
             $rank = ['pool' => 0, 'round_robin' => 1, 'knockout' => 2];
+            $sides = ['winners' => 0, 'losers' => 1, 'grand_final' => 2, 'grand_final_reset' => 3];
 
             return ($rank[$a->stage] ?? 3) <=> ($rank[$b->stage] ?? 3)
                 ?: strcmp((string) ($a->pool ?? ''), (string) ($b->pool ?? ''))
+                ?: ($sides[$a->bracket_side] ?? 0) <=> ($sides[$b->bracket_side] ?? 0)
                 ?: ((int) $a->round_number <=> (int) $b->round_number)
                 ?: ((int) $a->match_number <=> (int) $b->match_number);
         })->values();
 
-        return $matches->map(function (TournamentMatch $match) use ($knockoutRounds): array {
+        return $matches->map(function (TournamentMatch $match) use ($knockoutRounds, $losersRounds, $isDouble): array {
             $one = $match->participant1;
             $two = $match->participant2;
             $linked = $match->game;
@@ -821,18 +1133,34 @@ class CompetitionView
                 'id' => (string) $match->id,
                 'stage' => in_array($match->stage, ['pool', 'round_robin', 'knockout'], true) ? $match->stage : 'knockout',
                 'round' => (int) $match->round_number,
-                'round_name' => self::roundName((int) $match->round_number, $knockoutRounds, $match->stage),
+                'round_name' => $isDouble && $match->stage === 'knockout'
+                    ? DrawFormats::doubleRoundName((string) $match->bracket_side, (int) $match->round_number, $knockoutRounds, $losersRounds)
+                    : self::roundName((int) $match->round_number, $knockoutRounds, $match->stage),
+                'division_id' => $match->tournament_category_id === null ? null : (string) $match->tournament_category_id,
+                'bracket_side' => $isDouble && $match->stage === 'knockout' ? (string) $match->bracket_side : null,
+                'court_rule_stage' => CourtRules::stageOf($match, $knockoutRounds, $isDouble),
                 'pool' => $match->pool,
                 'slot' => (int) $match->match_number,
                 'entries' => [self::entryRef($one), self::entryRef($two)],
                 'bye' => (bool) $match->bye,
                 'winner_entry_id' => $match->winner_id === null ? null : (string) $match->winner_id,
+                // Where the winner goes next, so a device running the draw offline can move it on.
+                'next' => $match->next_match_id === null ? null : [
+                    'id' => (string) $match->next_match_id,
+                    'side' => (int) $match->next_side === 1 ? 1 : 0,
+                ],
+                // In a double elimination a first loss leads here.
+                'loser_next' => $match->loser_next_match_id === null ? null : [
+                    'id' => (string) $match->loser_next_match_id,
+                    'side' => (int) $match->loser_next_side === 1 ? 1 : 0,
+                ],
                 'match' => $hasMatch ? [
                     'id' => (string) $linked->id,
                     'status' => MatchView::status($linked->status),
                     'score' => (string) ($linked->score ?? ''),
                     'winner' => $winnerSide,
                     'court' => $linked->court?->name ?? $match->court?->name,
+                    'court_id' => ($linked->court_id ?? $match->court_id) === null ? null : (string) ($linked->court_id ?? $match->court_id),
                 ] : null,
             ];
         })->all();
@@ -844,17 +1172,30 @@ class CompetitionView
     public static function leaderboard(string $type, string $scope, ?string $areaId, ?int $viewerId): array
     {
         $myAreas = $viewerId === null ? [] : self::homeAreas($viewerId);
+        $isGlobal = $scope === 'global';
         $homeArea = collect($myAreas)->firstWhere('scope', $scope);
         $areaId ??= $homeArea['id'] ?? ($scope === 'country' ? 'ph' : null);
-        $area = $areaId === null ? null : self::area($scope, $areaId);
+
+        if ($isGlobal) {
+            // One board for every country: the global scope has no geo filter,
+            // only the shared eligibility and privacy rules.
+            $areaId = 'global';
+            $area = ['scope' => 'global', 'id' => 'global', 'name' => 'Global'];
+        } else {
+            $area = $areaId === null ? null : self::area($scope, $areaId);
+        }
 
         $rules = RatingRules::current();
         $initialRating = (int) $rules['initial'];
-        $minimum = (int) $rules['provisional_matches'];
+        $minimum = (int) $rules['minimum_matches'];
 
         $rows = User::query()
             ->with(['playerProfile', 'statistics'])
             ->where('account_status', 'active')
+            // Only people with a rated match can be listed. The viewer always gets their own row.
+            ->where(fn ($query) => $query
+                ->whereHas('statistics', fn ($stat) => $stat->where($type === 'singles' ? 'singles_matches' : 'doubles_matches', '>', 0))
+                ->when($viewerId !== null, fn ($own) => $own->orWhere('users.id', $viewerId)))
             ->where(function ($query): void {
                 $query->whereHas('playerProfile')
                     ->orWhere(function ($sub): void {
@@ -867,8 +1208,19 @@ class CompetitionView
                         });
                     });
             })
-            ->get()
-            ->filter(function (User $user) use ($scope, $areaId, $viewerId): bool {
+            ->get();
+
+        // Every player's place and the platform staff, each looked up once for the whole board.
+        $chains = GeoLocation::chains($rows->map(fn (User $user): ?string => $user->playerProfile?->barangay_id)->filter()->all());
+        $staffIds = array_flip(TenantUser::query()
+            ->whereIn('user_id', $rows->modelKeys())
+            ->where('status', 'active')
+            ->whereHas('role', fn ($r) => $r->whereIn('name', ['admin', 'sysadmin']))
+            ->pluck('user_id')
+            ->all());
+
+        $rows = $rows
+            ->filter(function (User $user) use ($scope, $areaId, $viewerId, $isGlobal, $chains): bool {
                 $profile = $user->playerProfile;
 
                 if ($profile !== null && $profile->visibility === 'private' && (int) $user->id !== $viewerId) {
@@ -876,7 +1228,12 @@ class CompetitionView
                 }
 
                 $barangayId = $profile?->barangay_id;
-                $chain = $barangayId === null ? null : GeoLocation::chain($barangayId);
+                $chain = $barangayId === null ? null : ($chains[$barangayId] ?? null);
+
+                if ($isGlobal) {
+                    // Everybody eligible is on the global board, wherever they live.
+                    return true;
+                }
 
                 if ($scope === 'country' && (string) $areaId === 'ph') {
                     return $chain === null || (string) ($chain['country']->id ?? 'ph') === 'ph';
@@ -884,24 +1241,18 @@ class CompetitionView
 
                 return $chain !== null && isset($chain[$scope]) && (string) $chain[$scope]->id === (string) $areaId;
             })
-            ->map(function (User $user) use ($type, $initialRating, $minimum): array {
+            ->map(function (User $user) use ($type, $initialRating, $rules, $chains, $staffIds): array {
                 $profile = $user->playerProfile;
                 $stat = $user->statistics;
-                $chain = $profile?->barangay_id === null ? null : GeoLocation::chain($profile->barangay_id);
+                $chain = $profile?->barangay_id === null ? null : ($chains[$profile->barangay_id] ?? null);
 
-                if ($stat !== null) {
-                    $rating = $type === 'singles'
-                        ? ($stat->singles_rating ?? $stat->current_rating ?? $initialRating)
-                        : ($stat->doubles_rating ?? $stat->current_rating ?? $initialRating);
-                    $games = (int) $stat->matches_played;
-                    $wins = (int) $stat->matches_won;
-                    $losses = (int) $stat->matches_lost;
-                } else {
-                    $rating = $initialRating;
-                    $games = 0;
-                    $wins = 0;
-                    $losses = 0;
-                }
+                // Only rated matches of this format count. Casual games and the
+                // other format don't make a player ranked here.
+                $rating = $stat === null
+                    ? $initialRating
+                    : ($stat->{$type.'_rating'} ?? $stat->current_rating ?? $initialRating);
+                $games = (int) ($stat?->{$type.'_matches'} ?? 0);
+                $status = RatingRules::status($games, $rules);
 
                 return [
                     'rank' => null,
@@ -910,39 +1261,61 @@ class CompetitionView
                         'name' => (string) $user->name,
                         'city' => $chain === null ? null : $chain['city']->name,
                         'avatar_url' => Contract::avatarUrl($user->avatar),
-                        'avatar_style' => Contract::avatarStyle($user),
+                        'avatar_style' => isset($staffIds[$user->id]) ? null : Contract::normalizeGender($user->gender),
                         'avatar_frame' => $profile?->avatar_frame,
                     ],
                     'rating' => (int) round((float) $rating),
                     'games' => $games,
-                    'wins' => $wins,
-                    'losses' => $losses,
-                    'provisional' => $games < $minimum,
+                    'wins' => (int) ($stat?->{$type.'_wins'} ?? 0),
+                    'losses' => (int) ($stat?->{$type.'_losses'} ?? 0),
+                    'provisional' => $status !== 'ranked',
+                    'status' => $status,
                     'movement' => null,
                 ];
             })
-            ->sort(fn (array $a, array $b): int => (($b['games'] >= $minimum) <=> ($a['games'] >= $minimum))
-                ?: ($b['rating'] <=> $a['rating'])
+            ->sort(fn (array $a, array $b): int => ($b['rating'] <=> $a['rating'])
                 ?: ($b['games'] <=> $a['games'])
                 ?: ($b['wins'] <=> $a['wins'])
                 ?: strcmp($a['player']['name'], $b['player']['name']))
             ->values();
 
-        $ranked = $rows->map(function (array $row, int $index): array {
-            $row['rank'] = $index + 1;
+        // Only ranked players get a place. Provisional players are listed
+        // apart, and players with no rated matches aren't listed at all.
+        $ranked = $rows
+            ->filter(fn (array $row): bool => $row['status'] === 'ranked')
+            ->values()
+            ->map(function (array $row, int $index): array {
+                $row['rank'] = $index + 1;
+
+                return $row;
+            });
+        $provisional = $rows->filter(fn (array $row): bool => $row['status'] === 'provisional')->values();
+
+        // Snapshot today's board and read back where everyone stood a week ago,
+        // so the movement column comes from real rank history.
+        $snapshots = app(RankingSnapshotService::class);
+        $snapshots->record($type, $scope, (string) $areaId, $ranked);
+        $previous = $snapshots->previousRanks($type, $scope, (string) $areaId);
+
+        $ranked = $ranked->map(function (array $row) use ($previous): array {
+            $old = $previous[(int) $row['player']['id']] ?? null;
+
+            $row['movement'] = $old === null ? null : $old - (int) $row['rank'];
 
             return $row;
         });
 
+        // The viewer's own row, ranked or not, so they can see their progress.
         $me = $viewerId === null
             ? null
-            : $ranked->first(fn (array $row): bool => (int) $row['player']['id'] === $viewerId);
+            : $ranked->first(fn (array $row): bool => (int) $row['player']['id'] === $viewerId)
+                ?? $rows->first(fn (array $row): bool => (int) $row['player']['id'] === $viewerId);
 
         return [
             'type' => $type,
             'area' => $area,
             'ranked' => $ranked->values()->all(),
-            'provisional' => [],
+            'provisional' => $provisional->all(),
             'me' => $me,
             'minimum_matches' => $minimum,
             'my_areas' => $myAreas,

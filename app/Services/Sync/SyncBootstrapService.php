@@ -21,9 +21,13 @@ use App\Models\TenantSubscription;
 use App\Models\TenantUser;
 use App\Models\Tournament;
 use App\Models\TournamentMatch;
+use App\Models\UmpireAssignment;
 use App\Models\User;
+use App\Support\Compat\CompetitionView;
 use App\Support\Compat\Contract;
+use App\Support\EventVisibility;
 use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
 
@@ -39,7 +43,33 @@ class SyncBootstrapService
      *
      * @return array<string, mixed>
      */
-    public function build(User $user, string $deviceId, ?string $platform = null, ?string $appVersion = null): array
+    /**
+     * Who may download an event in full for offline use: the people who run it, the venue's
+     * staff, its players and its assigned umpires. Not everyone who can see its public page.
+     */
+    public function canPrepare(User $user, OpenPlaySession|Tournament $event): bool
+    {
+        $userId = (int) $user->id;
+
+        if (UmpireAssignment::query()->forEvent($event)->where('user_id', $userId)->where('status', UmpireAssignment::STATUS_ACTIVE)->exists()) {
+            return true;
+        }
+
+        if ($event instanceof OpenPlaySession) {
+            return EventVisibility::isInSession($event, $userId);
+        }
+
+        return (int) $event->organizer_id === $userId
+            || ($event->tenant_id !== null && CompetitionView::canManageVenue((int) $event->tenant_id, $userId))
+            || $event->participants()->where(fn ($q) => $q->where('user_id', $userId)->orWhere('partner_id', $userId))->exists()
+            || $user->isAdmin();
+    }
+
+    /**
+     * @param  OpenPlaySession|Tournament|null  $prepare  An event to download in full for offline use, whatever
+     *                                                    the date window and list limits. Checked with canPrepare() first.
+     */
+    public function build(User $user, string $deviceId, ?string $platform = null, ?string $appVersion = null, OpenPlaySession|Tournament|null $prepare = null): array
     {
         $this->touchDevice($user, $deviceId, $platform, $appVersion);
 
@@ -106,17 +136,24 @@ class SyncBootstrapService
             ->with(['courts:id,name', 'host:id,name'])
             ->where(function ($query) use ($openPlayFrom, $openPlayTo, $user): void {
                 $query->whereBetween('starts_at', [$openPlayFrom, $openPlayTo])
-                    ->orWhere('host_id', $user->id);
+                    ->orWhere('host_id', $user->id)
+                    ->orWhereHas('cohosts', fn ($people) => $people->whereKey($user->id));
             })
+            ->tap(fn (Builder $query) => EventVisibility::limitSessions($query, (int) $user->id))
             ->when($isVenueOperator && ! $isAdmin, function ($query) use ($tenantIds, $user): void {
                 $query->where(function ($sub) use ($tenantIds, $user): void {
                     $sub->whereIn('tenant_id', $tenantIds)
                         ->orWhere('host_id', $user->id)
+                        ->orWhereHas('cohosts', fn ($people) => $people->whereKey($user->id))
                         ->orWhereHas('participants', fn ($p) => $p->where('user_id', $user->id));
                 });
             })
             ->limit(80)
             ->get();
+
+        if ($prepare instanceof OpenPlaySession && ! $openPlaySessions->contains('id', $prepare->id)) {
+            $openPlaySessions->push($prepare->loadMissing(['courts:id,name', 'host:id,name']));
+        }
 
         $openPlayIds = $openPlaySessions->pluck('id')->values();
         $participants = $openPlayIds->isNotEmpty()
@@ -125,13 +162,21 @@ class SyncBootstrapService
         $openPlayMatches = $openPlayIds->isNotEmpty()
             ? OpenPlayMatch::query()->whereIn('open_play_session_id', $openPlayIds)->orderByDesc('updated_at')->limit(120)->get()
             : collect();
+
+        // A prepared session needs every one of its matches, not only the most recent across all sessions.
+        if ($prepare instanceof OpenPlaySession) {
+            $openPlayMatches = $openPlayMatches
+                ->reject(fn (OpenPlayMatch $match): bool => (int) $match->open_play_session_id === (int) $prepare->id)
+                ->concat(OpenPlayMatch::query()->where('open_play_session_id', $prepare->id)->get())
+                ->values();
+        }
         $openPlayTeams = $openPlayIds->isNotEmpty()
             ? OpenPlayTeam::query()->whereIn('open_play_session_id', $openPlayIds)->get()
             : collect();
 
         $communityClubs = Club::query()
             ->where(function ($query) use ($user, $tenantIds): void {
-                $query->where('created_by', $user->id)
+                $query->where('creator_id', $user->id)
                     ->orWhereHas('members', fn ($m) => $m->where('user_id', $user->id));
                 if ($tenantIds->isNotEmpty()) {
                     $query->orWhereIn('tenant_id', $tenantIds);
@@ -150,20 +195,28 @@ class SyncBootstrapService
                         $sub->whereIn('tenant_id', $tenantIds);
                     }
                     $sub->orWhere('organizer_id', $user->id)
-                        ->orWhereIn('status', ['open', 'in_progress']);
+                        ->orWhere(fn ($open) => $open
+                            ->whereIn('status', ['open', 'in_progress'])
+                            ->where('visibility', 'public'));
                 });
             })
             ->orderByDesc('updated_at')
             ->limit(40)
             ->get();
 
+        if ($prepare instanceof Tournament && ! $tournaments->contains('id', $prepare->id)) {
+            $tournaments->push($prepare->loadMissing(['participants:id,tournament_id,user_id,partner_id,team_name,seed,status']));
+        }
+
         $tournamentIds = $tournaments->pluck('id')->values();
         $tournamentMatches = $tournamentIds->isNotEmpty()
             ? TournamentMatch::query()->whereIn('tournament_id', $tournamentIds)->get()
             : collect();
 
+        // Only ranked players, so the offline list matches the boards.
         $rankings = PlayerStatistic::query()
             ->with(['user:id,name'])
+            ->ranked()
             ->orderByDesc('current_rating')
             ->limit((int) ($windows['rankings_limit'] ?? 100))
             ->get();
@@ -203,6 +256,18 @@ class SyncBootstrapService
 
         return [
             'cursor' => $latestSequence,
+            // What was downloaded for the event being prepared, so the device can check it has all of it.
+            'prepared' => $prepare === null ? null : [
+                'type' => $prepare instanceof OpenPlaySession ? 'open_play' : 'tournament',
+                'id' => (string) $prepare->id,
+                'updated_at' => $prepare->updated_at?->toIso8601String(),
+                'matches' => $prepare instanceof OpenPlaySession
+                    ? $openPlayMatches->where('open_play_session_id', $prepare->id)->count()
+                    : $tournamentMatches->where('tournament_id', $prepare->id)->count(),
+                'participants' => $prepare instanceof OpenPlaySession
+                    ? $participants->where('open_play_session_id', $prepare->id)->count()
+                    : $prepare->participants->count(),
+            ],
             'server_time' => now()->toIso8601String(),
             'permission_version' => $permissionVersion,
             'offline_session_ttl_hours' => (int) config('sync.offline_session_ttl_hours', 72),
@@ -364,26 +429,10 @@ class SyncBootstrapService
                         'updated_at' => $s->updated_at?->toIso8601String(),
                     ];
                 })->values()->all(),
-                'open_play_matches' => $openPlayMatches->map(fn (OpenPlayMatch $m): array => [
-                    'id' => (string) $m->id,
-                    'session_id' => (string) $m->open_play_session_id,
-                    'court_id' => $m->court_id !== null ? (string) $m->court_id : null,
-                    'status' => $m->status instanceof \BackedEnum ? $m->status->value : (string) $m->status,
-                    'score' => $m->score,
-                    'winner_side' => $m->winner_side,
-                    'version' => (int) ($m->getAttributes()['version'] ?? 1),
-                    'updated_at' => $m->updated_at?->toIso8601String(),
-                ])->values()->all(),
-                'open_play_teams' => $openPlayTeams->map(fn (OpenPlayTeam $team): array => [
-                    'id' => (string) $team->id,
-                    'session_id' => (string) $team->open_play_session_id,
-                    'name' => $team->name ?? null,
-                    'updated_at' => $team->updated_at?->toIso8601String(),
-                ])->values()->all(),
                 'participants' => $participants->map(fn (OpenPlayParticipant $p): array => [
                     'id' => (string) $p->id,
                     'session_id' => (string) $p->open_play_session_id,
-                    'user_id' => (string) $p->user_id,
+                    'user_id' => $p->playerKey(),
                     'player_name' => $p->user?->name ?? 'Player',
                     'status' => $p->status,
                     'check_in_status' => $p->check_in_status,
@@ -440,8 +489,10 @@ class SyncBootstrapService
                     'singles_rating' => (float) ($r->singles_rating ?? $r->current_rating),
                     'doubles_rating' => (float) ($r->doubles_rating ?? $r->current_rating),
                     'matches_played' => (int) ($r->matches_played ?? 0),
-                    'wins' => (int) ($r->wins ?? 0),
-                    'losses' => (int) ($r->losses ?? 0),
+                    'wins' => (int) ($r->matches_won ?? 0),
+                    'losses' => (int) ($r->matches_lost ?? 0),
+                    'singles_matches' => (int) ($r->singles_matches ?? 0),
+                    'doubles_matches' => (int) ($r->doubles_matches ?? 0),
                     'updated_at' => $r->updated_at?->toIso8601String(),
                 ])->values()->all(),
                 'payments' => $payments->map(fn (Payment $p): array => [
@@ -467,7 +518,7 @@ class SyncBootstrapService
                     'id' => (string) $m->id,
                     'session_id' => (string) $m->open_play_session_id,
                     'court_id' => $m->court_id !== null ? (string) $m->court_id : null,
-                    'status' => $m->status,
+                    'status' => $m->status instanceof \BackedEnum ? $m->status->value : (string) $m->status,
                     'score' => $m->score,
                     'winner_side' => $m->winner_side,
                     'version' => (int) ($m->getAttributes()['version'] ?? 1),
@@ -485,7 +536,7 @@ class SyncBootstrapService
                     'tenant_id' => $club->tenant_id !== null ? (string) $club->tenant_id : null,
                     'name' => $club->name,
                     'slug' => $club->slug,
-                    'created_by' => $club->created_by !== null ? (string) $club->created_by : null,
+                    'created_by' => $club->creator_id !== null ? (string) $club->creator_id : null,
                     'version' => (int) ($club->getAttributes()['version'] ?? 1),
                     'updated_at' => $club->updated_at?->toIso8601String(),
                 ])->values()->all(),

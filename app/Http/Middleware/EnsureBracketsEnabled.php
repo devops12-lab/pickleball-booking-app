@@ -18,7 +18,7 @@ class EnsureBracketsEnabled
         if (! config('brackets.enabled', false)) {
             return response()->json([
                 'success' => false,
-                'message' => 'Bracket management and public sharing are currently disabled.',
+                'message' => 'Brackets are turned off right now.',
                 'errors' => [
                     'code' => ['brackets_disabled'],
                 ],

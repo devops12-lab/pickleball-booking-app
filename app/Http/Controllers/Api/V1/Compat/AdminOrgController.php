@@ -12,8 +12,8 @@ use App\Models\Tenant;
 use App\Models\TenantSubscription;
 use App\Services\Mail\VenueMailService;
 use App\Support\Compat\AdminView;
-use App\Support\Compat\NotificationService;
 use App\Support\Compat\CommunityRemoval;
+use App\Support\Compat\NotificationService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -202,6 +202,10 @@ class AdminOrgController extends Controller
             return $this->validationError([
                 'reason' => ['Say why in a sentence (at least 10 characters). It is kept in the audit log.'],
             ]);
+        }
+
+        if (($refusal = CommunityRemoval::refusal($club)) !== null) {
+            return $this->errorResponse($refusal, code: Response::HTTP_CONFLICT);
         }
 
         $name = (string) $club->name;

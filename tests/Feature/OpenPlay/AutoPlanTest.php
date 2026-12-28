@@ -74,7 +74,9 @@ test('starting a session checks in registered players and queues them automatica
     ]);
     addCourtToSession($session);
 
-    OpenPlayParticipant::factory()->count(8)->create([
+    OpenPlayParticipant::factory()->count(8)->checkedIn()->create(['open_play_session_id' => $session->id]);
+    // Registered, but not here yet: nobody calls them to a court.
+    $absent = OpenPlayParticipant::factory()->create([
         'open_play_session_id' => $session->id,
         'status' => 'registered',
         'participant_state' => ParticipantState::Registered->value,
@@ -87,10 +89,11 @@ test('starting a session checks in registered players and queues them automatica
         ->assertJsonPath('data.queued_players', 8)
         ->assertJsonPath('data.planned_matches', 2);
 
-    expect(OpenPlayParticipant::query()
-        ->where('open_play_session_id', $session->id)
-        ->where('status', 'checked_in')
-        ->count())->toBe(8)
+    expect($absent->fresh()->participant_state)->toBe(ParticipantState::Registered)
+        ->and(OpenPlayParticipant::query()
+            ->where('open_play_session_id', $session->id)
+            ->where('status', 'checked_in')
+            ->count())->toBe(8)
         ->and(OpenPlayParticipant::query()
             ->where('open_play_session_id', $session->id)
             ->where('participant_state', ParticipantState::Called->value)

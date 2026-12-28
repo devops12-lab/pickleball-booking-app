@@ -2,6 +2,8 @@
 
 namespace App\Models;
 
+use App\Support\Compat\RatingRules;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -51,5 +53,21 @@ class PlayerStatistic extends Model
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);
+    }
+
+    /**
+     * Players ranked in at least one format: enough rated singles or doubles
+     * matches. Lists that rank players by rating use this.
+     *
+     * @param  Builder<PlayerStatistic>  $query
+     * @return Builder<PlayerStatistic>
+     */
+    public function scopeRanked(Builder $query): Builder
+    {
+        $minimum = (int) RatingRules::current()['minimum_matches'];
+
+        return $query->where(fn (Builder $q): Builder => $q
+            ->where('singles_matches', '>=', $minimum)
+            ->orWhere('doubles_matches', '>=', $minimum));
     }
 }

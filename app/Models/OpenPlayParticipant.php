@@ -15,6 +15,15 @@ class OpenPlayParticipant extends Model
 {
     use HasFactory, HasStateMachine;
 
+    /** Not part of the session any more. */
+    public const array OUT = ['cancelled', 'declined'];
+
+    /** In the session's list only by asking, or not at all. */
+    public const array NOT_IN = ['cancelled', 'declined', 'requested'];
+
+    /** Takes one of the session's spots. */
+    public const array SEATED = ['registered', 'checked_in', 'completed'];
+
     protected $fillable = [
         'open_play_session_id',
         'user_id',
@@ -39,6 +48,20 @@ class OpenPlayParticipant extends Model
         'rest_until',
         'unique_partners_count',
         'unique_opponents_count',
+        'open_play_group_id',
+        'group_source',
+        'preferred_group_id',
+        'event_level',
+        'guest_name',
+        'invited_by',
+        'substitute_for_id',
+        'requested_at',
+        'decided_at',
+        'decided_by',
+        'decision_reason',
+        'offered_at',
+        'offer_expires_at',
+        'payment_due_at',
     ];
 
     protected function casts(): array
@@ -59,6 +82,11 @@ class OpenPlayParticipant extends Model
             'rest_until' => 'datetime',
             'unique_partners_count' => 'integer',
             'unique_opponents_count' => 'integer',
+            'requested_at' => 'datetime',
+            'decided_at' => 'datetime',
+            'offered_at' => 'datetime',
+            'offer_expires_at' => 'datetime',
+            'payment_due_at' => 'datetime',
         ];
     }
 
@@ -120,14 +148,54 @@ class OpenPlayParticipant extends Model
         return $this->belongsTo(OpenPlaySession::class, 'open_play_session_id');
     }
 
+    /** The player's account. A guest gets an unsaved one that only carries their name. */
     public function user(): BelongsTo
     {
-        return $this->belongsTo(User::class);
+        return $this->belongsTo(User::class)->withDefault(function (User $user, self $participant): void {
+            $user->setRelation('playerProfile', null)->forceFill([
+                'name' => $participant->guest_name,
+                'guest_key' => "guest-{$participant->id}",
+            ]);
+        });
+    }
+
+    public function inviter(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'invited_by');
+    }
+
+    public function isGuest(): bool
+    {
+        return $this->user_id === null;
+    }
+
+    /** What screens use to tell players apart. */
+    public function playerKey(): string
+    {
+        return $this->user_id === null ? "guest-{$this->id}" : (string) $this->user_id;
+    }
+
+    /** Who hears about this spot and pays for it: the player, or whoever brought the guest. */
+    public function contactId(): ?int
+    {
+        $id = $this->user_id ?? $this->invited_by;
+
+        return $id === null ? null : (int) $id;
+    }
+
+    public function hasOffer(): bool
+    {
+        return $this->status === 'waitlisted' && $this->offer_expires_at !== null;
     }
 
     public function payment(): BelongsTo
     {
         return $this->belongsTo(Payment::class);
+    }
+
+    public function feePayments(): HasMany
+    {
+        return $this->hasMany(OpenPlayFeePayment::class, 'open_play_participant_id');
     }
 
     public function teamMembers(): HasMany

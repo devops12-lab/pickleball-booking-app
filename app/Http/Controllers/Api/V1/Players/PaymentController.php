@@ -11,8 +11,10 @@ use App\Models\Payment;
 use App\Models\Tenant;
 use App\Models\TenantPaymentMethod;
 use App\Services\FileUploadService;
+use App\Services\PaymentListService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Response;
 
 class PaymentController extends Controller
@@ -20,21 +22,32 @@ class PaymentController extends Controller
     use ApiResponse;
 
     /**
-     * View personal payment history.
+     * View personal payment history: server-side search, filters, sorting and
+     * pagination over the signed-in player's own payments only.
      */
     public function history(Request $request): JsonResponse
     {
-        $payments = Payment::with('booking.court')
-            ->where('user_id', $request->user()->id)
-            ->latest()
-            ->paginate($request->integer('per_page', 15));
+        $query = Payment::query()
+            ->where(fn ($own) => $own
+                ->where('payer_id', $request->user()->id)
+                ->orWhere(fn ($older) => $older
+                    ->whereNull('payer_id')
+                    ->whereNull('recorded_by')
+                    ->where('user_id', $request->user()->id)));
+
+        try {
+            ['paginator' => $payments, 'summary' => $summary] = PaymentListService::paginate($request, $query, 15);
+        } catch (ValidationException $e) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $e->errors(),
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
 
         return $this->successResponse(
             data: PaymentResource::collection($payments),
-            meta: [
-                'current_page' => $payments->currentPage(),
-                'total' => $payments->total(),
-            ]
+            meta: PaymentListService::meta($payments) + ['summary' => $summary],
         );
     }
 

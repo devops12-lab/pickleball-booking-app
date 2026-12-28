@@ -12,10 +12,15 @@ class MatchRatingChange extends Model
         'player_id',
         'type',
         'kind',
+        'revision',
         'old_rating',
         'change',
         'new_rating',
         'version',
+        'result',
+        'eligible',
+        'reason',
+        'reversal_of_id',
     ];
 
     protected function casts(): array
@@ -24,6 +29,8 @@ class MatchRatingChange extends Model
             'old_rating' => 'integer',
             'change' => 'integer',
             'new_rating' => 'integer',
+            'eligible' => 'boolean',
+            'revision' => 'integer',
         ];
     }
 

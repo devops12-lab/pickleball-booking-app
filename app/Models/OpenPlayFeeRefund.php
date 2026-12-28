@@ -12,6 +12,7 @@ class OpenPlayFeeRefund extends Model
         'amount',
         'reason',
         'refunded_by',
+        'idempotency_key',
     ];
 
     protected function casts(): array

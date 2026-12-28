@@ -155,7 +155,7 @@ test('cross-tenant payment method access is forbidden with a diagnosable error',
         ->withHeader('X-Tenant-ID', (string) $this->tenant->id)
         ->getJson("/api/v1/owners/payment-methods/{$foreign->id}")
         ->assertForbidden()
-        ->assertJsonPath('message', 'You do not have administrative or staff access to this facility tenant.');
+        ->assertJsonPath('message', "You don't have access to this venue. Ask its owner to add you to the staff.");
 
     // The payload points the caller at the mismatch so stale tenant ids are obvious.
     expect($response->json('errors.requested_tenant_id'))->toBe($this->tenant->id)

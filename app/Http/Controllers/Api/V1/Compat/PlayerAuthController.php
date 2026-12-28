@@ -7,9 +7,11 @@ use App\Http\Traits\ApiResponse;
 use App\Models\EmailVerificationCode;
 use App\Models\User;
 use App\Services\Auth\AccountProvisioningService;
+use App\Services\Legal\LegalService;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\Contract;
 use App\Support\Compat\MePayload;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -47,6 +49,7 @@ class PlayerAuthController extends Controller
     public function __construct(
         private readonly AccountProvisioningService $provisioning,
         private readonly EmailSettingsService $mail,
+        private readonly LegalService $legal,
     ) {}
 
     public function register(Request $request): JsonResponse
@@ -118,6 +121,10 @@ class PlayerAuthController extends Controller
         if ($request->hasSession()) {
             $request->session()->regenerate();
         }
+
+        // The ticked box at sign-up is the legal record: which exact policy
+        // versions the player agreed to, and when.
+        $this->legal->recordAcceptance($user, 'registration');
 
         return $this->successResponse(
             data: MePayload::for($user->fresh()),
@@ -343,10 +350,43 @@ class PlayerAuthController extends Controller
     /**
      * `POST /auth/register/complete` — create the verified account without
      * signing it in. The success screen sends the player to the sign-in page.
+     *
+     * Safe to send twice: a double tap waits for the first request, and a retry
+     * after a lost response gets the same "Account created" answer instead of
+     * "expired", so nobody starts over on an account that already exists.
      */
     public function completeRegistration(Request $request): JsonResponse
     {
         $token = (string) $request->input('registration_token', '');
+
+        if ($token === '') {
+            return $this->expiredRegistration();
+        }
+
+        $lock = Cache::lock('registration-complete:'.hash('sha256', $token), 20);
+
+        if (! $lock->block(15)) {
+            return $this->errorResponse(
+                message: 'Still creating your account. Wait a moment, then try again.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        try {
+            $created = Cache::get($this->completedKey($token));
+
+            if (is_array($created)) {
+                return $this->accountCreated($created);
+            }
+
+            return $this->createFromPending($request, $token);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function createFromPending(Request $request, string $token): JsonResponse
+    {
         $pending = $this->pendingRegistration($token);
 
         if ($pending === null) {
@@ -398,28 +438,55 @@ class PlayerAuthController extends Controller
             ]);
         }
 
-        $user = $this->provisioning->provisionPlayer([
-            'name' => $pending['name'],
-            'email' => $pending['email'],
-            'phone' => $pending['phone'],
-            'gender' => $gender,
-            'password' => $password,
-        ]);
+        try {
+            $user = DB::transaction(function () use ($pending, $gender, $password): User {
+                $user = $this->provisioning->provisionPlayer([
+                    'name' => $pending['name'],
+                    'email' => $pending['email'],
+                    'phone' => $pending['phone'],
+                    'gender' => $gender,
+                    'password' => $password,
+                ]);
 
-        // The emailed code (or the Super Admin's verification-off setting) is
-        // proof of ownership, so the account starts verified.
-        $user->forceFill(['email_verified_at' => now()])->save();
+                // The emailed code (or the Super Admin's verification-off setting) is
+                // proof of ownership, so the account starts verified.
+                $user->forceFill(['email_verified_at' => now()])->save();
+
+                // The chat flow ticks the same box at `complete`; record it identically.
+                $this->legal->recordAcceptance($user, 'registration');
+
+                return $user;
+            });
+        } catch (UniqueConstraintViolationException) {
+            // Another sign-up for this email finished first; the unique index kept one account.
+            return $this->validationError([
+                'email' => ['An account already uses this email. Sign in instead.'],
+            ]);
+        }
+
+        $created = ['created' => true, 'name' => $user->name, 'email' => $user->email];
+        // Remembered briefly so a retry after a lost response gets the same answer.
+        Cache::put($this->completedKey($token), $created, now()->addMinutes(self::REGISTRATION_TTL_MINUTES));
         Cache::forget($this->registrationKey($token));
 
+        return $this->accountCreated($created);
+    }
+
+    /**
+     * @param  array{created: bool, name: string, email: string}  $created
+     */
+    private function accountCreated(array $created): JsonResponse
+    {
         return $this->successResponse(
-            data: [
-                'created' => true,
-                'name' => $user->name,
-                'email' => $user->email,
-            ],
+            data: $created,
             message: 'Account created. You can now sign in.',
             code: Response::HTTP_CREATED,
         );
+    }
+
+    private function completedKey(string $token): string
+    {
+        return 'registration-completed:'.hash('sha256', $token);
     }
 
     public function verify(Request $request): JsonResponse

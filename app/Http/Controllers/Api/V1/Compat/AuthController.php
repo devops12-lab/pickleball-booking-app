@@ -19,6 +19,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 use Laravel\Socialite\Facades\Socialite;
@@ -74,18 +75,18 @@ class AuthController extends Controller
             );
         }
 
-        if (! Auth::guard('web')->attempt($validated)) {
-            $email = strtolower(trim($validated['email']));
-
+        // Emails are stored lower-case: match the same way here, so "Ben@…" from a phone's
+        // auto-capitalised keyboard signs in on every database, not only case-insensitive ones.
+        if (! Auth::guard('web')->attempt(['email' => $normalizedEmail, 'password' => $validated['password']])) {
             $this->auditLogs->log(
                 action: 'auth.failed',
-                user: User::query()->where('email', $email)->first(),
-                oldValues: ['email' => $email],
+                user: $existingUser,
+                oldValues: ['email' => $normalizedEmail],
             );
 
             return $this->errorResponse(
-                message: 'These credentials do not match our records.',
-                errors: ['email' => ['These credentials do not match our records.']],
+                message: "That email and password don't match. Check them, or reset your password.",
+                errors: ['email' => ["That email and password don't match. Check them, or reset your password."]],
                 code: Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
@@ -257,8 +258,10 @@ class AuthController extends Controller
         try {
             $googleUser = $this->googleAuth->verifyIdToken((string) $request->validated('id_token'));
         } catch (InvalidArgumentException $e) {
+            Log::notice('Google sign-in was refused', ['reason' => $e->getMessage()]);
+
             return $this->errorResponse(
-                message: $e->getMessage(),
+                message: "We couldn't confirm your Google account. Try signing in with Google again.",
                 code: Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }

@@ -7,6 +7,8 @@ namespace App\Support\OpenPlay;
  */
 final readonly class PostMatchResult
 {
+    public const ALREADY_PROCESSED = 'Match already processed.';
+
     /**
      * @param  bool  $scoreFinalized  Whether the score was finalized.
      * @param  int|null  $winnerSide  0 = Team A, 1 = Team B.
@@ -25,6 +27,16 @@ final readonly class PostMatchResult
         public int $nextMatchesGenerated,
         public array $errors = [],
     ) {}
+
+    /**
+     * What the host should know about. A repeated result is not a problem.
+     *
+     * @return list<string>
+     */
+    public function problems(): array
+    {
+        return array_values(array_diff($this->errors, [self::ALREADY_PROCESSED]));
+    }
 
     public function isSuccessful(): bool
     {

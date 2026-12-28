@@ -28,7 +28,7 @@ class ClubFactory extends Factory
             'slug' => str($name)->slug()->append('-'.fake()->unique()->numberBetween(1000, 9999)),
             'description' => fake()->optional()->paragraph(),
             'privacy' => fake()->randomElement(['public', 'private']),
-            'max_members' => fake()->optional()->numberBetween(20, 200),
+            'max_members' => fake()->numberBetween(20, 200),
             'status' => 'active',
         ];
     }

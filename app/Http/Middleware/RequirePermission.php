@@ -4,6 +4,7 @@ namespace App\Http\Middleware;
 
 use App\Http\Traits\ApiResponse;
 use App\Services\PermissionService;
+use App\Support\PlainErrorMessage;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -25,14 +26,14 @@ class RequirePermission
 
         if (! $user) {
             return $this->errorResponse(
-                message: 'Unauthenticated.',
+                message: PlainErrorMessage::SIGN_IN,
                 code: Response::HTTP_UNAUTHORIZED
             );
         }
 
         if (! $this->permissionService->can($user, $permission)) {
             return $this->errorResponse(
-                message: "You lack the required permission [{$permission}] for this action.",
+                message: "Your role doesn't allow this. Ask the venue owner to change your access.",
                 code: Response::HTTP_FORBIDDEN
             );
         }

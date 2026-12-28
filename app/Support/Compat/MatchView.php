@@ -2,12 +2,18 @@
 
 namespace App\Support\Compat;
 
+use App\Enums\MatchLifecycleStatus;
+use App\Enums\SessionStatus;
 use App\Models\GameMatch;
 use App\Models\MatchConfirmation;
 use App\Models\MatchPlayer;
 use App\Models\MatchRatingChange;
+use App\Models\MatchResultSubmission;
+use App\Models\OpenPlayMatch;
 use App\Models\User;
+use App\Support\PublicPlayer;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Arr;
 
 /**
  * Contract shapes for matches and player statistics
@@ -23,7 +29,7 @@ class MatchView
     public static function summary(GameMatch $match): array
     {
         $match->loadMissing([
-            'players.user',
+            'players.user.playerProfile',
             'venue',
             'court',
             'session',
@@ -43,7 +49,7 @@ class MatchView
             $teams[(int) $player->side][] = [
                 'id' => (string) $player->user_id,
                 'name' => (string) $player->user->name,
-            ];
+            ] + Contract::avatarFields($player->user);
         }
 
         $status = self::status($match->status);
@@ -94,7 +100,7 @@ class MatchView
     public static function detail(GameMatch $match, ?int $viewerId): array
     {
         $match->loadMissing([
-            'players.user',
+            'players.user.playerProfile',
             'venue',
             'court',
             'session',
@@ -118,7 +124,7 @@ class MatchView
             ->contains(fn (MatchConfirmation $row): bool => (int) $row->player_id === $viewerId);
         $manage = MatchEngine::canManage($match, $viewerId);
 
-        return $summary + [
+        $detail = $summary + [
             'first_serving' => (int) ($match->first_serving ?? 0),
             'state' => $state,
             'version' => $match->events->count(),
@@ -134,6 +140,7 @@ class MatchView
             'can_dispute' => $summary['status'] === 'awaiting_confirmation' && $onTeam,
             'can_verify' => in_array($summary['status'], ['awaiting_confirmation', 'disputed'], true)
                 && self::canVerify($match, $viewerId),
+            'report' => self::report($match, $viewerId),
             'result' => self::result($match),
             'ratings' => $match->ratingChanges
                 ->map(fn (MatchRatingChange $row): array => [
@@ -141,9 +148,103 @@ class MatchView
                     'old' => (int) $row->old_rating,
                     'change' => (int) $row->change,
                     'new' => (int) $row->new_rating,
+                    'kind' => (string) $row->kind,
+                    'reason' => $row->reason,
                 ])
                 ->values()
                 ->all(),
+        ];
+
+        // The scorer's device keeps the taps so it can go on scoring offline and
+        // replay them exactly; only people who can score get them.
+        if ($detail['can_score']) {
+            $detail['events'] = $match->events
+                ->sortBy('seq')
+                ->map(fn ($event): array => [
+                    'uuid' => (string) $event->event_uuid,
+                    'seq' => (int) $event->seq,
+                    'type' => (string) $event->type,
+                    'winner' => $event->winner === null ? null : (int) $event->winner,
+                ])
+                ->values()
+                ->all();
+        }
+
+        $isInMatch = $onTeam || $manage || $detail['can_score'] || $detail['can_verify']
+            || ($viewerId !== null && (int) $match->scorer_id === $viewerId);
+
+        return $isInMatch ? $detail : self::hideLimitedProfiles($detail, $match);
+    }
+
+    /**
+     * People outside the match see a limited profile as a first name, no photo.
+     *
+     * @param  array<string, mixed>  $detail
+     * @return array<string, mixed>
+     */
+    private static function hideLimitedProfiles(array $detail, GameMatch $match): array
+    {
+        $limited = $match->players
+            ->pluck('user')
+            ->filter(fn (?User $user): bool => $user !== null && ! PublicPlayer::isOpen($user))
+            ->mapWithKeys(fn (User $user): array => [
+                (string) $user->id => Arr::except(PublicPlayer::card($user), 'profile_open'),
+            ])
+            ->all();
+
+        $hide = function (mixed $value) use (&$hide, $limited): mixed {
+            if (! is_array($value)) {
+                return $value;
+            }
+
+            if (isset($value['id'], $value['name'], $limited[$value['id']])) {
+                return array_intersect_key($limited[$value['id']], $value);
+            }
+
+            return array_map($hide, $value);
+        };
+
+        // Only the parts that list players: other ids could match by chance.
+        foreach (['teams', 'result', 'ratings'] as $part) {
+            $detail[$part] = $hide($detail[$part]);
+        }
+
+        return $detail;
+    }
+
+    /**
+     * Where a player or the scorer can say an open play result is wrong.
+     *
+     * @return array{session_id: string, match_id: string, pending: bool}|null
+     */
+    private static function report(GameMatch $match, ?int $viewerId): ?array
+    {
+        if ($viewerId === null || $match->session_id === null) {
+            return null;
+        }
+
+        $viewer = User::query()->find($viewerId);
+        $played = OpenPlayMatch::query()
+            ->with('session')
+            ->where('match_id', $match->id)
+            ->where('status', MatchLifecycleStatus::Completed->value)
+            ->first();
+
+        if ($viewer === null
+            || $played?->session === null
+            || $played->session->status === SessionStatus::Cancelled
+            || $viewer->can('manage', $played->session)
+            || ! $viewer->can('reportResult', [$played->session, $played])) {
+            return null;
+        }
+
+        return [
+            'session_id' => (string) $played->open_play_session_id,
+            'match_id' => (string) $played->id,
+            'pending' => $played->submissions()
+                ->where('submitted_by', $viewerId)
+                ->where('status', MatchResultSubmission::STATUS_PENDING)
+                ->exists(),
         ];
     }
 

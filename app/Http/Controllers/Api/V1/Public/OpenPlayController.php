@@ -4,10 +4,11 @@ namespace App\Http\Controllers\Api\V1\Public;
 
 use App\Enums\SessionStatus;
 use App\Http\Controllers\Controller;
-use App\Http\Resources\OpenPlaySessionResource;
 use App\Http\Traits\ApiResponse;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Support\Compat\Contract;
+use App\Support\EventVisibility;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -17,33 +18,66 @@ class OpenPlayController extends Controller
     use ApiResponse;
 
     /**
-     * List public open play sessions.
+     * Session fields every public payload is built from. Plain arrays via the
+     * shared contract builder, so this listing and the signed-in session
+     * endpoints can never drift apart.
+     */
+    private const PUBLIC_RELATIONS = [
+        'court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription',
+        'organizerClub', 'participants.user.playerProfile', 'feePayments.refunds',
+    ];
+
+    /**
+     * List public open play sessions. Drafts, pending/rejected and finished
+     * sessions never appear; only future sessions do.
      */
     public function index(Request $request): JsonResponse
     {
-        $sessions = OpenPlaySession::with(['court.facility'])
-            ->whereIn('status', ['scheduled', 'in_progress', 'draft', 'published', 'registration_open', 'check_in_open', 'ready', 'live'])
+        $perPage = min(max($request->integer('per_page', 15), 1), 50);
+
+        $sessions = OpenPlaySession::query()
+            ->with(self::PUBLIC_RELATIONS)
+            ->whereIn('status', ['scheduled', 'in_progress', 'published', 'registration_open', 'check_in_open', 'ready', 'live'])
+            ->where('access', 'public')
             ->where('starts_at', '>=', now())
             ->orderBy('starts_at')
-            ->paginate($request->integer('per_page', 15));
+            ->paginate($perPage);
 
         return $this->successResponse(
-            data: OpenPlaySessionResource::collection($sessions),
+            data: collect($sessions->items())
+                ->map(fn (OpenPlaySession $session): array => Contract::openPlaySession($session, null))
+                ->values()
+                ->all(),
             meta: [
                 'current_page' => $sessions->currentPage(),
+                'last_page' => $sessions->lastPage(),
+                'per_page' => $perPage,
                 'total' => $sessions->total(),
-            ]
+            ],
         );
     }
 
     /**
-     * Show open play session details.
+     * Show open play session details. The same visibility rule as the
+     * signed-in v2 endpoint, minus the member/manager escapes: drafts and
+     * pending/rejected sessions stay invisible to visitors.
      */
     public function show(OpenPlaySession $session): JsonResponse
     {
+        $legacy = Contract::openPlayStatus($session);
+
+        if (EventVisibility::access($session) !== 'public' || $session->status === SessionStatus::Draft || in_array($legacy, ['pending_approval', 'rejected'], true)) {
+            return $this->errorResponse(
+                message: 'Open play session not found.',
+                code: Response::HTTP_NOT_FOUND,
+            );
+        }
+
+        $session->load(self::PUBLIC_RELATIONS);
+
         return $this->successResponse(
-            data: new OpenPlaySessionResource($session->load(['court.facility', 'participants'])),
-            message: 'Open play session details retrieved.'
+            data: Contract::openPlayDetail($session, null),
+            message: 'Open play session details retrieved.',
         );
     }
 
@@ -52,7 +86,7 @@ class OpenPlayController extends Controller
      */
     public function results(OpenPlaySession $session): JsonResponse
     {
-        if ($session->status !== SessionStatus::Completed) {
+        if (EventVisibility::access($session) !== 'public' || $session->status !== SessionStatus::Completed) {
             return $this->errorResponse(
                 'Results are only available for completed sessions.',
                 code: Response::HTTP_NOT_FOUND

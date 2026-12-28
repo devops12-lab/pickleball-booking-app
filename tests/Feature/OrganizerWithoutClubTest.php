@@ -71,6 +71,7 @@ beforeEach(function (): void {
 test('an organizer with no club hosts open play under their own name', function (): void {
     $starts = Carbon::now('Asia/Manila')->addDays(2)->setTime(18, 0)->toIso8601String();
     $ends = Carbon::now('Asia/Manila')->addDays(2)->setTime(20, 0)->toIso8601String();
+    bookCourt($this->organizer, $this->court, $starts, $ends);
 
     $this->actingAs($this->organizer)
         ->postJson('/api/v1/open-play', [
@@ -108,6 +109,7 @@ test('an organizer with no club runs a tournament under their own name', functio
 
     $starts = Carbon::now('Asia/Manila')->addDays(7)->setTime(8, 0)->toIso8601String();
     $closes = Carbon::now('Asia/Manila')->addDays(5)->setTime(20, 0)->toIso8601String();
+    bookCourt($this->organizer, $this->court, $starts, Carbon::parse($starts)->addHours(8));
 
     $this->actingAs($this->organizer)
         ->postJson('/api/v1/tournaments', [

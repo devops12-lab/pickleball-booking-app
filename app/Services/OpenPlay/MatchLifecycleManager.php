@@ -9,14 +9,19 @@ use App\Events\OpenPlay\ScoreUpdated;
 use App\Models\AppNotification;
 use App\Models\GameMatch;
 use App\Models\MatchEvent;
+use App\Models\MatchResultSubmission;
 use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\User;
+use App\Services\UmpireAssignmentManager;
+use App\Services\UmpireNotifier;
 use App\Support\Compat\MatchEngine;
 use App\Support\Compat\MatchScoring;
 use App\Support\Compat\NotificationService;
+use App\Support\OpenPlay\GameRules;
+use App\Support\OpenPlay\ResultConflictException;
 use App\Support\OpenPlay\RetriesTransactions;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -45,7 +50,7 @@ class MatchLifecycleManager
             $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
 
             if ($locked->status->isActive()) {
-                throw new RuntimeException('Match is already in progress.');
+                throw new RuntimeException('This match has already started.');
             }
 
             $session = $locked->session;
@@ -67,28 +72,19 @@ class MatchLifecycleManager
                 }
             }
 
-            $scoringMode = $locked->scoring_mode ?: 'live_scorer';
+            // The live scorer needs an account for every player, so the host scores a guest's match.
+            $scoringMode = $this->hasGuest($locked) ? 'manual' : ($locked->scoring_mode ?: 'live_scorer');
             $locked->scoring_mode = $scoringMode;
 
             $gameMatch = null;
             if ($scoringMode === 'live_scorer') {
-                $format = $this->buildMatchFormat($session);
+                $format = GameRules::for($session, $locked->open_play_group_id);
                 $assignedScorer = $locked->scorer_user_id !== null
                     ? (User::query()->find($locked->scorer_user_id) ?? $actor)
                     : $actor;
                 $locked->scorer_user_id = $assignedScorer->id;
 
-                // Open Play teams store participant ids; MatchPlayer expects user ids.
-                $userIdsByParticipantId = OpenPlayParticipant::query()
-                    ->where('open_play_session_id', $session->id)
-                    ->whereIn('id', $locked->allPlayerIds())
-                    ->pluck('user_id', 'id');
-
-                $toUserIds = fn (?array $participantIds): array => collect($participantIds ?? [])
-                    ->map(fn ($id) => (int) ($userIdsByParticipantId[(int) $id] ?? 0))
-                    ->filter()
-                    ->values()
-                    ->all();
+                [$teamA, $teamB] = $this->teamUserIds($locked, $session);
 
                 $gameMatch = MatchEngine::create([
                     'match_type' => $session->play_mode ?? 'doubles',
@@ -99,8 +95,8 @@ class MatchLifecycleManager
                     'session_id' => $session->id,
                     'first_serving' => 0,
                     'scorer_id' => $assignedScorer->id,
-                    'team_0' => $toUserIds($locked->team_a),
-                    'team_1' => $toUserIds($locked->team_b),
+                    'team_0' => $teamA,
+                    'team_1' => $teamB,
                 ], $actor);
 
                 $gameMatch->status = 'in_progress';
@@ -130,25 +126,32 @@ class MatchLifecycleManager
             $liveLink = "/matches/{$gameMatch->id}?session={$match->open_play_session_id}";
             $courtName = $match->court?->name ?? 'your assigned court';
 
-            // Update any earlier pre-start court assignment notification so tapping it also jumps straight to Live Scorer.
-            if ($match->court_id !== null) {
+            // The notice about the court always opens the match that is on it now.
+            $assignment = $match->court_id === null
+                ? null
+                : app(UmpireAssignmentManager::class)->current($match->session, (int) $match->court_id);
+
+            if ($assignment !== null) {
                 AppNotification::query()
                     ->where('user_id', (int) $gameMatch->scorer_id)
-                    ->where('type', 'scorer_assigned')
-                    ->whereIn('link', [
-                        "/open-play/{$match->open_play_session_id}/courts/{$match->court_id}/score",
-                        "/sessions/{$match->open_play_session_id}",
-                    ])
+                    ->where('dedupe_key', "umpire:assigned:{$assignment->id}")
                     ->update(['link' => $liveLink]);
             }
 
-            NotificationService::notify(
+            NotificationService::notifyOnce(
+                "umpire:match-live:{$gameMatch->id}",
                 (int) $gameMatch->scorer_id,
                 'matches',
-                'scorer_assigned',
+                'umpire_match_live',
                 "Match live on {$courtName}",
                 "{$actor->name} started the match on {$courtName}. Tap to open Live Scorer.",
                 $liveLink,
+                array_filter([
+                    'event_type' => 'open_play',
+                    'event_id' => (string) $match->open_play_session_id,
+                    'match_id' => (string) $match->id,
+                    'court_id' => $match->court_id === null ? null : (string) $match->court_id,
+                ]),
             );
         }
 
@@ -168,27 +171,21 @@ class MatchLifecycleManager
      * as `awaiting_confirmation` so the host sees the submitted scores on the Run Console
      * and explicitly clicks "Record Result" to finalize and record to the leaderboard.
      */
-    public function syncCompletedGameMatch(GameMatch $gameMatch, int $actorId): ?OpenPlayMatch
+    public function syncCompletedGameMatch(GameMatch $gameMatch, ?int $actorId): ?OpenPlayMatch
     {
         $openPlayMatch = OpenPlayMatch::query()
             ->where('match_id', $gameMatch->id)
             ->first();
 
-        if (
-            $openPlayMatch === null
-            || $openPlayMatch->status === MatchLifecycleStatus::Completed
-            || $openPlayMatch->status === MatchLifecycleStatus::AwaitingConfirmation
-        ) {
-            return $openPlayMatch;
+        if ($openPlayMatch === null) {
+            return null;
         }
 
-        $this->transaction(function () use ($openPlayMatch, $gameMatch, $actorId): void {
+        $staged = $this->transaction(function () use ($openPlayMatch, $gameMatch, $actorId): bool {
             $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($openPlayMatch->id);
-            if (
-                $locked->status === MatchLifecycleStatus::Completed
-                || $locked->status === MatchLifecycleStatus::AwaitingConfirmation
-            ) {
-                return;
+
+            if ($locked->status->isTerminal() || $locked->status === MatchLifecycleStatus::AwaitingConfirmation) {
+                return false;
             }
 
             $locked->score = $gameMatch->score;
@@ -197,9 +194,83 @@ class MatchLifecycleManager
             $locked->save();
 
             $locked->transitionThroughTo(MatchLifecycleStatus::AwaitingConfirmation, $actorId);
+
+            return true;
         });
 
-        return $openPlayMatch->fresh();
+        $fresh = $openPlayMatch->fresh();
+
+        // The host recorded a result while the umpire was submitting.
+        if (! $staged && $fresh?->status === MatchLifecycleStatus::Completed && $gameMatch->winner_side !== null) {
+            $this->reportConflictingResult($fresh, $gameMatch, $actorId, $gameMatch->score, (int) $gameMatch->winner_side);
+        }
+
+        return $fresh;
+    }
+
+    /**
+     * Keep a score that disagrees with the final result and tell the host.
+     * Sending the same score again changes nothing.
+     *
+     * @return bool True when the score disagrees with the result on record.
+     */
+    public function reportConflictingResult(
+        OpenPlayMatch $match,
+        ?GameMatch $gameMatch,
+        ?int $submittedBy,
+        ?string $score,
+        int $winnerSide,
+    ): bool {
+        $score = $this->normalizeScore($score);
+
+        if ($this->isSameResult($match, $score, $winnerSide)) {
+            return false;
+        }
+
+        $submission = $this->transaction(function () use ($match, $gameMatch, $submittedBy, $score, $winnerSide): MatchResultSubmission {
+            OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
+
+            return MatchResultSubmission::query()->updateOrCreate(
+                [
+                    'open_play_match_id' => $match->id,
+                    'submitted_by' => $submittedBy,
+                    'status' => MatchResultSubmission::STATUS_PENDING,
+                ],
+                [
+                    'match_id' => $gameMatch?->id,
+                    'score' => $score,
+                    'winner_side' => $winnerSide,
+                    'recorded_score' => $match->score,
+                    'recorded_winner_side' => $match->winner_side,
+                ],
+            );
+        });
+
+        if ($submission->wasRecentlyCreated || $submission->wasChanged()) {
+            $session = $match->session;
+            $submitter = $submittedBy === null ? null : User::query()->find($submittedBy);
+
+            NotificationService::notify(
+                $session?->host_id === null ? null : (int) $session->host_id,
+                'matches',
+                'result_conflict',
+                "Scores don't match",
+                sprintf(
+                    '%s sent %s for a match in %s, but %s is already recorded. The recorded result stays until you check it.',
+                    $submitter?->name ?? 'The scorer',
+                    $score ?? 'a different winner',
+                    $session?->title ?? 'your session',
+                    $match->score ?? 'another winner',
+                ),
+                "/sessions/{$match->open_play_session_id}/run",
+            );
+
+            if ($match->scorer_user_id !== null && ! in_array((int) $match->scorer_user_id, [(int) $submittedBy, (int) $session?->host_id], true)) {
+                app(UmpireNotifier::class)->scoreQuestioned((int) $match->scorer_user_id, $match, (int) $submission->id);
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -215,7 +286,7 @@ class MatchLifecycleManager
         $gameMatch = $this->requireGameMatch($match);
 
         if (! $match->status->acceptsScoring()) {
-            throw new RuntimeException('Match is not in a scoring-eligible state.');
+            throw new RuntimeException("This match can't be scored right now. Start it first, or check whether it has ended.");
         }
 
         $event = MatchEngine::recordEvent($gameMatch, $eventUuid, $type, $winner, $scorerId);
@@ -271,7 +342,8 @@ class MatchLifecycleManager
         if ($submitted) {
             $gameMatch->refresh();
 
-            // Update the OpenPlayMatch with final score data
+            // Submitting staged the score on this match, so read it again first.
+            $match->refresh();
             $match->score = $gameMatch->score;
             $match->winner_side = $gameMatch->winner_side;
             $match->ended_at = now();
@@ -284,18 +356,76 @@ class MatchLifecycleManager
     }
 
     /**
-     * Submit a quick result (final score only, no live scoring events).
+     * Record the host's final result (final score only, no live scoring events).
+     *
+     * A final result is never replaced here: sending the same one again is
+     * harmless and a different one is refused.
+     *
+     * @return bool True when a new result was recorded, false for a repeat.
+     *
+     * @throws ResultConflictException When the match already has another result or was cancelled.
      */
     public function submitQuickResult(
         OpenPlayMatch $match,
         ?string $score,
         int $winnerSide,
         int $userId,
-    ): void {
-        $this->transaction(function () use ($match, $score, $winnerSide, $userId): void {
+        bool $isWalkover = false,
+    ): bool {
+        return $this->transaction(function () use ($match, $score, $winnerSide, $userId, $isWalkover): bool {
             $locked = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
+            $score = $this->normalizeScore($score);
 
-            $score = $score === null || trim($score) === '' ? null : trim($score);
+            if ($locked->status === MatchLifecycleStatus::Completed) {
+                if ($this->isSameResult($locked, $score, $winnerSide)) {
+                    return false;
+                }
+
+                throw new ResultConflictException($locked->score === null
+                    ? 'This match already has a final result.'
+                    : "This match already has a final result ({$locked->score}).");
+            }
+
+            if ($locked->status->isTerminal()) {
+                throw new ResultConflictException("This match was cancelled, so a result can't be recorded.");
+            }
+
+            if ($locked->stage === 'playoff' && (empty($locked->team_a) || empty($locked->team_b))) {
+                throw new ResultConflictException('This playoff match is still waiting for a team.');
+            }
+
+            // Nobody finished this game, so it stays out of the players' totals.
+            if ($isWalkover) {
+                $this->voidGameMatch($locked, 'Walkover', $userId);
+            }
+
+            $gameMatch = $locked->match_id === null ? null : GameMatch::query()->find($locked->match_id);
+            $session = OpenPlaySession::query()->find($locked->open_play_session_id);
+            $ranked = ! $isWalkover && (bool) ($session?->is_ranked ?? false);
+
+            // A ranked result needs a match record to rate, even when nobody
+            // kept score live.
+            if ($gameMatch === null && $ranked && $session !== null) {
+                $gameMatch = $this->rankedMatchRecord($locked, $session, $userId);
+            }
+
+            // Keep the umpire's score when the host records something else.
+            if ($locked->status === MatchLifecycleStatus::AwaitingConfirmation
+                && $locked->winner_side !== null
+                && ! $this->isSameResult($locked, $score, $winnerSide)) {
+                MatchResultSubmission::query()->create([
+                    'open_play_match_id' => $locked->id,
+                    'match_id' => $gameMatch?->id,
+                    'submitted_by' => $gameMatch?->submitted_by,
+                    'score' => $locked->score,
+                    'winner_side' => $locked->winner_side,
+                    'recorded_score' => $score,
+                    'recorded_winner_side' => $winnerSide,
+                    'status' => MatchResultSubmission::STATUS_OVERRIDDEN,
+                    'reviewed_by' => $userId,
+                    'reviewed_at' => now(),
+                ]);
+            }
 
             $locked->score = $score;
             $locked->winner_side = $winnerSide;
@@ -303,7 +433,79 @@ class MatchLifecycleManager
             $locked->save();
 
             $locked->transitionThroughTo(MatchLifecycleStatus::Completed, $userId);
+
+            // The umpire's live match shows the same final result and stops scoring.
+            if ($gameMatch !== null) {
+                MatchEngine::applyHostResult($gameMatch, $userId, $winnerSide, $score, $ranked);
+            }
+
+            return true;
         });
+    }
+
+    private function hasGuest(OpenPlayMatch $match): bool
+    {
+        return OpenPlayParticipant::query()->whereIn('id', $match->allPlayerIds())->whereNull('user_id')->exists();
+    }
+
+    /**
+     * Each side's players as user ids. Open play teams store participant ids.
+     *
+     * @return array{0: list<int>, 1: list<int>}
+     */
+    private function teamUserIds(OpenPlayMatch $match, OpenPlaySession $session): array
+    {
+        $userIdsByParticipantId = OpenPlayParticipant::query()
+            ->where('open_play_session_id', $session->id)
+            ->whereIn('id', $match->allPlayerIds())
+            ->pluck('user_id', 'id');
+
+        $toUserIds = fn (?array $participantIds): array => collect($participantIds ?? [])
+            ->map(fn ($id) => (int) ($userIdsByParticipantId[(int) $id] ?? 0))
+            ->filter()
+            ->values()
+            ->all();
+
+        return [$toUserIds($match->team_a), $toUserIds($match->team_b)];
+    }
+
+    /**
+     * A finished-match record for a ranked result that was scored by hand.
+     * Null when the sides don't make a full singles or doubles match, so the
+     * result can't be rated.
+     */
+    private function rankedMatchRecord(OpenPlayMatch $match, OpenPlaySession $session, int $userId): ?GameMatch
+    {
+        $actor = User::query()->find($userId);
+        $type = ($session->play_mode ?? 'doubles') === 'singles' ? 'singles' : 'doubles';
+        $size = $type === 'singles' ? 1 : 2;
+        [$teamA, $teamB] = $this->teamUserIds($match, $session);
+        $everyone = [...$teamA, ...$teamB];
+
+        if ($actor === null
+            || count($teamA) !== $size
+            || count($teamB) !== $size
+            || count(array_unique($everyone)) !== count($everyone)) {
+            return null;
+        }
+
+        $gameMatch = MatchEngine::create([
+            'match_type' => $type,
+            'category' => 'casual',
+            'format' => GameRules::for($session, $match->open_play_group_id),
+            'venue_id' => $session->tenant_id,
+            'court_id' => $match->court_id,
+            'session_id' => $session->id,
+            'first_serving' => 0,
+            'scorer_id' => $userId,
+            'team_0' => $teamA,
+            'team_1' => $teamB,
+        ], $actor);
+
+        $match->match_id = $gameMatch->id;
+        $match->save();
+
+        return $gameMatch;
     }
 
     /**
@@ -327,26 +529,27 @@ class MatchLifecycleManager
     }
 
     /**
-     * Void a match.
+     * Void a match. A playoff match can only be voided when its whole session
+     * ends, because the bracket needs a winner from every match.
      */
-    public function voidMatch(OpenPlayMatch $match, string $reason, int $actorId): void
+    public function voidMatch(OpenPlayMatch $match, string $reason, int $actorId, bool $isSessionClosing = false): void
     {
-        $this->transaction(function () use ($match, $reason, $actorId): void {
+        $this->transaction(function () use ($match, $reason, $actorId, $isSessionClosing): void {
+            if ($match->status === MatchLifecycleStatus::Completed) {
+                throw new ResultConflictException("This match already has a final result, so it can't be cancelled.");
+            }
+
+            if ($match->stage === 'playoff' && ! $isSessionClosing) {
+                throw new ResultConflictException('A playoff match needs a winner so the bracket can continue. Choose which team goes through instead.');
+            }
+
             $target = $match->status->isPreStart()
                 ? MatchLifecycleStatus::Cancelled
                 : MatchLifecycleStatus::Voided;
 
             $match->transitionThroughTo($target, $actorId, $reason);
 
-            // Void the GameMatch if it exists
-            if ($match->match_id !== null) {
-                $gameMatch = GameMatch::query()->find($match->match_id);
-                if ($gameMatch !== null && $gameMatch->status !== 'voided') {
-                    $gameMatch->status = 'void';
-                    $gameMatch->void_reason = $reason;
-                    $gameMatch->save();
-                }
-            }
+            $this->voidGameMatch($match, $reason, $actorId);
 
             // Free the court and put the players back in line.
             $allocation = $this->courtAllocator->findByMatch($match);
@@ -372,7 +575,35 @@ class MatchLifecycleManager
             }
 
             $this->queueManager->bumpVersion($match->session);
+
+            if (! $isSessionClosing && $match->scorer_user_id !== null && (int) $match->scorer_user_id !== $actorId) {
+                app(UmpireNotifier::class)->matchCancelled((int) $match->scorer_user_id, $match);
+            }
         });
+    }
+
+    /**
+     * Stop the linked live scoring match, if there is one.
+     */
+    private function voidGameMatch(OpenPlayMatch $match, string $reason, int $actorId): void
+    {
+        $gameMatch = $match->match_id === null ? null : GameMatch::query()->find($match->match_id);
+
+        if ($gameMatch === null || $gameMatch->status === 'voided') {
+            return;
+        }
+
+        if ($gameMatch->status === 'completed') {
+            // Takes the match back out of the players' totals.
+            MatchEngine::reverse($gameMatch, $actorId, $reason);
+
+            return;
+        }
+
+        $gameMatch->status = 'voided';
+        $gameMatch->void_reason = $reason;
+        $gameMatch->ended_at ??= now();
+        $gameMatch->save();
     }
 
     /**
@@ -391,42 +622,31 @@ class MatchLifecycleManager
         $match->transitionTo(MatchLifecycleStatus::InProgress, $actorId);
     }
 
-    /**
-     * Build the scoring format config from session defaults.
-     *
-     * @return array{target: int, win_by: int, best_of: int, scoring: string}
-     */
-    private function buildMatchFormat(OpenPlaySession $session): array
+    private function normalizeScore(?string $score): ?string
     {
-        $config = $session->queue_config;
+        return $score === null || trim($score) === '' ? null : trim($score);
+    }
 
-        if (is_array($config) && isset($config['scoring'])) {
-            return [
-                'target' => (int) ($config['scoring']['target'] ?? 11),
-                'win_by' => (int) ($config['scoring']['win_by'] ?? 2),
-                'best_of' => (int) ($config['scoring']['best_of'] ?? 1),
-                'scoring' => ($config['scoring']['type'] ?? 'side_out') === 'rally' ? 'rally' : 'side_out',
-            ];
-        }
-
-        return [
-            'target' => 11,
-            'win_by' => 2,
-            'best_of' => 1,
-            'scoring' => 'side_out',
-        ];
+    /**
+     * A winner sent without a score agrees with any score for that winner.
+     */
+    private function isSameResult(OpenPlayMatch $match, ?string $score, int $winnerSide): bool
+    {
+        return $match->winner_side !== null
+            && (int) $match->winner_side === $winnerSide
+            && ($score === null || $score === $match->score);
     }
 
     private function requireGameMatch(OpenPlayMatch $match): GameMatch
     {
         if ($match->match_id === null) {
-            throw new RuntimeException('No GameMatch record linked to this Open Play match.');
+            throw new RuntimeException('This match has no score sheet yet. Start the match first.');
         }
 
         $gameMatch = GameMatch::query()->with('events')->find($match->match_id);
 
         if ($gameMatch === null) {
-            throw new RuntimeException("GameMatch #{$match->match_id} not found.");
+            throw new RuntimeException('The score sheet for this match is missing. Cancel the match and create it again.');
         }
 
         return $gameMatch;

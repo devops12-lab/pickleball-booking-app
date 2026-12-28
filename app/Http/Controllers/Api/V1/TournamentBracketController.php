@@ -7,9 +7,13 @@ use App\Http\Traits\ApiResponse;
 use App\Models\Tournament;
 use App\Models\TournamentMatch;
 use App\Services\Brackets\TournamentBracketService;
+use App\Services\OrganizerCourtBookings;
+use App\Support\Compat\CompetitionView;
+use App\Support\EventVisibility;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
+use Symfony\Component\HttpFoundation\Response;
 
 class TournamentBracketController extends Controller
 {
@@ -17,14 +21,17 @@ class TournamentBracketController extends Controller
 
     public function __construct(
         private readonly TournamentBracketService $service,
+        private readonly OrganizerCourtBookings $courtBookings,
     ) {}
 
     public function show(Request $request, Tournament $tournament): JsonResponse
     {
+        abort_unless(EventVisibility::canOpen($tournament, $request->user()?->id), 404, 'Tournament not found.');
+
         $includePrivate = $request->user() !== null && $this->service->canManage($request->user(), $tournament);
 
         return $this->successResponse(
-            $this->service->buildBracketPayload($tournament, $includePrivate),
+            $this->service->buildBracketPayload($tournament, $includePrivate, EventVisibility::isInTournament($tournament, $request->user()?->id)),
             'Tournament bracket retrieved.',
         );
     }
@@ -39,6 +46,10 @@ class TournamentBracketController extends Controller
             'manual_seeds' => ['sometimes', 'array'],
             'manual_seeds.*' => ['integer', 'min:1'],
         ]);
+
+        if (CompetitionView::canManage($tournament, (int) $request->user()->id) && $this->courtBookings->isMissingCourts($tournament)) {
+            return $this->errorResponse($this->courtBookings->missingMessage($tournament), code: Response::HTTP_CONFLICT);
+        }
 
         $payload = $this->service->generate($tournament, $request->user(), $validated);
 
@@ -125,7 +136,7 @@ class TournamentBracketController extends Controller
         if ($visibility === 'unlisted') {
             $provided = (string) $request->query('token', '');
             if ($shareToken === '' || ! hash_equals($shareToken, $provided)) {
-                return $this->errorResponse('A valid sharing token is required to view this unlisted bracket.', ['code' => ['invalid_share_token']], 403);
+                return $this->errorResponse('This bracket needs its full link. Ask the organizer to share it again.', ['code' => ['invalid_share_token']], 403);
             }
         }
 

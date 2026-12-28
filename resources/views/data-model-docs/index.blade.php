@@ -13,7 +13,7 @@
         <title>{{ $meta['title'] }}</title>
 
         <link rel="icon" type="image/png" href="{{ $logo }}">
-        <link rel="apple-touch-icon" href="{{ $logo }}">
+        <link rel="apple-touch-icon" href="{{ asset('brand/apple-touch-icon.png') }}">
 
         <script>
             (() => {

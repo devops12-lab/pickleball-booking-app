@@ -145,7 +145,10 @@ class MePayload
                     return null;
                 }
 
-                $staffRole = $roleKey === 'staff' ? ($row->staff_role ?: 'frontdesk') : null;
+                // Only the staff roles the apps know; anything else gets front-desk access.
+                $staffRole = $roleKey === 'staff'
+                    ? (in_array($row->staff_role, ['manager', 'frontdesk', 'scorer'], true) ? $row->staff_role : 'frontdesk')
+                    : null;
 
                 $permissions = match ($roleKey) {
                     'owner' => self::OWNER_PERMISSIONS,
@@ -178,9 +181,10 @@ class MePayload
             'name' => $user->name,
             'email' => $user->email,
             'phone' => $user->phone,
-            'gender' => ($isAdmin || $isSysadmin) ? null : $user->gender,
+            // Normalized: a stored "Male" or "other" must never make the account unreadable to the apps.
+            'gender' => ($isAdmin || $isSysadmin) ? null : Contract::normalizeGender($user->gender),
             'avatar_url' => Contract::avatarUrl($user->avatar),
-            'auth_provider' => $user->auth_provider ?? User::AUTH_PROVIDER_PASSWORD,
+            'auth_provider' => $user->auth_provider === User::AUTH_PROVIDER_GOOGLE ? User::AUTH_PROVIDER_GOOGLE : User::AUTH_PROVIDER_PASSWORD,
             'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,
             'pending_owner' => $user->isPendingOwnerSignup(),

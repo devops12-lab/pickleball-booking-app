@@ -6,11 +6,15 @@ use App\Http\Controllers\Api\V1\Admin\CeoAnalyticsController;
 use App\Http\Controllers\Api\V1\Admin\ClubController as AdminClubController;
 use App\Http\Controllers\Api\V1\Admin\PlatformPaymentMethodController;
 use App\Http\Controllers\Api\V1\Admin\SubscriptionController;
+use App\Http\Controllers\Api\V1\Admin\SyncHealthController;
 use App\Http\Controllers\Api\V1\Admin\TenantController;
 use App\Http\Controllers\Api\V1\Auth\AdminAuthController;
 use App\Http\Controllers\Api\V1\Compat\AdminBillingController as CompatAdminBillingController;
 use App\Http\Controllers\Api\V1\Compat\AdminDashboardController as CompatAdminDashboardController;
 use App\Http\Controllers\Api\V1\Compat\AdminEmailSettingsController;
+use App\Http\Controllers\Api\V1\Compat\AdminFeedbackController;
+use App\Http\Controllers\Api\V1\Compat\AdminFeedController;
+use App\Http\Controllers\Api\V1\Compat\AdminLegalController;
 use App\Http\Controllers\Api\V1\Compat\AdminOrganizerController;
 use App\Http\Controllers\Api\V1\Compat\AdminOrgController as CompatAdminOrgController;
 use App\Http\Controllers\Api\V1\Compat\AdminRatingController;
@@ -96,10 +100,30 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api
     Route::post('/invoices/{invoice}/void', [CompatAdminBillingController::class, 'voidInvoice'])->name('billing.invoices.void');
     Route::get('/revenue', [CompatAdminBillingController::class, 'revenue'])->name('billing.revenue');
 
+    // Legal documents: privacy policy and terms, versioned and published here.
+    Route::get('/legal', [AdminLegalController::class, 'index'])->name('legal.index');
+    Route::post('/legal', [AdminLegalController::class, 'store'])
+        ->middleware('throttle:resource-creation')
+        ->name('legal.store');
+    Route::get('/legal/{document}', [AdminLegalController::class, 'show'])->name('legal.show');
+    Route::patch('/legal/{document}', [AdminLegalController::class, 'update'])->name('legal.update');
+    Route::post('/legal/{document}/publish', [AdminLegalController::class, 'publish'])
+        ->middleware('throttle:sensitive')
+        ->name('legal.publish');
+    Route::get('/legal/{document}/acceptances', [AdminLegalController::class, 'acceptances'])
+        ->name('legal.acceptances');
+
     // Admin Club CRUD (list and show handled by CompatAdminOrgController above)
     Route::post('/clubs', [AdminClubController::class, 'store'])->middleware('throttle:resource-creation')->name('clubs.store');
     Route::patch('/clubs/{club}/admin', [AdminClubController::class, 'update'])->name('clubs.update');
 
+    // Private feedback from players, owners, staff and organizers.
+    Route::get('/feedback', [AdminFeedbackController::class, 'index'])->name('feedback.index');
+    Route::get('/feedback/summary', [AdminFeedbackController::class, 'summary'])->name('feedback.summary');
+    Route::get('/feedback/assignees', [AdminFeedbackController::class, 'assignees'])->name('feedback.assignees');
+    Route::get('/feedback/{feedback}', [AdminFeedbackController::class, 'show'])->whereNumber('feedback')->name('feedback.show');
+    Route::patch('/feedback/{feedback}', [AdminFeedbackController::class, 'update'])->whereNumber('feedback')->name('feedback.update');
+    Route::post('/feedback/{feedback}/notes', [AdminFeedbackController::class, 'addNote'])->whereNumber('feedback')->name('feedback.notes.store');
     Route::get('/users', [CompatAdminUserController::class, 'index'])->name('users.index');
     Route::post('/users', [CompatAdminUserController::class, 'store'])
         ->middleware('throttle:resource-creation')
@@ -109,6 +133,7 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api
     Route::delete('/users/{user}', [CompatAdminUserController::class, 'destroy'])->name('users.destroy');
     Route::patch('/users/{user}/status', [CompatAdminUserController::class, 'updateStatus'])->name('users.status');
     Route::post('/users/{user}/password-reset', [CompatAdminUserController::class, 'sendPasswordReset'])->name('users.password_reset');
+    Route::post('/users/{user}/verify', [CompatAdminUserController::class, 'verifyEmail'])->middleware('throttle:sensitive')->name('users.verify');
 
     Route::get('/tenants', [TenantController::class, 'index'])->name('tenants.index');
     Route::post('/tenants', [TenantController::class, 'store'])->middleware('throttle:resource-creation')->name('tenants.store');
@@ -182,5 +207,29 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api
         Route::post('/socials', [AdminSettingsController::class, 'addSocial'])->name('socials.store');
         Route::put('/socials/{index}', [AdminSettingsController::class, 'updateSocial'])->whereNumber('index')->name('socials.update');
         Route::delete('/socials/{index}', [AdminSettingsController::class, 'removeSocial'])->whereNumber('index')->name('socials.destroy');
+    });
+});
+
+/*
+|--------------------------------------------------------------------------
+| Community feed management (/api/v1/admin/feed/*)
+|--------------------------------------------------------------------------
+| Admins and System Admins both run the feed.
+*/
+Route::middleware(['auth:sanctum', 'account.active', 'role:admin,sysadmin', 'throttle:api'])->group(function (): void {
+    // Offline sync at a glance: outcomes over the last day, conflicts to review, devices holding unsent work.
+    Route::get('/sync-health', [SyncHealthController::class, 'index'])->name('sync_health');
+
+    // Community feed posts and moderation.
+    Route::prefix('feed')->name('feed.')->group(function (): void {
+        Route::get('/reports', [AdminFeedController::class, 'reports'])->name('reports');
+        Route::post('/reports/dismiss', [AdminFeedController::class, 'dismissReports'])->name('reports.dismiss');
+        Route::get('/posts', [AdminFeedController::class, 'posts'])->name('posts');
+        Route::post('/posts/{post}/moderate', [AdminFeedController::class, 'moderatePost'])->whereNumber('post')->name('posts.moderate');
+        Route::post('/comments/{comment}/moderate', [AdminFeedController::class, 'moderateComment'])->whereNumber('comment')->name('comments.moderate');
+        Route::get('/restrictions', [AdminFeedController::class, 'restrictions'])->name('restrictions');
+        Route::post('/restrictions', [AdminFeedController::class, 'restrict'])->name('restrictions.store');
+        Route::post('/restrictions/{restriction}/lift', [AdminFeedController::class, 'liftRestriction'])->whereNumber('restriction')->name('restrictions.lift');
+        Route::get('/history', [AdminFeedController::class, 'history'])->name('history');
     });
 });

@@ -28,6 +28,7 @@ class CourtController extends Controller
 
         $courts = Court::when($facilityId, fn ($q) => $q->where('facility_id', $facilityId))
             ->when($tenantId, fn ($q) => $q->where('tenant_id', $tenantId))
+            ->whereNotNull('tenant_id')
             ->where('is_active', true)
             ->with('images')
             ->paginate($request->integer('per_page', 15));
@@ -46,6 +47,9 @@ class CourtController extends Controller
      */
     public function show(Court $court): JsonResponse
     {
+        // An event's own court has no public page.
+        abort_if($court->tenant_id === null, 404);
+
         return $this->successResponse(
             data: new CourtResource($court->load(['facility', 'operatingHours', 'images'])),
             message: 'Court details retrieved.'

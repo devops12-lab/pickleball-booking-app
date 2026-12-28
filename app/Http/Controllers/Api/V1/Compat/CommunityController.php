@@ -20,6 +20,7 @@ use App\Support\Compat\MembershipView;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlayerBookingView;
 use Carbon\CarbonImmutable;
+use Carbon\CarbonInterface;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -317,6 +318,10 @@ class CommunityController extends Controller
             );
         }
 
+        if (($refusal = CommunityRemoval::refusal($club)) !== null) {
+            return $this->errorResponse($refusal, code: Response::HTTP_CONFLICT);
+        }
+
         $name = (string) $club->name;
         $removed = CommunityRemoval::purge($club);
 
@@ -577,17 +582,17 @@ class CommunityController extends Controller
 
         $minutes = (int) round(($end->getTimestamp() - $start->getTimestamp()) / 60);
         $exclude = trim((string) $request->query('exclude_session', ''));
+        $viewerId = $request->user('sanctum')?->id;
 
         $tenant->loadMissing('courts.operatingHours', 'courts.priceRules');
         $options = $tenant->courts
             ->filter(fn (Court $court): bool => Contract::court($court)['status'] === 'active')
-            ->map(function (Court $court) use ($start, $end, $minutes, $timezone, $exclude): array {
-
+            ->map(function (Court $court) use ($start, $end, $minutes, $timezone, $exclude, $viewerId): array {
                 return [
                     'id' => (string) $court->id,
                     'name' => (string) $court->name,
                     'indoor_outdoor' => $court->court_type === 'outdoor' ? 'outdoor' : 'indoor',
-                    'available' => ($reason = $this->unavailableReason($court, $start, $end, $timezone, $exclude)) === null,
+                    'available' => ($reason = $this->unavailableReason($court, $start, $end, $timezone, $exclude, $viewerId)) === null,
                     'reason' => $reason,
                     'price' => PlayerBookingView::lines($court, $start, $minutes)[1],
                 ];
@@ -679,6 +684,7 @@ class CommunityController extends Controller
         CarbonImmutable $end,
         string $timezone,
         string $exclude,
+        ?int $viewerId,
     ): ?string {
         $status = Contract::court($court)['status'];
 
@@ -696,40 +702,49 @@ class CommunityController extends Controller
                 : 'Closed that day.';
         }
 
+        // Bookings and sessions are stored in UTC.
+        $utcStart = $start->utc();
+        $utcEnd = $end->utc();
+
         $booking = Booking::query()
             ->where('court_id', $court->id)
             ->whereIn('status', ['pending', 'confirmed'])
-            ->where('starts_at', '<', $end)
-            ->where('ends_at', '>', $start)
+            // Hosts play on courts they booked, so their own booking isn't in the way.
+            ->when($viewerId !== null, fn ($query) => $query->where(fn ($others) => $others
+                ->whereNull('user_id')
+                ->orWhere('user_id', '!=', $viewerId)))
+            ->where('starts_at', '<', $utcEnd)
+            ->where('ends_at', '>', $utcStart)
             ->orderBy('starts_at')
             ->first();
 
         if ($booking !== null) {
-            return 'Taken '.$this->range($booking->starts_at, $booking->ends_at).'.';
+            return 'Taken '.$this->range($booking->starts_at, $booking->ends_at, $timezone).'.';
         }
 
         $session = OpenPlaySession::query()
             ->whereIn('status', CommunityView::ACTIVE_SESSION_STATUSES)
-            ->where('starts_at', '<', $end)
-            ->where('ends_at', '>', $start)
+            ->where('starts_at', '<', $utcEnd)
+            ->where('ends_at', '>', $utcStart)
             ->when($exclude !== '' && ctype_digit($exclude), fn ($query) => $query->where('id', '!=', (int) $exclude))
             ->whereHas('courts', fn ($query) => $query->where('courts.id', $court->id))
             ->orderBy('starts_at')
             ->first();
 
         if ($session !== null) {
-            return 'Taken by open play '.$this->range($session->starts_at, $session->ends_at).'.';
+            return 'Taken by open play '.$this->range($session->starts_at, $session->ends_at, $timezone).'.';
         }
 
-        return null;
+        $excludedId = ctype_digit($exclude) ? (int) $exclude : null;
+
+        return app(BookingAvailabilityService::class)->hasConflictingEvent($court, $start, $end, $excludedId)
+            ? 'Taken by another event.'
+            : null;
     }
 
-    /**
-     * Stored booking/session times are the venue's wall clock, so they are read
-     * as-is (converting again would shift them by the offset).
-     */
-    private function range(mixed $from, mixed $to): string
+    /** Stored times are UTC, so they are shown in the venue's own time. */
+    private function range(CarbonInterface $from, CarbonInterface $to, string $timezone): string
     {
-        return $from->format('H:i').'–'.$to->format('H:i');
+        return $from->copy()->setTimezone($timezone)->format('g:i A').' to '.$to->copy()->setTimezone($timezone)->format('g:i A');
     }
 }

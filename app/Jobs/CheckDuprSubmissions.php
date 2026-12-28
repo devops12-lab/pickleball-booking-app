@@ -21,7 +21,7 @@ class CheckDuprSubmissions implements ShouldQueue
 
     public function handle(DuprService $service): void
     {
-        if (! config('dupr.enabled', false)) {
+        if (! DuprService::isAvailable()) {
             return;
         }
 

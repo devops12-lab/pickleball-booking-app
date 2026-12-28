@@ -3,25 +3,40 @@
 namespace App\Http\Controllers\Api\V1\Compat;
 
 use App\Enums\ParticipantState;
+use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesClub;
+use App\Http\Controllers\Api\V1\Compat\Concerns\ChecksCollectedFees;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Club;
 use App\Models\Court;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayFeeRefund;
+use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\Tenant;
+use App\Models\User;
+use App\Services\AuditLogService;
 use App\Services\BookingAvailabilityService;
 use App\Services\OpenPlay\AutoPlanner;
 use App\Services\OpenPlay\QueueManager;
+use App\Services\OpenPlay\Registrations;
+use App\Services\OpenPlay\SessionFees;
+use App\Services\OrganizerCourtBookings;
+use App\Services\UmpireAssignmentManager;
 use App\Support\Compat\Contract;
-use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlayerBookingView;
+use App\Support\EventMoneyAccess;
+use App\Support\EventVisibility;
+use App\Support\IdempotencyKey;
+use App\Support\OpenPlay\JoinRules;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use RuntimeException;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
@@ -30,13 +45,19 @@ use Symfony\Component\HttpFoundation\Response;
  */
 class OpenPlayController extends Controller
 {
-    use ApiResponse;
+    use ApiResponse, AuthorizesClub, ChecksCollectedFees;
 
     private const SESSION_TYPES = ['open_play', 'beginner', 'intermediate', 'advanced', 'competitive', 'social', 'tournament'];
 
     private const SKILLS = ['all', 'beginner', 'novice', 'intermediate', 'advanced', 'pro'];
 
-    public function __construct(private readonly BookingAvailabilityService $availability) {}
+    public function __construct(
+        private readonly BookingAvailabilityService $availability,
+        private readonly OrganizerCourtBookings $courtBookings,
+        private readonly AuditLogService $auditLog,
+        private readonly Registrations $registrations,
+        private readonly SessionFees $fees,
+    ) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -58,6 +79,7 @@ class OpenPlayController extends Controller
         $query = OpenPlaySession::query()
             ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile'])
             ->where('status', '!=', 'cancelled');
+        EventVisibility::limitSessions($query, $viewer);
 
         // Narrow the window so old completed sessions don't pile up.
         if ($scope === 'past') {
@@ -113,7 +135,8 @@ class OpenPlayController extends Controller
 
         // Finished and cancelled sessions stay viewable; only sessions awaiting
         // approval or rejected are hidden from visitors who are not part of them.
-        if (in_array($status, ['pending_approval', 'rejected'], true) && ! $manage && ! $member) {
+        if ((in_array($status, ['pending_approval', 'rejected'], true) && ! $manage && ! $member)
+            || ! EventVisibility::canOpen($session, $viewer)) {
             return $this->errorResponse(message: 'Session not found.', code: Response::HTTP_NOT_FOUND);
         }
 
@@ -169,7 +192,7 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::canManageOpenPlay($session, $viewer)) {
+        if (! Contract::ownsOpenPlay($session, $viewer)) {
             return $this->errorResponse(
                 message: "Only the club's admins can change this session.",
                 code: Response::HTTP_FORBIDDEN,
@@ -209,6 +232,7 @@ class OpenPlayController extends Controller
         ]);
 
         $session->courts()->sync($checked['courts']->pluck('id')->all());
+        app(UmpireAssignmentManager::class)->endForRemovedCourts($session, $checked['courts']->pluck('id')->map(fn ($id): int => (int) $id)->all(), $viewer);
 
         return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
     }
@@ -389,6 +413,8 @@ class OpenPlayController extends Controller
                         $ends->toDateTimeString(),
                         null,
                         $timezone,
+                        $existing?->id,
+                        (int) ($existing?->host_id ?? $viewer),
                     )) {
                         $errors['court_ids'][] = "{$court->name} is already taken at that time.";
 
@@ -478,7 +504,7 @@ class OpenPlayController extends Controller
         }
 
         $manage = $viewer !== null && ($type === 'venue'
-            ? DB::table('tenant_users')->where('tenant_id', $id)->where('user_id', $viewer)->exists()
+            ? DB::table('tenant_users')->where('tenant_id', $id)->where('user_id', $viewer)->where('status', 'active')->exists()
             : ((int) $club?->creator_id === $viewer
                 || DB::table('club_members')
                     ->where('club_id', $id)
@@ -494,6 +520,7 @@ class OpenPlayController extends Controller
             ->where($type === 'venue'
                 ? ['tenant_id' => $id]
                 : ['organizer_type' => 'community', 'organizer_id' => $id])
+            ->tap(fn (Builder $query) => EventVisibility::limitSessions($query, $viewer))
             ->latest('created_at')
             ->latest('id')
             ->get()
@@ -537,7 +564,7 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::canManageOpenPlay($session, $viewer)) {
+        if (! Contract::ownsOpenPlay($session, $viewer)) {
             return $this->errorResponse(
                 message: "Only the session's organizers can delete it.",
                 code: Response::HTTP_FORBIDDEN,
@@ -596,7 +623,7 @@ class OpenPlayController extends Controller
         $session->load(['participants.user.playerProfile', 'courts', 'court', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub']);
         $status = Contract::openPlayStatus($session);
         $mine = $session->participants
-            ->first(fn ($p) => (int) $p->user_id === $viewer && $p->status !== 'cancelled');
+            ->first(fn ($p) => (int) $p->user_id === $viewer && ! in_array($p->status, OpenPlayParticipant::OUT, true));
         $reason = trim((string) $request->input('reason', ''));
 
         switch ($action) {
@@ -607,6 +634,10 @@ class OpenPlayController extends Controller
                         message: 'Only players can join open play sessions.',
                         code: Response::HTTP_FORBIDDEN,
                     );
+                }
+
+                if (! EventVisibility::canOpen($session, $viewer)) {
+                    return $this->errorResponse(message: 'Session not found.', code: Response::HTTP_NOT_FOUND);
                 }
 
                 if (Contract::canManageOpenPlay($session, $viewer)) {
@@ -647,10 +678,15 @@ class OpenPlayController extends Controller
                 $reference = trim((string) $request->input('reference', ''));
                 $receipt = (string) $request->input('receipt', '');
                 $viewerFee = $member ? (string) $session->member_fee : (string) $session->fee;
+                $wantedGroup = $request->filled('preferred_group_id') ? (int) $request->input('preferred_group_id') : null;
+                $candidate = $this->registrations->candidate($request->user(), $wantedGroup);
+                $needsApproval = JoinRules::of($session)->needsApproval();
+                // Someone who has to be approved pays once the host lets them in.
+                $paysNow = $action === 'join' && ! $needsApproval && (float) $viewerFee > 0;
 
-                if ($action === 'join' && (float) $viewerFee > 0) {
-                    if ($error = $this->validateChannelPayment($session, $method, $reference, $receipt)) {
-                        return $error;
+                if ($paysNow) {
+                    if ($problem = $this->fees->problem($session, $method, $reference, $receipt, $viewer)) {
+                        return $this->fieldError(...$problem);
                     }
                 }
 
@@ -661,130 +697,49 @@ class OpenPlayController extends Controller
                     );
                 }
 
+                if ($this->courtBookings->isMissingCourts($session)) {
+                    return $this->errorResponse(
+                        message: "The host is still arranging the courts, so this session can't take players right now.",
+                        code: Response::HTTP_CONFLICT,
+                    );
+                }
+
                 if ($mine !== null) {
-                    return $this->errorResponse(
-                        message: $mine->status === 'waitlisted'
-                            ? "You're already on the waitlist (number {$mine->waitlist_position})."
-                            : "You're already registered for this session.",
-                        code: Response::HTTP_CONFLICT,
-                    );
+                    return $this->errorResponse(message: Registrations::alreadyThere($mine), code: Response::HTTP_CONFLICT);
                 }
 
-                // Lock the session row to prevent over-capacity under concurrency.
-                $result = DB::transaction(function () use ($session, $action, $viewer, $member, $method) {
-                    OpenPlaySession::lockForUpdate()->find($session->id);
-
-                    $active = $this->activeCount($session);
-                    $full = $active >= (int) $session->max_participants;
-
-                    if ($action === 'join' && $full) {
-                        return 'full';
-                    }
-
-                    if ($action === 'waitlist' && ! $full) {
-                        return 'not_full';
-                    }
-
-                    $fee = $member ? (string) $session->member_fee : (string) $session->fee;
-
-                    $fields = [
-                        'status' => $full ? 'waitlisted' : 'registered',
-                        'participant_state' => $full
-                            ? ParticipantState::Waitlisted->value
-                            : ParticipantState::Registered->value,
-                        'waitlist_position' => $full
-                            ? $session->participants()->where('status', 'waitlisted')->count() + 1
-                            : null,
-                        'fee_due' => $full ? 0 : $fee,
-                        'fee_status' => $full || (float) $fee <= 0
-                            ? 'free'
-                            : ($method === 'cash' || $method === '' ? 'unpaid' : 'pending'),
-                        'is_member' => $member,
-                        'checked_in_at' => null,
-                        'queue_state' => null,
-                        'games_played' => 0,
-                    ];
-
-                    $returning = $session->participants()
-                        ->where('user_id', $viewer)
-                        ->where('status', 'cancelled')
-                        ->first();
-
-                    if ($returning !== null) {
-                        $returning->update($fields);
-                    } else {
-                        $returning = $session->participants()->create(['user_id' => $viewer] + $fields);
-                    }
-
-                    return ['status' => 'ok', 'participant' => $returning];
-                });
-
-                if ($result === 'full') {
-                    return $this->errorResponse(
-                        message: 'This session is full. Join the waitlist to get the next open spot.',
-                        code: Response::HTTP_CONFLICT,
-                    );
+                if ($problem = $this->registrations->joinProblem($session, $candidate)) {
+                    return $this->fieldError(...$problem);
                 }
 
-                if ($result === 'not_full') {
-                    return $this->errorResponse(
-                        message: 'There are open spots. Register instead.',
-                        code: Response::HTTP_CONFLICT,
-                    );
-                }
+                $pays = $paysNow && $method !== 'cash' && $method !== '';
 
-                if ($action === 'join' && (float) $viewerFee > 0 && $method !== 'cash' && $method !== '') {
-                    $row = $result['participant'];
-                    $pending = OpenPlayFeePayment::query()
-                        ->where('open_play_participant_id', $row->id)
-                        ->where('kind', 'session_fee')
-                        ->where('status', 'pending')
-                        ->latest('id')
-                        ->first();
-
-                    $payment = [
-                        'open_play_session_id' => $session->id,
-                        'payer_id' => $viewer,
-                        'amount' => $viewerFee,
-                        'method' => $method,
-                        'reference_number' => $reference,
-                        'receipt_url' => $method === 'cash' ? null : $receipt,
-                        'received_by' => null,
-                        'received_at' => now(),
-                    ];
-
-                    // A returning player may still have an unanswered pending
-                    // payment; replace it so the host sees the latest receipt.
-                    if ($pending !== null) {
-                        $pending->update($payment);
-                    } else {
-                        OpenPlayFeePayment::create($payment + [
-                            'open_play_participant_id' => $row->id,
-                            'kind' => 'session_fee',
-                            'status' => 'pending',
+                try {
+                    $row = DB::transaction(function () use ($session, $request, $member, $wantedGroup, $action, $pays, $method, $reference, $receipt): OpenPlayParticipant {
+                        $row = $this->registrations->join($session, $request->user(), [
+                            'is_member' => $member,
+                            'group_id' => $wantedGroup,
+                            'requires' => $action === 'join' ? 'spot' : 'waitlist',
                         ]);
-                    }
 
-                    // The host checks every channel payment by hand, so tell them
-                    // there is a receipt waiting in their inbox.
-                    NotificationService::notify(
-                        $session->host_id === null ? null : (int) $session->host_id,
-                        'clubs',
-                        'open_play_payment_received',
-                        "Payment sent for {$session->title}",
-                        sprintf(
-                            '%s sent ₱%s by %s · ref %s. Check the receipt, then confirm their spot.',
-                            (string) $request->user()->name,
-                            number_format((float) $viewerFee, 2),
-                            $method === 'gcash' ? 'GCash' : 'Maya',
-                            $reference,
-                        ),
-                        "/open-play/{$session->id}",
-                    );
+                        if ($pays && $row->status === 'registered') {
+                            $this->fees->send($session, $row, $request->user(), $method, $reference, $receipt);
+                        }
 
+                        return $row;
+                    });
+                } catch (RuntimeException $e) {
+                    return $this->errorResponse(message: $e->getMessage(), code: Response::HTTP_CONFLICT);
+                }
+
+                $this->auditLog->log('open_play.registration.created', $row, (int) $session->tenant_id, $request->user());
+
+                if ($pays || $row->status === 'requested') {
                     return $this->successResponse(
                         data: Contract::openPlayDetail($session->fresh(), $viewer),
-                        message: 'Registered. Your spot is held until the host confirms your payment.',
+                        message: $row->status === 'requested'
+                            ? "Request sent. You'll hear back when the host answers."
+                            : 'Registered. Your spot is held until the host confirms your payment.',
                         code: Response::HTTP_CREATED,
                     );
                 }
@@ -799,7 +754,7 @@ class OpenPlayController extends Controller
                     );
                 }
 
-                if (! in_array($mine->status, ['registered', 'waitlisted'], true)) {
+                if (! in_array($mine->status, ['registered', 'waitlisted', 'requested'], true)) {
                     return $this->errorResponse(
                         message: "You've already checked in. Ask the host if you need to leave.",
                         code: Response::HTTP_CONFLICT,
@@ -816,22 +771,13 @@ class OpenPlayController extends Controller
                     );
                 }
 
-                DB::transaction(function () use ($mine, $session): void {
-                    $mine->update([
-                        'status' => 'cancelled',
-                        'waitlist_position' => null,
-                        'queue_state' => null,
-                        'queue_position' => null,
-                        'queue_since' => null,
-                    ]);
-                    $this->promoteFromWaitlist($session);
-                    $this->renumberWaitlist($session);
-                });
+                $this->registrations->leave($session, $mine, $request->user());
+                $this->auditLog->log('open_play.registration.withdrawn', $mine, (int) $session->tenant_id, $request->user());
 
                 break;
 
             case 'cancel':
-                if ($session->host_id !== $viewer && ! Contract::canManageOpenPlay($session, $viewer)) {
+                if (! Contract::ownsOpenPlay($session, $viewer)) {
                     return $this->errorResponse(
                         message: "Only the session's organizers can cancel it.",
                         code: Response::HTTP_FORBIDDEN,
@@ -855,7 +801,7 @@ class OpenPlayController extends Controller
 
             case 'approve':
             case 'reject':
-                if (! DB::table('tenant_users')->where('tenant_id', $session->tenant_id)->where('user_id', $viewer)->exists()) {
+                if ($session->tenant === null || $this->denyUnlessOwnerOrManager($session->tenant) !== null) {
                     return $this->errorResponse(
                         message: "Only the venue's managers can approve sessions on its courts.",
                         code: Response::HTTP_FORBIDDEN,
@@ -874,9 +820,27 @@ class OpenPlayController extends Controller
                         return $this->fieldError('reason', 'Tell the host why, so they can choose another time.');
                     }
 
-                    $session->update(['status' => 'rejected', 'status_reason' => $reason]);
+                    if ($session->court_request_status !== null) {
+                        $this->courtBookings->decline($session, $reason);
+                    } else {
+                        $session->update(['status' => 'rejected', 'status_reason' => $reason]);
+                    }
                 } else {
-                    $session->update(['status' => 'published', 'status_reason' => null]);
+                    if ($this->courtBookings->lostItsBooking($session)) {
+                        return $this->errorResponse(
+                            message: "The host's court booking for this session was cancelled or changed. Ask them to book the courts again.",
+                            code: Response::HTTP_CONFLICT,
+                        );
+                    }
+
+                    $taken = $this->courtBookings->approve($session);
+
+                    if ($taken !== null) {
+                        return $this->errorResponse(
+                            message: "{$taken->name} was booked for that time since the request came in. Ask the host to choose another time.",
+                            code: Response::HTTP_CONFLICT,
+                        );
+                    }
                 }
 
                 break;
@@ -951,7 +915,7 @@ class OpenPlayController extends Controller
 
         $alreadyIds = $session->participants()
             ->whereIn('user_id', $ids)
-            ->where('status', '!=', 'cancelled')
+            ->whereNotIn('status', OpenPlayParticipant::OUT)
             ->pluck('user_id')
             ->map(fn ($id): int => (int) $id)
             ->all();
@@ -965,26 +929,21 @@ class OpenPlayController extends Controller
             return $this->fieldError($errorKey, $message);
         }
 
-        $result = DB::transaction(function () use ($session, $ids): ?int {
+        $result = DB::transaction(function () use ($session, $ids, $request): ?int {
             $locked = OpenPlaySession::lockForUpdate()->find($session->id);
 
-            $openSeats = max(0, (int) $locked->max_participants - $this->activeCount($locked));
+            $openSeats = $this->registrations->openSpots($locked);
 
             if (count($ids) > $openSeats) {
                 return $openSeats;
             }
 
             foreach ($ids as $playerId) {
-                $member = $this->isMember($locked, $playerId);
-                $fee = $member ? (string) $locked->member_fee : (string) $locked->fee;
-
-                $locked->participants()->create([
-                    'user_id' => $playerId,
-                    'status' => 'registered',
-                    'fee_due' => $fee,
-                    'fee_status' => (float) $fee <= 0 ? 'free' : 'unpaid',
-                    'is_member' => $member,
+                $row = $this->registrations->join($locked, User::query()->findOrFail($playerId), [
+                    'is_member' => $this->isMember($locked, $playerId),
+                    'by_host' => true,
                 ]);
+                $this->auditLog->log('open_play.registration.added', $row, (int) $locked->tenant_id, $request->user());
             }
 
             return null;
@@ -1014,7 +973,7 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::canManageOpenPlay($session, $viewer)) {
+        if (! EventMoneyAccess::canRecord($session, $viewer)) {
             return $this->errorResponse(
                 message: "Only the session's organizers can record fees.",
                 code: Response::HTTP_FORBIDDEN,
@@ -1030,13 +989,26 @@ class OpenPlayController extends Controller
             );
         }
 
-        $row = $session->participants()->find($participant);
+        return DB::transaction(fn (): JsonResponse => $this->recordFee($request, $session, $participant, $viewer));
+    }
+
+    private function recordFee(Request $request, OpenPlaySession $session, int $participant, int $viewer): JsonResponse
+    {
+        // Locked, so tapping twice can't record the same money twice.
+        $row = $session->participants()->lockForUpdate()->find($participant);
 
         if ($row === null) {
             return $this->errorResponse(
                 message: 'Player not found in this session.',
                 code: Response::HTTP_NOT_FOUND,
             );
+        }
+
+        $key = IdempotencyKey::from($request);
+
+        // The same tap sent again after a lost reply. The money is already in.
+        if ($key !== null && $session->feePayments()->where('idempotency_key', $key)->exists()) {
+            return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
         }
 
         $held = $this->feeHeld($row->id);
@@ -1046,18 +1018,20 @@ class OpenPlayController extends Controller
             return $error;
         }
 
-        OpenPlayFeePayment::create([
+        $payment = OpenPlayFeePayment::create([
             'open_play_session_id' => $session->id,
             'open_play_participant_id' => $row->id,
             'kind' => 'session_fee',
-            'payer_id' => $row->user_id,
+            'payer_id' => $row->contactId(),
             'amount' => (string) $request->input('amount'),
             'method' => (string) $request->input('method'),
             'status' => 'confirmed',
             'reference_number' => trim((string) $request->input('reference_number', '')) ?: null,
             'received_by' => $viewer,
             'received_at' => now(),
+            'idempotency_key' => $key,
         ]);
+        $this->auditLog->log('open_play.fee.recorded', $payment, (int) $session->tenant_id, $request->user(), null, $payment->only(['kind', 'amount', 'method', 'payer_id', 'beneficiary_type', 'beneficiary_id']));
 
         return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
     }
@@ -1069,11 +1043,16 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::canManageOpenPlay($session, $viewer)) {
+        if (! EventMoneyAccess::canRefund($session, $viewer)) {
             return $this->errorResponse(message: 'Only managers can refund fees.', code: Response::HTTP_FORBIDDEN);
         }
 
-        $row = $session->participants()->find($participant);
+        return DB::transaction(fn (): JsonResponse => $this->refundFee($request, $session, $participant, $viewer));
+    }
+
+    private function refundFee(Request $request, OpenPlaySession $session, int $participant, int $viewer): JsonResponse
+    {
+        $row = $session->participants()->lockForUpdate()->find($participant);
 
         if ($row === null) {
             return $this->errorResponse(
@@ -1085,9 +1064,15 @@ class OpenPlayController extends Controller
         $payments = OpenPlayFeePayment::query()
             ->where('open_play_participant_id', $row->id)
             ->where('kind', 'session_fee')
+            ->where('status', 'confirmed')
             ->with('refunds')
             ->orderByDesc('id')
             ->get();
+        $key = IdempotencyKey::from($request);
+
+        if ($key !== null && $payments->contains(fn (OpenPlayFeePayment $payment): bool => $payment->refunds->contains('idempotency_key', $key))) {
+            return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
+        }
 
         $held = $this->feeHeld($row->id);
         $amount = (float) $request->input('amount');
@@ -1123,12 +1108,14 @@ class OpenPlayController extends Controller
 
             $take = min($room, $left);
 
-            OpenPlayFeeRefund::create([
+            $refund = OpenPlayFeeRefund::create([
                 'open_play_fee_payment_id' => $payment->id,
                 'amount' => number_format($take, 2, '.', ''),
                 'reason' => $reason,
                 'refunded_by' => $viewer,
+                'idempotency_key' => $key,
             ]);
+            $this->auditLog->log('open_play.fee.refunded', $refund, (int) $session->tenant_id, $request->user(), null, $refund->only(['open_play_fee_payment_id', 'amount', 'reason']));
 
             $left -= $take;
         }
@@ -1143,7 +1130,7 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! DB::table('tenant_users')->where('tenant_id', $session->tenant_id)->where('user_id', $viewer)->exists()) {
+        if ($session->tenant === null || $this->denyUnlessFrontdeskOrAbove($session->tenant) !== null) {
             return $this->errorResponse(
                 message: "Only the venue's staff can record court fees.",
                 code: Response::HTTP_FORBIDDEN,
@@ -1157,9 +1144,22 @@ class OpenPlayController extends Controller
             );
         }
 
+        return DB::transaction(fn (): JsonResponse => $this->recordCourtFee($request, $session, $viewer));
+    }
+
+    private function recordCourtFee(Request $request, OpenPlaySession $session, int $viewer): JsonResponse
+    {
+        OpenPlaySession::query()->lockForUpdate()->find($session->id);
+        $key = IdempotencyKey::from($request);
+
+        if ($key !== null && $session->feePayments()->where('idempotency_key', $key)->exists()) {
+            return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
+        }
+
         $paid = (float) OpenPlayFeePayment::query()
             ->where('open_play_session_id', $session->id)
             ->where('kind', 'court_fee')
+            ->where('status', 'confirmed')
             ->with('refunds')
             ->get()
             ->sum(fn ($payment) => (float) $payment->amount - (float) $payment->refunds->sum('amount'));
@@ -1170,17 +1170,20 @@ class OpenPlayController extends Controller
             return $error;
         }
 
-        OpenPlayFeePayment::create([
+        $payment = OpenPlayFeePayment::create([
             'open_play_session_id' => $session->id,
             'open_play_participant_id' => null,
             'kind' => 'court_fee',
             'payer_id' => $session->host_id,
             'amount' => (string) $request->input('amount'),
             'method' => (string) $request->input('method'),
+            'status' => 'confirmed',
             'reference_number' => trim((string) $request->input('reference_number', '')) ?: null,
             'received_by' => $viewer,
             'received_at' => now(),
+            'idempotency_key' => $key,
         ]);
+        $this->auditLog->log('open_play.fee.recorded', $payment, (int) $session->tenant_id, $request->user(), null, $payment->only(['kind', 'amount', 'method', 'payer_id', 'beneficiary_type', 'beneficiary_id']));
 
         return $this->successResponse(data: Contract::openPlayDetail($session->fresh(), $viewer));
     }
@@ -1194,7 +1197,7 @@ class OpenPlayController extends Controller
     ): JsonResponse {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::canManageOpenPlay($session, $viewer)) {
+        if (! EventMoneyAccess::canRecord($session, $viewer)) {
             return $this->errorResponse(
                 message: "Only the session's organizers can confirm fees.",
                 code: Response::HTTP_FORBIDDEN,
@@ -1205,7 +1208,14 @@ class OpenPlayController extends Controller
             return $this->errorResponse(message: 'Choose confirm or reject.', code: Response::HTTP_NOT_FOUND);
         }
 
-        $row = $session->participants()->find($participant);
+        $reason = Str::limit(trim((string) $request->input('reason', '')), 297) ?: null;
+
+        return DB::transaction(fn (): JsonResponse => $this->decideFee($session, $participant, $decision, $viewer, $reason));
+    }
+
+    private function decideFee(OpenPlaySession $session, int $participant, string $decision, int $viewer, ?string $reason): JsonResponse
+    {
+        $row = $session->participants()->lockForUpdate()->find($participant);
 
         if ($row === null) {
             return $this->errorResponse(
@@ -1232,7 +1242,24 @@ class OpenPlayController extends Controller
             'status' => $decision === 'confirm' ? 'confirmed' : 'rejected',
             'received_by' => $decision === 'confirm' ? $viewer : null,
             'received_at' => now(),
+            'rejection_reason' => $decision === 'reject' ? $reason : null,
         ]);
+
+        if ($decision === 'reject') {
+            // They get the full time again to send a better receipt.
+            $row->update(['fee_status' => 'unpaid']);
+            $this->registrations->restartPaymentClock($session, $row);
+        }
+
+        $this->fees->tellDecision($session, $row, $decision === 'confirm', $reason);
+        $this->auditLog->log(
+            $decision === 'confirm' ? 'open_play.fee.confirmed' : 'open_play.fee.rejected',
+            $pending,
+            (int) $session->tenant_id,
+            User::query()->find($viewer),
+            ['status' => 'pending'],
+            $pending->only(['status', 'amount', 'method', 'reference_number', 'rejection_reason']),
+        );
 
         return $this->successResponse(
             data: Contract::openPlayDetail($session->fresh(), $viewer),
@@ -1240,47 +1267,6 @@ class OpenPlayController extends Controller
                 ? 'Payment confirmed. The spot is theirs.'
                 : 'Payment turned down. The player still needs to pay.',
         );
-    }
-
-    /** A channel the host accepts, or cash; online methods need the receipt and its reference. */
-    private function validateChannelPayment(
-        OpenPlaySession $session,
-        string $method,
-        string $reference,
-        string $receipt,
-    ): ?JsonResponse {
-        $accepted = collect(Contract::hostPaymentChannels(
-            $session->host_id === null ? null : (int) $session->host_id,
-            $session->tenant,
-        ))
-            ->pluck('type')
-            ->unique()
-            ->values()
-            ->all();
-
-        if ($method === '') {
-            return $this->fieldError('payment_method', 'Choose how you will pay the fee.');
-        }
-
-        if ($method !== 'cash' && ! in_array($method, $accepted, true)) {
-            return $this->fieldError('payment_method', 'Choose a payment channel the host accepts.');
-        }
-
-        if ($method !== 'cash' && mb_strlen($reference) < 4) {
-            return $this->fieldError('reference', 'Enter the reference number from your receipt.');
-        }
-
-        if ($method !== 'cash') {
-            if (preg_match('#^data:image/(png|jpeg|webp);base64,#', $receipt) !== 1) {
-                return $this->fieldError('receipt', 'Upload a screenshot of your receipt (PNG, JPG or WebP).');
-            }
-
-            if (strlen($receipt) > 7_000_000) {
-                return $this->fieldError('receipt', 'That image is over 5 MB. Use a smaller screenshot.');
-            }
-        }
-
-        return null;
     }
 
     private function feeHeld(int $participantId): float
@@ -1294,36 +1280,6 @@ class OpenPlayController extends Controller
 
         return (float) $payments->sum('amount')
             - (float) $payments->sum(fn ($payment) => (float) $payment->refunds->sum('amount'));
-    }
-
-    private function paymentError(Request $request, float $owed, string $nothingOwed): ?JsonResponse
-    {
-        if ($owed <= 0.004) {
-            return $this->errorResponse(message: $nothingOwed, code: Response::HTTP_CONFLICT);
-        }
-
-        $errors = [];
-        $amount = $request->input('amount');
-
-        if (! is_numeric($amount) || (float) $amount <= 0) {
-            $errors['amount'][] = 'Enter the amount you collected.';
-        } elseif ((float) $amount > round($owed, 2)) {
-            $errors['amount'][] = 'Only ₱'.number_format($owed, 2).' is owed.';
-        }
-
-        if (! in_array((string) $request->input('method'), ['cash', 'gcash_at_venue', 'maya_at_venue', 'card_at_venue', 'other'], true)) {
-            $errors['method'][] = 'Choose how they paid.';
-        }
-
-        if ($errors !== []) {
-            return $this->errorResponse(
-                message: 'The given data was invalid.',
-                errors: $errors,
-                code: Response::HTTP_UNPROCESSABLE_ENTITY,
-            );
-        }
-
-        return null;
     }
 
     private function courtFeeFor(string $type, $courts, CarbonImmutable $starts, CarbonImmutable $ends): string
@@ -1513,26 +1469,17 @@ class OpenPlayController extends Controller
                     'status' => 'no_show',
                     'participant_state' => ParticipantState::Withdrawn->value,
                 ]);
-                $this->promoteFromWaitlist($session);
+                $this->registrations->moveUp($session);
 
                 break;
 
             case 'remove':
-                if ($row->status === 'cancelled') {
+                if (in_array($row->status, OpenPlayParticipant::OUT, true)) {
                     return $this->errorResponse(message: 'Already removed.', code: Response::HTTP_CONFLICT);
                 }
 
-                $row->update([
-                    'status' => 'cancelled',
-                    'participant_state' => ParticipantState::Withdrawn->value,
-                    'waitlist_position' => null,
-                    'queue_state' => null,
-                    'queue_position' => null,
-                    'queue_since' => null,
-                ]);
-                $session->increment('queue_version');
-                $this->promoteFromWaitlist($session);
-                $this->renumberWaitlist($session);
+                $this->registrations->leave($session, $row, $request->user());
+                $this->auditLog->log('open_play.registration.removed', $row, (int) $session->tenant_id, $request->user(), ['status' => $row->status]);
 
                 break;
 
@@ -1572,6 +1519,7 @@ class OpenPlayController extends Controller
         return DB::table('tenant_users')
             ->where('tenant_id', $session->tenant_id)
             ->where('user_id', $userId)
+            ->where('status', 'active')
             ->exists();
     }
 
@@ -1587,53 +1535,6 @@ class OpenPlayController extends Controller
         $settings = Contract::settings($session->tenant?->venueProfile);
 
         return (int) ($settings['open_play_cancellation_hours'] ?? 12);
-    }
-
-    private function promoteFromWaitlist(OpenPlaySession $session): void
-    {
-        while ($this->activeCount($session) < (int) $session->max_participants) {
-            $next = $session->participants()
-                ->where('status', 'waitlisted')
-                ->orderBy('waitlist_position')
-                ->orderBy('created_at')
-                ->first();
-
-            if ($next === null) {
-                return;
-            }
-
-            $member = (bool) $next->is_member;
-            $fee = $member ? (string) $session->member_fee : (string) $session->fee;
-
-            $next->update([
-                'status' => 'registered',
-                'waitlist_position' => null,
-                'fee_due' => $fee,
-                'fee_status' => (float) $fee <= 0 ? 'free' : 'unpaid',
-            ]);
-
-            NotificationService::send(
-                (int) $next->user_id,
-                'clubs',
-                'waitlist_promoted',
-                "You're in",
-                "A spot opened in {$session->title}. You're registered; pay the fee when you check in.",
-                "/sessions/{$session->id}",
-            );
-        }
-    }
-
-    private function renumberWaitlist(OpenPlaySession $session): void
-    {
-        $waitlisted = $session->participants()
-            ->where('status', 'waitlisted')
-            ->orderBy('waitlist_position')
-            ->orderBy('created_at')
-            ->get();
-
-        foreach ($waitlisted as $index => $row) {
-            $row->update(['waitlist_position' => $index + 1]);
-        }
     }
 
     private function fieldError(string $field, string $message): JsonResponse

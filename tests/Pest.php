@@ -1,5 +1,7 @@
 <?php
 
+use App\Models\Booking;
+use App\Models\Court;
 use App\Models\DatabaseBackup;
 use App\Models\PlayerStatistic;
 use App\Models\Role;
@@ -7,6 +9,7 @@ use App\Models\Tenant;
 use App\Models\TenantUser;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Tests\TestCase;
@@ -189,4 +192,22 @@ function databaseBackupAdmin(): User
 {
     return User::query()->where('email', 'sysadmin@courtflex.test')->first()
         ?? createSysadmin();
+}
+
+/**
+ * Gives an outside organizer the confirmed court booking they need to host.
+ *
+ * @param  array<string, mixed>  $attributes
+ */
+function bookCourt(User $organizer, Court $court, DateTimeInterface|string $starts, DateTimeInterface|string $ends, array $attributes = []): Booking
+{
+    return Booking::factory()->create([
+        'tenant_id' => $court->tenant_id,
+        'court_id' => $court->id,
+        'user_id' => $organizer->id,
+        'status' => 'confirmed',
+        'starts_at' => Carbon::parse($starts)->utc(),
+        'ends_at' => Carbon::parse($ends)->utc(),
+        ...$attributes,
+    ]);
 }

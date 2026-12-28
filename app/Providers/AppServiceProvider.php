@@ -9,12 +9,21 @@ use App\Models\GameMatch;
 use App\Models\NotificationPreference;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
+use App\Models\OpenPlayQualificationSnapshot;
 use App\Models\OpenPlaySession;
 use App\Models\OpenPlayTeam;
 use App\Models\PlayerProfile;
+use App\Models\SubscriptionInvoice;
+use App\Models\TenantSubscription;
 use App\Models\Tournament;
 use App\Models\TournamentMatch;
+use App\Models\User;
+use App\Models\UserSuspension;
+use App\Observers\AccountEmailObserver;
+use App\Observers\BookingObserver;
+use App\Observers\EventNoticeObserver;
 use App\Observers\SyncModelObserver;
+use App\Observers\UmpireEventObserver;
 use App\Services\ErrorLogService;
 use App\Services\Mail\MailDeliveryLogger;
 use App\Services\Mail\MailProviderConfigValidator;
@@ -37,6 +46,7 @@ use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\URL;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Translation\Translator;
 use Symfony\Component\Mailer\Transport\TransportInterface;
 
 class AppServiceProvider extends ServiceProvider
@@ -81,6 +91,29 @@ class AppServiceProvider extends ServiceProvider
         $this->configureMailFailoverTransport();
         $this->configureErrorLogCapture();
         $this->configureSyncChangeTracking();
+        $this->configureUmpireAssignments();
+        $this->configureEventBookings();
+        $this->configurePlainValidationMessages();
+    }
+
+    /**
+     * Laravel's "The selected x is invalid." doesn't say what to do next.
+     * The framework's own lines load first, so only these ones change.
+     */
+    protected function configurePlainValidationMessages(): void
+    {
+        $this->app->afterResolving('translator', function (Translator $translator): void {
+            $translator->load('*', 'validation', 'en');
+            $translator->addLines([
+                'validation.exists' => 'That :attribute is no longer available. Choose another one.',
+                'validation.in' => 'Choose one of the listed options for :attribute.',
+                'validation.enum' => 'Choose one of the listed options for :attribute.',
+                'validation.regex' => "Check the :attribute. It isn't in the right format.",
+                'validation.uuid' => "Check the :attribute. It isn't in the right format.",
+                'validation.date_format' => "Check the :attribute. It isn't in the right format.",
+                'validation.uploaded' => "The :attribute couldn't be uploaded. It may be too large. Try a smaller file.",
+            ], 'en');
+        });
     }
 
     /**
@@ -128,6 +161,32 @@ class AppServiceProvider extends ServiceProvider
 
         foreach ($models as $modelClass) {
             $modelClass::observe(SyncModelObserver::class);
+        }
+    }
+
+    /**
+     * Umpire assignments end with their event and follow its schedule.
+     */
+    protected function configureUmpireAssignments(): void
+    {
+        OpenPlaySession::observe(UmpireEventObserver::class);
+        Tournament::observe(UmpireEventObserver::class);
+
+        foreach ([OpenPlaySession::class, Tournament::class, OpenPlayMatch::class, OpenPlayQualificationSnapshot::class] as $modelClass) {
+            $modelClass::observe(EventNoticeObserver::class);
+        }
+    }
+
+    /**
+     * An organizer's event follows the court bookings it is played on.
+     */
+    protected function configureEventBookings(): void
+    {
+        Booking::observe(BookingObserver::class);
+
+        // Account emails: welcome, password changed, suspension and the venue's subscription.
+        foreach ([User::class, PlayerProfile::class, UserSuspension::class, TenantSubscription::class, SubscriptionInvoice::class] as $modelClass) {
+            $modelClass::observe(AccountEmailObserver::class);
         }
     }
 
@@ -244,6 +303,12 @@ class AppServiceProvider extends ServiceProvider
         });
 
         // Public API Rate Limiter: 180 requests/minute per IP
+        // Live pages refresh by themselves, and everyone at a venue shares one
+        // address on its Wi-Fi.
+        RateLimiter::for('live-board', function (Request $request) {
+            return Limit::perMinute(1200)->by('live:'.$request->ip());
+        });
+
         RateLimiter::for('public-api', function (Request $request) {
             return Limit::perMinute(180)->by($request->ip());
         });
@@ -300,6 +365,27 @@ class AppServiceProvider extends ServiceProvider
                 ? Limit::perMinute(60)->by((string) $request->user()->id)
                 : Limit::perMinute(30)->by($request->ip());
         });
+
+        // Community feed: slow enough to stop floods, loose enough for real use.
+        RateLimiter::for('feed-post', fn (Request $request): array => [
+            Limit::perMinute(3)->by('feed-post|'.$request->user()?->id),
+            Limit::perDay(20)->by('feed-post-day|'.$request->user()?->id),
+        ]);
+        RateLimiter::for('feed-comment', fn (Request $request): array => [
+            Limit::perMinute(10)->by('feed-comment|'.$request->user()?->id),
+            Limit::perHour(100)->by('feed-comment-hour|'.$request->user()?->id),
+        ]);
+        RateLimiter::for('feed-reaction', fn (Request $request): Limit => Limit::perMinute(60)->by('feed-reaction|'.$request->user()?->id));
+        RateLimiter::for('feed-report', fn (Request $request): array => [
+            Limit::perMinute(5)->by('feed-report|'.$request->user()?->id),
+            Limit::perDay(50)->by('feed-report-day|'.$request->user()?->id),
+        ]);
+
+        // Private feedback: enough for real reports, not enough to flood the inbox.
+        RateLimiter::for('feedback', fn (Request $request): array => [
+            Limit::perHour(5)->by('feedback|'.$request->user()?->id),
+            Limit::perDay(15)->by('feedback-day|'.$request->user()?->id),
+        ]);
 
         // Sensitive Operations: 15 requests/minute authenticated, 10 requests/minute unauthenticated
         RateLimiter::for('sensitive', function (Request $request) {

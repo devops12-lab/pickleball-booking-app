@@ -11,6 +11,7 @@ use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlatformView;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -257,41 +258,19 @@ class OrganizerSignupController extends Controller
             );
         }
 
-        $result = DB::transaction(function () use (
-            $name, $email, $phone, $password, $communityName, $communityType,
-            $city, $province, $about, $experience, $socialLink,
-        ): array {
-            $user = User::create([
-                'name' => $name,
-                'email' => $email,
-                'phone' => preg_replace('/^\+63/', '0', (string) $phone),
-                'password' => $password,
-                'email_verified_at' => now(),
-                // The account exists but is locked until a Super Admin approves it.
-                'account_status' => 'pending',
-                'organizer_status' => 'pending',
-            ]);
-
-            PlayerStatistic::firstOrCreate(
-                ['user_id' => $user->id],
-                ['current_rating' => 1200.00],
+        try {
+            $result = $this->createApplication(
+                $name, $email, (string) $phone, $password, $communityName, $communityType,
+                $city, $province, $about, $experience, $socialLink,
             );
-
-            $application = OrganizerApplication::create([
-                'user_id' => $user->id,
-                // Without a crew name the application reads as the person applying.
-                'community_name' => mb_strlen($communityName) >= 2 ? $communityName : $name,
-                'community_type' => in_array($communityType, self::TYPES, true) ? $communityType : 'group',
-                'city' => $city,
-                'province' => $province,
-                'about' => $about !== '' ? $about : 'Applied to organize on CourtFlex.',
-                'experience' => $experience !== '' ? $experience : null,
-                'social_link' => $socialLink !== '' ? $socialLink : null,
-                'status' => 'pending',
-            ]);
-
-            return ['user' => $user, 'application' => $application];
-        });
+        } catch (UniqueConstraintViolationException) {
+            // Two taps at once: the first application was saved, the unique email index stopped the second.
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: ['email' => ['You already applied with this email. We are reviewing it.']],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
 
         Cache::forget($this->verificationKey($verificationId));
         Cache::forget($this->cooldownKey($email));
@@ -373,6 +352,53 @@ class OrganizerSignupController extends Controller
     public static function reference(OrganizerApplication $application): string
     {
         return 'ORG-'.Str::padLeft((string) $application->id, 6, '0');
+    }
+
+    /**
+     * The pending organizer account and its application, saved together.
+     *
+     * @return array{user: User, application: OrganizerApplication}
+     */
+    private function createApplication(
+        string $name, string $email, string $phone, string $password, string $communityName, string $communityType,
+        string $city, string $province, string $about, string $experience, string $socialLink,
+    ): array {
+        return DB::transaction(function () use (
+            $name, $email, $phone, $password, $communityName, $communityType,
+            $city, $province, $about, $experience, $socialLink,
+        ): array {
+
+            $user = User::create([
+                'name' => $name,
+                'email' => $email,
+                'phone' => preg_replace('/^\+63/', '0', (string) $phone),
+                'password' => $password,
+                'email_verified_at' => now(),
+                // The account exists but is locked until a Super Admin approves it.
+                'account_status' => 'pending',
+                'organizer_status' => 'pending',
+            ]);
+
+            PlayerStatistic::firstOrCreate(
+                ['user_id' => $user->id],
+                ['current_rating' => 1200.00],
+            );
+
+            $application = OrganizerApplication::create([
+                'user_id' => $user->id,
+                // Without a crew name the application reads as the person applying.
+                'community_name' => mb_strlen($communityName) >= 2 ? $communityName : $name,
+                'community_type' => in_array($communityType, self::TYPES, true) ? $communityType : 'group',
+                'city' => $city,
+                'province' => $province,
+                'about' => $about !== '' ? $about : 'Applied to organize on CourtFlex.',
+                'experience' => $experience !== '' ? $experience : null,
+                'social_link' => $socialLink !== '' ? $socialLink : null,
+                'status' => 'pending',
+            ]);
+
+            return ['user' => $user, 'application' => $application];
+        });
     }
 
     private function verificationKey(string $verificationId): string

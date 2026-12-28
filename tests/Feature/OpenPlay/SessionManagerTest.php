@@ -97,7 +97,7 @@ test('publish rejects non-draft sessions', function (): void {
     $manager = makeSessionManager();
 
     $manager->publish($session, $session->host_id);
-})->throws(RuntimeException::class, 'Only draft sessions can be published.');
+})->throws(RuntimeException::class, 'This session is already published.');
 
 test('start rejects a completed session', function (): void {
     $session = OpenPlaySession::factory()->completed()->create();

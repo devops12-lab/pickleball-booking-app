@@ -9,7 +9,6 @@ sources:
   - routes/api/v1/public.php
   - app/Http/Controllers/Api/V1/Players/OpenPlayController.php
   - app/Http/Controllers/Api/V1/Public/OpenPlayController.php
-  - app/Http/Resources/OpenPlaySessionResource.php
   - app/Models/OpenPlaySession.php
   - app/Models/OpenPlayParticipant.php
   - database/migrations/2026_11_05_100006_create_open_play_tables.php

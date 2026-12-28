@@ -47,6 +47,7 @@ class QueuedMatchPromoter
         }
 
         $promoted = collect();
+        $groupOfCourt = $session->courts()->pluck('open_play_session_courts.open_play_group_id', 'courts.id')->all();
         $candidates = $this->queuedMatches($session, $freeCourts->pluck('court_id')->map(fn ($id): int => (int) $id)->all());
         $usedMatchIds = [];
 
@@ -61,6 +62,9 @@ class QueuedMatchPromoter
             ) ?? $candidates->first(
                 fn (OpenPlayMatch $m): bool => ! in_array((int) $m->id, $usedMatchIds, true)
                     && $m->court_id === null
+                    // A group's match waits for one of the group's own courts.
+                    && ($m->open_play_group_id === null
+                        || (int) $m->open_play_group_id === (int) ($groupOfCourt[$freeCourtId] ?? 0))
             );
 
             if ($match === null) {

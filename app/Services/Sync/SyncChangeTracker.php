@@ -30,6 +30,26 @@ class SyncChangeTracker
         }
     }
 
+    /**
+     * Turn the observer back on inside a suppressed callback.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     */
+    public static function withAutoTracking(callable $callback): mixed
+    {
+        $previous = self::$autoTrackingSuppressed;
+        self::$autoTrackingSuppressed = false;
+
+        try {
+            return $callback();
+        } finally {
+            self::$autoTrackingSuppressed = $previous;
+        }
+    }
+
     public static function isAutoTrackingSuppressed(): bool
     {
         return self::$autoTrackingSuppressed;

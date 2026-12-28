@@ -2,8 +2,10 @@
 
 namespace App\Http\Traits;
 
+use App\Support\PlainErrorMessage;
 use Illuminate\Http\JsonResponse;
 use Symfony\Component\HttpFoundation\Response;
+use Throwable;
 
 trait ApiResponse
 {
@@ -42,5 +44,21 @@ trait ApiResponse
             'message' => $message,
             'errors' => $errors,
         ], $code);
+    }
+
+    /**
+     * Explain a caught exception to the user. Anything our own code did not
+     * write for people, such as a database error, is rethrown so it gets
+     * logged and answered with a plain message.
+     */
+    protected function exceptionResponse(Throwable $exception, int $code, mixed $errors = []): JsonResponse
+    {
+        $message = PlainErrorMessage::fromApp($exception);
+
+        if ($message === null) {
+            throw $exception;
+        }
+
+        return $this->errorResponse($message, $errors, $code);
     }
 }

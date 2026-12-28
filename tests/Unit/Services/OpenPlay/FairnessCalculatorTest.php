@@ -119,7 +119,7 @@ test('all weights summing to 1 produces valid output', function () {
     $weights = FairnessCalculator::DEFAULT_WEIGHTS;
     $sum = array_sum($weights);
 
-    expect($sum)->toBe(1.0);
+    expect($sum)->toEqualWithDelta(1.0, 0.000001);
 });
 
 test('custom weights override defaults', function () {

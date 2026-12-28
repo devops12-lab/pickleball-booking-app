@@ -4,10 +4,12 @@ namespace App\Http\Controllers\Api\V1\Compat;
 
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
+use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\TournamentParticipant;
 use App\Support\Compat\CompetitionView;
 use App\Support\Compat\Contract;
+use App\Support\Compat\TournamentFeeView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -62,7 +64,7 @@ class OrganizerReceiptController extends Controller
         $rows = [];
 
         foreach ($sessions as $session) {
-            if (! Contract::canManageOpenPlay($session, $viewer)) {
+            if (! Contract::ownsOpenPlay($session, $viewer)) {
                 continue;
             }
 
@@ -74,7 +76,7 @@ class OrganizerReceiptController extends Controller
                 if (
                     $payment->kind !== 'session_fee'
                     || $payment->status !== 'pending'
-                    || $payment->receipt_url === null
+                    || ($payment->receipt_url === null && $payment->receipt_path === null)
                 ) {
                     continue;
                 }
@@ -82,7 +84,7 @@ class OrganizerReceiptController extends Controller
                 $participant = $session->participants->firstWhere('id', $payment->open_play_participant_id);
 
                 // A player who left has no spot to keep; their old receipt is moot.
-                if ($participant === null || $participant->status === 'cancelled') {
+                if ($participant === null || in_array($participant->status, OpenPlayParticipant::OUT, true)) {
                     continue;
                 }
 
@@ -138,7 +140,7 @@ class OrganizerReceiptController extends Controller
                 'player_name' => collect([$entry->user?->name, $entry->partner?->name])
                     ->filter()
                     ->implode(' & ') ?: 'Player',
-                'amount' => Contract::money($tournament->entry_fee),
+                'amount' => Contract::money(TournamentFeeView::due($entry, $tournament)),
                 'method' => (string) $entry->payment_method,
                 'reference' => $entry->payment_reference,
                 'submitted_at' => ($entry->created_at ?? now())->toIso8601String(),

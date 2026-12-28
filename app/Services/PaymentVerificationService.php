@@ -21,13 +21,31 @@ class PaymentVerificationService
     ) {}
 
     /**
+     * Why a payment can't be verified, or null when it can.
+     */
+    public function refusal(Payment $payment): ?string
+    {
+        if ($payment->status !== 'pending') {
+            return 'This payment was already checked.';
+        }
+
+        return in_array($payment->booking?->status, ['cancelled', 'expired'], true)
+            ? "This booking was cancelled, so its payment can't be verified."
+            : null;
+    }
+
+    /**
      * Approve and verify a payment.
      */
     public function approve(Payment $payment, User $verifier, ?string $notes = null): PaymentVerification
     {
         return DB::transaction(function () use ($payment, $verifier, $notes) {
             $oldStatus = $payment->status;
-            $payment->update(['status' => 'verified']);
+            $payment->update([
+                'status' => 'verified',
+                'payer_id' => $payment->payer_id ?? $payment->booking?->user_id ?? $payment->user_id,
+                'recorded_by' => $verifier->id,
+            ]);
 
             $verification = PaymentVerification::create([
                 'payment_id' => $payment->id,

@@ -6,6 +6,7 @@ use App\Enums\ParticipantState;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Support\Compat\QueueView;
+use App\Support\OpenPlay\GroupPlayoffs;
 use App\Support\OpenPlay\StandingsTally;
 use Illuminate\Support\Collection;
 
@@ -22,6 +23,9 @@ class LeaderboardService
     public const DEFAULT_LOSS_POINTS = 0;
 
     public const DEFAULT_PER_PAGE = 25;
+
+    /** @var list<string> */
+    public const DEFAULT_ORDER = ['points', 'wins', 'win_pct', 'point_diff', 'points_for'];
 
     public const MAX_PER_PAGE = 100;
 
@@ -48,6 +52,8 @@ class LeaderboardService
      */
     public const SORTS = ['rank', 'points', 'wins', 'losses', 'win_pct', 'games', 'name'];
 
+    public function __construct(private readonly GroupStandings $groupStandings) {}
+
     /**
      * Build the paged leaderboard for one session.
      *
@@ -68,7 +74,8 @@ class LeaderboardService
         $perPage = min(self::MAX_PER_PAGE, max(1, (int) ($options['per_page'] ?? self::DEFAULT_PER_PAGE)));
         $page = max(1, (int) ($options['page'] ?? 1));
 
-        $entries = $this->entries($session);
+        $boards = $this->groupStandings->boards($session);
+        $entries = $this->entries($session, $boards);
 
         $counts = [];
         foreach (self::FILTERS as $key) {
@@ -84,7 +91,10 @@ class LeaderboardService
             );
         }
 
-        $visible = $this->sortEntries($visible->values(), $sort, $direction);
+        // The rank is already final, so filters and searches never change it.
+        $visible = $sort === 'rank'
+            ? $visible->sortBy('rank')->values()
+            : $this->sortEntries($visible->values(), $sort, $direction);
         $total = $visible->count();
         $lastPage = max(1, (int) ceil($total / $perPage));
         $page = min($page, $lastPage);
@@ -94,6 +104,7 @@ class LeaderboardService
         return [
             'session_id' => (string) $session->id,
             'entries' => $rows,
+            'groups' => GroupStandings::forStaffAndPlayers($boards),
             'meta' => [
                 'total' => $total,
                 'page' => $page,
@@ -116,22 +127,24 @@ class LeaderboardService
     /**
      * All participants of the session, ranked.
      *
+     * @param  list<array<string, mixed>>|null  $boards  The group standings, when already counted.
      * @return Collection<int, array<string, mixed>>
      */
-    public function entries(OpenPlaySession $session): Collection
+    public function entries(OpenPlaySession $session, ?array $boards = null): Collection
     {
         $session->loadMissing('participants.user.playerProfile');
 
         $config = $this->config($session);
-        ['wins' => $winsMap, 'losses' => $lossesMap] = StandingsTally::forSession($session);
-        $diffMap = $this->pointDifferential($session);
+        $tallies = StandingsTally::qualifying($session);
 
         $rows = $session->participants
-            ->map(function (OpenPlayParticipant $participant) use ($winsMap, $lossesMap, $diffMap, $config): array {
+            ->whereNotIn('status', ['requested', 'declined'])
+            ->map(function (OpenPlayParticipant $participant) use ($tallies, $config): array {
                 $id = (int) $participant->id;
-                $wins = $winsMap[$id] ?? 0;
-                $losses = $lossesMap[$id] ?? 0;
-                $games = max((int) $participant->games_played, $wins + $losses);
+                $tally = $tallies[$id] ?? ['wins' => 0, 'losses' => 0, 'points_for' => 0, 'points_against' => 0];
+                $wins = $tally['wins'];
+                $losses = $tally['losses'];
+                $games = $wins + $losses > 0 ? $wins + $losses : (int) $participant->games_played;
                 $status = $this->status($participant);
 
                 return [
@@ -143,14 +156,16 @@ class LeaderboardService
                     'wins' => $wins,
                     'losses' => $losses,
                     'win_pct' => $games > 0 ? round($wins / $games * 100, 1) : 0.0,
-                    'point_diff' => $diffMap[$id] ?? 0,
+                    'points_for' => $tally['points_for'],
+                    'points_against' => $tally['points_against'],
+                    'point_diff' => $tally['points_for'] - $tally['points_against'],
                     'status' => $status,
                     'status_label' => $this->statusLabel($participant, $status),
                 ];
             })
             ->values();
 
-        $ranked = $this->sortEntries($rows, 'rank', 'desc')
+        $ranked = $this->sortEntries($rows, 'rank', 'desc', $config['tie_breakers'])
             ->values()
             ->map(function (array $entry, int $index): array {
                 $entry['rank'] = $index + 1;
@@ -158,16 +173,40 @@ class LeaderboardService
                 return $entry;
             });
 
-        return $this->withPlayoffStatus($ranked, $config);
+        return $this->withGroupRank($boards ?? $this->groupStandings->boards($session), $this->withPlayoffStatus($session, $ranked, $config));
+    }
+
+    /**
+     * Where each player stands in their own skill group. This list compares everyone,
+     * so it never decides a group's playoffs.
+     *
+     * @param  list<array<string, mixed>>  $boards
+     * @param  Collection<int, array<string, mixed>>  $ranked
+     * @return Collection<int, array<string, mixed>>
+     */
+    private function withGroupRank(array $boards, Collection $ranked): Collection
+    {
+        $places = [];
+
+        foreach ($boards as $board) {
+            foreach ($board['players'] as $row) {
+                if (! $row['has_moved']) {
+                    $places[$row['participant_id']] = ['group_id' => $board['group_id'], 'group_rank' => $row['rank']];
+                }
+            }
+        }
+
+        return $ranked->map(fn (array $entry): array => $entry + ($places[$entry['participant_id']] ?? ['group_id' => null, 'group_rank' => null]));
     }
 
     /**
      * Ranking rule. A server-side order that never depends on the caller.
      *
      * @param  Collection<int, array<string, mixed>>  $entries
+     * @param  list<string>  $tieBreakers
      * @return Collection<int, array<string, mixed>>
      */
-    public function sortEntries(Collection $entries, string $sort, string $direction): Collection
+    public function sortEntries(Collection $entries, string $sort, string $direction, array $tieBreakers = self::DEFAULT_ORDER): Collection
     {
         $comparable = match ($sort) {
             'points' => ['points', 'wins', 'win_pct'],
@@ -176,13 +215,13 @@ class LeaderboardService
             'win_pct' => ['win_pct', 'wins', 'points'],
             'games' => ['games', 'wins', 'points'],
             'name' => ['name'],
-            default => ['points', 'wins', 'win_pct', 'point_diff'],
+            default => $tieBreakers,
         };
 
         return $entries->sort(function (array $a, array $b) use ($comparable, $sort, $direction): int {
             foreach ($comparable as $key) {
-                $left = $key === 'name' ? mb_strtolower((string) $a['player']['name']) : $a[$key];
-                $right = $key === 'name' ? mb_strtolower((string) $b['player']['name']) : $b[$key];
+                $left = $key === 'name' ? mb_strtolower((string) $a['player']['name']) : ($a[$key] ?? 0);
+                $right = $key === 'name' ? mb_strtolower((string) $b['player']['name']) : ($b[$key] ?? 0);
 
                 if ($left === $right) {
                     continue;
@@ -212,13 +251,14 @@ class LeaderboardService
         $playoffConfig = is_array($session->playoff_config) ? $session->playoff_config : [];
 
         $slots = $progression['playoff_slots'] ?? null;
-        if (($slots === null || (int) $slots <= 0) && ! empty($playoffConfig['enabled'])) {
+        if (($slots === null || (int) $slots <= 0) && ! empty($playoffConfig['enabled']) && GroupPlayoffs::canRunSessionWide($session)) {
             $slots = $playoffConfig['qualify_count'] ?? null;
         }
 
-        $tiebreakers = is_array($playoffConfig['tiebreakers'] ?? null) && $playoffConfig['tiebreakers'] !== []
-            ? array_values($playoffConfig['tiebreakers'])
-            : ['points', 'wins', 'win_pct', 'point_diff'];
+        // The same order decides who reaches the playoffs.
+        $tiebreakers = empty($playoffConfig['tiebreakers'])
+            ? self::DEFAULT_ORDER
+            : QualificationService::resolveTiebreakers($playoffConfig);
 
         return [
             'win_points' => (int) ($scoring['win_points'] ?? self::DEFAULT_WIN_POINTS),
@@ -233,50 +273,31 @@ class LeaderboardService
      * @param  array{playoff_slots: int|null}  $config
      * @return Collection<int, array<string, mixed>>
      */
-    private function withPlayoffStatus(Collection $ranked, array $config): Collection
+    private function withPlayoffStatus(OpenPlaySession $session, Collection $ranked, array $config): Collection
     {
         $slots = $config['playoff_slots'];
 
-        return $ranked->map(function (array $entry) use ($slots): array {
-            $entry['qualified'] = $slots === null ? null : $entry['rank'] <= $slots;
-            $entry['eliminated'] = $slots === null ? null : $entry['rank'] > $slots;
+        // Once the host froze the standings, that list is final.
+        $frozen = $session->qualificationSnapshots()->whereNull('open_play_group_id')->latest('id')->first()?->qualified_ids;
+        $frozenIds = is_array($frozen) ? array_map('intval', $frozen) : null;
+        $place = 0;
+
+        return $ranked->map(function (array $entry) use ($slots, $frozenIds, &$place): array {
+            // Someone who left doesn't take a playoff place.
+            $hasLeft = $entry['status'] === 'withdrawn';
+            $place += $hasLeft ? 0 : 1;
+
+            $qualified = match (true) {
+                $frozenIds !== null => in_array((int) $entry['participant_id'], $frozenIds, true),
+                $slots === null => null,
+                default => ! $hasLeft && $place <= $slots,
+            };
+
+            $entry['qualified'] = $qualified;
+            $entry['eliminated'] = $qualified === null ? null : ! $qualified;
 
             return $entry;
         });
-    }
-
-    /**
-     * Sum of (own points − opponent points) over completed matches.
-     *
-     * @return array<int, int>
-     */
-    private function pointDifferential(OpenPlaySession $session): array
-    {
-        $diff = [];
-
-        $matches = $session->matches()
-            ->where('status', 'completed')
-            ->whereNotNull('score')
-            ->get(['team_a', 'team_b', 'score', 'winner_side']);
-
-        foreach ($matches as $match) {
-            preg_match_all('/(\d+)\s*[-:]\s*(\d+)/', (string) $match->score, $games, PREG_SET_ORDER);
-
-            $aDiff = 0;
-            foreach ($games as $game) {
-                $aDiff += (int) $game[1] - (int) $game[2];
-            }
-
-            foreach ($match->team_a ?? [] as $id) {
-                $diff[(int) $id] = ($diff[(int) $id] ?? 0) + $aDiff;
-            }
-
-            foreach ($match->team_b ?? [] as $id) {
-                $diff[(int) $id] = ($diff[(int) $id] ?? 0) - $aDiff;
-            }
-        }
-
-        return $diff;
     }
 
     private function status(OpenPlayParticipant $participant): string

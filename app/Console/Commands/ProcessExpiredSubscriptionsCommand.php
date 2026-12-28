@@ -15,15 +15,24 @@ class ProcessExpiredSubscriptionsCommand extends Command
     public function handle(): int
     {
         try {
-            $expired = TenantSubscription::where('status', 'past_due')
-                ->whereNotNull('current_period_end')
-                ->where('current_period_end', '<=', now()->subDays(7))
-                ->update(['status' => 'expired']);
+            // One at a time, so each owner hears that their plan expired.
+            $expire = function ($query): int {
+                $count = 0;
+                $query->each(function (TenantSubscription $subscription) use (&$count): void {
+                    $subscription->update(['status' => 'expired']);
+                    $count++;
+                });
 
-            $cancelledExpired = TenantSubscription::where('status', 'cancelled')
+                return $count;
+            };
+
+            $expired = $expire(TenantSubscription::where('status', 'past_due')
                 ->whereNotNull('current_period_end')
-                ->where('current_period_end', '<=', now())
-                ->update(['status' => 'expired']);
+                ->where('current_period_end', '<=', now()->subDays(7)));
+
+            $cancelledExpired = $expire(TenantSubscription::where('status', 'cancelled')
+                ->whereNotNull('current_period_end')
+                ->where('current_period_end', '<=', now()));
 
             $total = $expired + $cancelledExpired;
             $this->info("Expired {$total} subscription(s) ({$expired} past_due, {$cancelledExpired} cancelled).");

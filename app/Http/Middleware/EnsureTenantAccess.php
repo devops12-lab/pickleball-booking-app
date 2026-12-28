@@ -5,6 +5,7 @@ namespace App\Http\Middleware;
 use App\Http\Traits\ApiResponse;
 use App\Services\PermissionService;
 use App\Services\TenantContextService;
+use App\Support\PlainErrorMessage;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -27,7 +28,7 @@ class EnsureTenantAccess
 
         if (! $user) {
             return $this->errorResponse(
-                message: 'Unauthenticated.',
+                message: PlainErrorMessage::SIGN_IN,
                 code: Response::HTTP_UNAUTHORIZED
             );
         }
@@ -36,14 +37,14 @@ class EnsureTenantAccess
 
         if (! $tenant) {
             return $this->errorResponse(
-                message: 'No tenant context provided for this operation.',
+                message: 'Choose a venue first, then try again.',
                 code: Response::HTTP_BAD_REQUEST
             );
         }
 
         if (! $this->permissionService->hasTenantAccess($user, $tenant->id)) {
             return $this->errorResponse(
-                message: 'You do not have administrative or staff access to this facility tenant.',
+                message: "You don't have access to this venue. Ask its owner to add you to the staff.",
                 errors: [
                     'requested_tenant_id' => $tenant->id,
                     // Helps callers spot a stale X-Tenant-ID header quickly.

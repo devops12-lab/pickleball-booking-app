@@ -18,7 +18,7 @@ class SyncResolveConflictRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'resolution' => ['required', 'string', Rule::in(['keep_server', 'apply_local', 'merge', 'dismiss'])],
+            'resolution' => ['required', 'string', Rule::in(['retry', 'keep_server', 'apply_local', 'merge', 'dismiss'])],
             'notes' => ['nullable', 'string', 'max:500'],
             'merged_payload' => ['nullable', 'array'],
         ];

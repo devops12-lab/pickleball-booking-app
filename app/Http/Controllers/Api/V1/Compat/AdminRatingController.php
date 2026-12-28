@@ -59,7 +59,8 @@ class AdminRatingController extends Controller
                     return [
                         'rating' => $rating,
                         'games' => $games,
-                        'provisional' => $games < $rules['provisional_matches'],
+                        'provisional' => RatingRules::status($games, $rules) !== 'ranked',
+                        'status' => RatingRules::status($games, $rules),
                     ];
                 };
                 $chain = GeoLocation::chain($profile->barangay_id);
@@ -207,6 +208,8 @@ class AdminRatingController extends Controller
         $data = $request->validate([
             'initial' => ['required', 'integer', 'between:800,2000'],
             'provisional_matches' => ['required', 'integer', 'between:1,20'],
+            // Optional so an older admin app can still save the other rules.
+            'minimum_matches' => ['sometimes', 'integer', 'between:1,20'],
             'k_provisional' => ['required', 'integer', 'between:8,64'],
             'k_established' => ['required', 'integer', 'between:8,64'],
         ]);
@@ -223,7 +226,8 @@ class AdminRatingController extends Controller
         $after = RatingRules::save($data);
         $labels = [
             'initial' => 'starting rating',
-            'provisional_matches' => 'matches to be ranked',
+            'provisional_matches' => 'matches at the faster K-factor',
+            'minimum_matches' => 'matches to be ranked',
             'k_provisional' => 'K-factor while provisional',
             'k_established' => 'K-factor after',
         ];

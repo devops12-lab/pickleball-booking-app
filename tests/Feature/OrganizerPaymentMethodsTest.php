@@ -15,6 +15,7 @@ use App\Models\VenueProfile;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Storage;
 
 uses(RefreshDatabase::class);
 
@@ -23,9 +24,11 @@ const SECOND_RECEIPT = 'data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdA
 
 /**
  * Organizers keep their own checkout list for the sessions and tournaments
- * they host; the venue's list applies only while they have none.
+ * they host, and take cash only while it is empty.
  */
 beforeEach(function (): void {
+    Storage::fake('local');
+
     $this->venue = Tenant::create([
         'name' => 'Open Court Manila',
         'slug' => 'open-court-manila',
@@ -95,6 +98,7 @@ beforeEach(function (): void {
 function hostedSession(object $test, array $overrides = []): array
 {
     $starts = Carbon::now('Asia/Manila')->addDays(2)->setTime(18, 0);
+    bookCourt($test->organizer, $test->court, $starts, $starts->copy()->addHours(2), ['total_amount' => 0]);
 
     $response = $test->actingAs($test->organizer)
         ->postJson('/api/v1/open-play', [
@@ -212,6 +216,7 @@ function hostedTournament(object $test, array $overrides = []): array
 {
     $starts = Carbon::now('Asia/Manila')->addDays(7)->setTime(8, 0);
     $closes = $starts->copy()->subDay();
+    bookCourt($test->organizer, $test->court, $starts, $starts->copy()->addHours(8), ['total_amount' => 0]);
 
     return $test->actingAs($test->organizer)
         ->postJson('/api/v1/tournaments', [
@@ -266,7 +271,9 @@ test('a player pays a session fee into the organizer channel and the organizer c
     expect($payment->method)->toBe('gcash')
         ->and($payment->status)->toBe('pending')
         ->and($payment->reference_number)->toBe('GCASH-SESSION-1')
-        ->and($payment->receipt_url)->toBe(REGISTRATION_RECEIPT);
+        // The picture is a private file, never part of the row.
+        ->and($payment->receipt_url)->toBeNull()
+        ->and(Storage::disk('local')->exists($payment->receipt_path))->toBeTrue();
 
     $this->actingAs($this->organizer)
         ->postJson("/api/v1/open-play/{$session['id']}/participants/{$participantId}/payment/confirm")
@@ -325,7 +332,8 @@ test('a returning player replaces an unanswered pending payment with the new rec
 
     expect($payments)->toHaveCount(1)
         ->and($payments->first()->reference_number)->toBe('GCASH-SESSION-NEW')
-        ->and($payments->first()->receipt_url)->toBe(SECOND_RECEIPT);
+        // Only the newer picture is kept.
+        ->and(Storage::disk('local')->allFiles('receipts'))->toBe([$payments->first()->receipt_path]);
 });
 
 test('a player pays a tournament entry into the organizer channel and the organizer confirms it', function (): void {
@@ -359,7 +367,8 @@ test('a player pays a tournament entry into the organizer channel and the organi
         ->and($entry->payment_status)->toBe('pending')
         ->and($entry->payment_method)->toBe('gcash')
         ->and($entry->payment_reference)->toBe('GCASH-ENTRY-1')
-        ->and($entry->payment_receipt_url)->toBe(REGISTRATION_RECEIPT)
+        ->and($entry->payment_receipt_url)->toBeNull()
+        ->and(Storage::disk('local')->exists($entry->payment_receipt_path))->toBeTrue()
         ->and($registered->json('data.entries.0.status'))->toBe('pending_payment')
         // Only the organizer sees the screenshot.
         ->and($registered->json('data.entries.0.receipt_url'))->toBeNull();
@@ -367,7 +376,7 @@ test('a player pays a tournament entry into the organizer channel and the organi
     $this->actingAs($this->organizer)
         ->getJson("/api/v1/tournaments/{$tournament['id']}")
         ->assertOk()
-        ->assertJsonPath('data.entries.0.receipt_url', REGISTRATION_RECEIPT)
+        ->assertJsonPath('data.entries.0.receipt_url', "/tournaments/{$tournament['id']}/entries/{$entry->id}/receipt")
         ->assertJsonPath('data.entries.0.payment_reference', 'GCASH-ENTRY-1');
 
     $this->actingAs($this->organizer)
@@ -520,7 +529,7 @@ test('the organizer dashboard lists the receipts still waiting for a decision', 
         ->and($remaining[0]['kind'])->toBe('tournament');
 });
 
-test('without organizer channels the hosted session uses the venue list', function (): void {
+test('without organizer channels the hosted session is cash only and never shows the venue list', function (): void {
     TenantPaymentMethod::create([
         'tenant_id' => $this->venue->id,
         'name' => 'Venue GCash',
@@ -535,6 +544,17 @@ test('without organizer channels the hosted session uses the venue list', functi
 
     $this->getJson("/api/v1/open-play/{$session['id']}")
         ->assertOk()
-        ->assertJsonPath('data.payment_channels.0.name', 'Venue GCash')
-        ->assertJsonPath('data.payment_channels.0.account_number', '09175550000');
+        ->assertJsonPath('data.payment_channels', []);
+    $this->actingAs($this->player)
+        ->postJson("/api/v1/open-play/{$session['id']}/join", [
+            'payment_method' => 'gcash',
+            'reference' => 'GCASH1234',
+            'receipt' => REGISTRATION_RECEIPT,
+        ])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors('payment_method');
+    $this->actingAs($this->player)
+        ->postJson("/api/v1/open-play/{$session['id']}/join", ['payment_method' => 'cash'])
+        ->assertOk()
+        ->assertJsonPath('data.my_registration.fee_status', 'unpaid');
 });

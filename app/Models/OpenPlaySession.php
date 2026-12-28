@@ -7,6 +7,7 @@ use App\Enums\CompetitionStage;
 use App\Enums\RotationStrategy;
 use App\Enums\SessionStatus;
 use App\Models\Traits\BelongsToTenant;
+use App\Models\Traits\HasEventVenue;
 use App\Support\OpenPlay\HasStateMachine;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -17,22 +18,30 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OpenPlaySession extends Model
 {
-    use BelongsToTenant, HasFactory, HasStateMachine;
+    use BelongsToTenant, HasEventVenue, HasFactory, HasStateMachine;
 
     protected $fillable = [
         'tenant_id',
+        'venue_mode',
+        'court_request_status',
+        'court_request_reason',
         'organizer_type',
         'organizer_id',
         'host_id',
         'court_id',
         'title',
         'description',
+        'cover_path',
+        'rules',
+        'cancellation_policy',
         'session_type',
         'skill_level',
         'starts_at',
         'ends_at',
         'registration_deadline',
         'max_participants',
+        'min_participants',
+        'series_id',
         'fee',
         'member_fee',
         'members_only',
@@ -64,6 +73,7 @@ class OpenPlaySession extends Model
         'paused_at',
         'completed_at',
         'dupr_enabled',
+        'is_ranked',
         'skill_level_min',
         'skill_level_max',
         'slug',
@@ -88,6 +98,7 @@ class OpenPlaySession extends Model
             'skill_level_min' => 'decimal:1',
             'skill_level_max' => 'decimal:1',
             'max_participants' => 'integer',
+            'min_participants' => 'integer',
             'queue_version' => 'integer',
             'queue_config' => 'array',
             'settings' => 'array',
@@ -109,6 +120,7 @@ class OpenPlaySession extends Model
             'paused_at' => 'datetime',
             'completed_at' => 'datetime',
             'dupr_enabled' => 'boolean',
+            'is_ranked' => 'boolean',
             'published_at' => 'datetime',
             'version' => 'integer',
         ];
@@ -178,12 +190,19 @@ class OpenPlaySession extends Model
     public function courts(): BelongsToMany
     {
         return $this->belongsToMany(Court::class, 'open_play_session_courts')
+            ->withPivot('open_play_group_id')
             ->withTimestamps();
     }
 
     public function host(): BelongsTo
     {
         return $this->belongsTo(User::class, 'host_id');
+    }
+
+    /** People who help the host run the session. */
+    public function cohosts(): BelongsToMany
+    {
+        return $this->belongsToMany(User::class, 'open_play_cohosts')->withTimestamps();
     }
 
     public function organizerClub(): BelongsTo
@@ -194,6 +213,17 @@ class OpenPlaySession extends Model
     public function participants(): HasMany
     {
         return $this->hasMany(OpenPlayParticipant::class);
+    }
+
+    /** Skill groups; none means one queue for everyone. */
+    public function groups(): HasMany
+    {
+        return $this->hasMany(OpenPlayGroup::class);
+    }
+
+    public function schedules(): HasMany
+    {
+        return $this->hasMany(OpenPlaySchedule::class);
     }
 
     public function teams(): HasMany

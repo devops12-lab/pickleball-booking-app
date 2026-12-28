@@ -2,11 +2,13 @@
 
 namespace App\Http\Controllers\Api\V1\Compat;
 
+use App\Enums\MatchLifecycleStatus;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Court;
 use App\Models\GameMatch;
 use App\Models\MatchEvent;
+use App\Models\OpenPlayMatch;
 use App\Models\OpenPlaySession;
 use App\Models\PlayerProfile;
 use App\Models\Tenant;
@@ -18,6 +20,7 @@ use App\Support\Compat\MatchEngine;
 use App\Support\Compat\MatchView;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\TournamentDraw;
+use App\Support\EventVisibility;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -123,11 +126,29 @@ class MatchController extends Controller
     {
         MatchEngine::settleDue();
 
+        if (! $this->canWatch($match, $this->viewer($request))) {
+            return $this->errorResponse(message: 'Match not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
         return $this->successResponse(data: MatchView::detail($match, $this->viewer($request)));
     }
 
-    public function events(GameMatch $match): JsonResponse
+    /** A private tournament's matches are as private as its page. */
+    private function canWatch(GameMatch $match, ?int $viewerId): bool
     {
+        $tournament = $match->tournament;
+
+        return $tournament === null
+            || EventVisibility::of($tournament) !== 'private'
+            || EventVisibility::isInTournament($tournament, $viewerId);
+    }
+
+    public function events(Request $request, GameMatch $match): JsonResponse
+    {
+        if (! $this->canWatch($match, $this->viewer($request))) {
+            return $this->errorResponse(message: 'Match not found.', code: Response::HTTP_NOT_FOUND);
+        }
+
         return $this->successResponse(data: MatchView::eventViews($match));
     }
 
@@ -348,6 +369,10 @@ class MatchController extends Controller
             return $this->errorResponse('Only the scorer or an organizer can submit the result.', code: Response::HTTP_FORBIDDEN);
         }
 
+        if ($match->status === 'completed' && $match->session_id !== null) {
+            return $this->submitAfterFinalResult($request, $match, (int) $user->id);
+        }
+
         if ($match->status !== 'in_progress') {
             return $this->errorResponse("This match isn't being played.", code: Response::HTTP_CONFLICT);
         }
@@ -374,11 +399,6 @@ class MatchController extends Controller
                 return $this->errorResponse('This result can no longer be saved.', code: Response::HTTP_CONFLICT);
             }
 
-            $fresh = $match->fresh();
-            if ($fresh !== null && $fresh->session_id !== null && $fresh->status === 'completed') {
-                app(MatchLifecycleManager::class)->syncCompletedGameMatch($fresh, (int) $user->id);
-            }
-
             return $this->detailResponse($match, $request);
         }
 
@@ -393,12 +413,46 @@ class MatchController extends Controller
             return $this->errorResponse("The match isn't over yet.", code: Response::HTTP_CONFLICT);
         }
 
-        $fresh = $match->fresh();
-        if ($fresh !== null && $fresh->session_id !== null && $fresh->status === 'completed') {
-            app(MatchLifecycleManager::class)->syncCompletedGameMatch($fresh, (int) $user->id);
+        return $this->detailResponse($match, $request);
+    }
+
+    /**
+     * The host already recorded this open play match. The same score is fine;
+     * a different one is kept for the host to check and never replaces it.
+     */
+    private function submitAfterFinalResult(Request $request, GameMatch $match, int $userId): JsonResponse
+    {
+        $openPlayMatch = OpenPlayMatch::query()->where('match_id', $match->id)->first();
+        $manualWinner = (string) $request->input('winner', '');
+        $score = $request->input('score');
+        $state = MatchEngine::state($match);
+
+        if (in_array($manualWinner, ['0', '1'], true)) {
+            $winnerSide = (int) $manualWinner;
+            $score = is_string($score) ? mb_substr($score, 0, 100) : null;
+        } elseif ($state['winner'] !== null) {
+            $winnerSide = (int) $state['winner'];
+            $score = MatchEngine::scoreText($match);
+        } else {
+            return $this->errorResponse('This match already has a result.', code: Response::HTTP_CONFLICT);
         }
 
-        return $this->detailResponse($match, $request);
+        // The scorer resending what they already submitted needs no review.
+        $isRepeat = (int) $match->winner_side === $winnerSide
+            && ($score === null || trim($score) === '' || trim($score) === $match->score);
+
+        if ($openPlayMatch === null || $isRepeat || $openPlayMatch->status !== MatchLifecycleStatus::Completed) {
+            return $isRepeat
+                ? $this->detailResponse($match, $request)
+                : $this->errorResponse('This match already has a result.', code: Response::HTTP_CONFLICT);
+        }
+
+        app(MatchLifecycleManager::class)->reportConflictingResult($openPlayMatch, $match, $userId, $score, $winnerSide);
+
+        return $this->errorResponse(
+            "The host already recorded {$openPlayMatch->score} for this match. Your score was sent to the host to check.",
+            code: Response::HTTP_CONFLICT,
+        );
     }
 
     public function confirm(Request $request, GameMatch $match): JsonResponse
@@ -529,6 +583,9 @@ class MatchController extends Controller
 
         $match->scorer_id = $scorerId;
         $match->save();
+
+        // The session's own record of this match names the same scorer.
+        OpenPlayMatch::query()->where('match_id', $match->id)->update(['scorer_user_id' => $scorerId]);
 
         return $this->detailResponse($match, $request);
     }

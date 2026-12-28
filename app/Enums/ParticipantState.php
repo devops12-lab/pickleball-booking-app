@@ -4,6 +4,7 @@ namespace App\Enums;
 
 enum ParticipantState: string
 {
+    case Requested = 'requested';
     case Registered = 'registered';
     case Waitlisted = 'waitlisted';
     case CheckedIn = 'checked_in';
@@ -20,6 +21,7 @@ enum ParticipantState: string
     public function label(): string
     {
         return match ($this) {
+            self::Requested => 'Requested',
             self::Registered => 'Registered',
             self::Waitlisted => 'Waitlisted',
             self::CheckedIn => 'Checked In',
@@ -41,6 +43,7 @@ enum ParticipantState: string
     public function allowedTransitions(): array
     {
         return match ($this) {
+            self::Requested => [self::Registered, self::Waitlisted, self::Withdrawn],
             self::Registered => [self::Waitlisted, self::CheckedIn, self::Withdrawn],
             self::Waitlisted => [self::Registered, self::CheckedIn, self::Withdrawn],
             self::CheckedIn => [self::Waiting, self::Registered, self::Withdrawn],
@@ -82,7 +85,7 @@ enum ParticipantState: string
      */
     public function isPresent(): bool
     {
-        return ! in_array($this, [self::Registered, self::Waitlisted, self::Withdrawn, self::CheckedOut], true);
+        return ! in_array($this, [self::Requested, self::Registered, self::Waitlisted, self::Withdrawn, self::CheckedOut], true);
     }
 
     /**
@@ -104,6 +107,7 @@ enum ParticipantState: string
     public function toLegacyStatus(): string
     {
         return match ($this) {
+            self::Requested => 'requested',
             self::Registered, self::Waitlisted => 'registered',
             self::CheckedIn, self::Waiting, self::Reserved, self::Called,
             self::OnCourt, self::Playing, self::Resting, self::Unavailable => 'checked_in',
@@ -121,8 +125,12 @@ enum ParticipantState: string
             return self::Withdrawn;
         }
 
-        if ($status === 'no_show') {
+        if ($status === 'no_show' || $status === 'declined') {
             return self::Withdrawn;
+        }
+
+        if ($status === 'requested') {
+            return self::Requested;
         }
 
         if ($status === 'completed') {

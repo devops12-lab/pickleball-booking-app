@@ -6,10 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Http\Resources\PaymentResource;
 use App\Http\Traits\ApiResponse;
 use App\Models\Payment;
+use App\Services\PaymentListService;
 use App\Services\PaymentVerificationService;
 use App\Services\TenantContextService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\Response;
 
 class PaymentController extends Controller
@@ -22,24 +24,29 @@ class PaymentController extends Controller
     ) {}
 
     /**
-     * List all facility payments.
+     * List all facility payments: server-side search, filters, sorting and
+     * pagination. Totals always cover the filtered set, not just the page.
      */
     public function index(Request $request): JsonResponse
     {
         $tenantId = $this->tenantContext->getTenantId();
 
-        $payments = Payment::with('user:id,name,email')
-            ->where('tenant_id', $tenantId)
-            ->when($request->status, fn ($q, $s) => $q->where('status', $s))
-            ->latest()
-            ->paginate($request->integer('per_page', 20));
+        $query = Payment::query()
+            ->where('tenant_id', $tenantId);
+
+        try {
+            ['paginator' => $payments, 'summary' => $summary] = PaymentListService::paginate($request, $query);
+        } catch (ValidationException $e) {
+            return $this->errorResponse(
+                message: 'The given data was invalid.',
+                errors: $e->errors(),
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
 
         return $this->successResponse(
             data: PaymentResource::collection($payments),
-            meta: [
-                'current_page' => $payments->currentPage(),
-                'total' => $payments->total(),
-            ]
+            meta: PaymentListService::meta($payments) + ['summary' => $summary],
         );
     }
 
@@ -50,6 +57,10 @@ class PaymentController extends Controller
     {
         if ($payment->tenant_id !== $this->tenantContext->getTenantId()) {
             return $this->errorResponse('Unauthorized payment access.', code: Response::HTTP_FORBIDDEN);
+        }
+
+        if (($refusal = $this->verificationService->refusal($payment)) !== null) {
+            return $this->errorResponse($refusal, code: Response::HTTP_CONFLICT);
         }
 
         $validated = $request->validate([

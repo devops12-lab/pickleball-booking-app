@@ -4,6 +4,7 @@ namespace App\Http\Middleware;
 
 use App\Http\Traits\ApiResponse;
 use App\Services\TenantContextService;
+use App\Support\PlainErrorMessage;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -29,7 +30,7 @@ class EnsureRole
             }
 
             return $this->errorResponse(
-                message: 'Unauthenticated.',
+                message: PlainErrorMessage::SIGN_IN,
                 code: Response::HTTP_UNAUTHORIZED
             );
         }
@@ -51,10 +52,8 @@ class EnsureRole
                     ->withErrors(['email' => 'Please sign in with a System Operations Administrator (sysadmin) account.']);
             }
 
-            $roleList = implode(', ', $roles);
-
             return $this->errorResponse(
-                message: "Unauthorized: You do not possess the required role [{$roleList}] for this API endpoint.",
+                message: "Your account doesn't have access to this area.",
                 code: Response::HTTP_FORBIDDEN
             );
         }

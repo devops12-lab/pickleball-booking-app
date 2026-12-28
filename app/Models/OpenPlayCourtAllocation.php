@@ -16,6 +16,8 @@ class OpenPlayCourtAllocation extends Model
         'open_play_session_id',
         'court_id',
         'status',
+        'hold_status',
+        'hold_reason',
         'current_match_id',
         'scoring_mode',
         'scorer_user_id',
@@ -30,6 +32,7 @@ class OpenPlayCourtAllocation extends Model
     {
         return [
             'status' => CourtAllocationStatus::class,
+            'hold_status' => CourtAllocationStatus::class,
             'reserved_at' => 'datetime',
             'assigned_at' => 'datetime',
             'released_at' => 'datetime',

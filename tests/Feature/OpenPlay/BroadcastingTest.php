@@ -100,6 +100,6 @@ test('SessionStateChanged broadcasts on correct channel', function (): void {
 
     $channels = $event->broadcastOn();
     expect($channels)->toHaveCount(1)
-        ->and($channels[0]->name)->toBe('open-play.42');
+        ->and($channels[0]->name)->toBe('private-open-play.42');
     expect($event->broadcastAs())->toBe('session.state_changed');
 });

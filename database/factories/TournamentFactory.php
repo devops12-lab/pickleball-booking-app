@@ -34,8 +34,8 @@ class TournamentFactory extends Factory
             'starts_at' => $startsAt,
             'ends_at' => (clone $startsAt)->modify('+2 days'),
             'registration_deadline' => (clone $startsAt)->modify('-3 days'),
-            'entry_fee' => fake()->optional()->randomFloat(2, 100, 1000),
-            'max_teams' => fake()->optional()->numberBetween(8, 64),
+            'entry_fee' => fake()->optional(default: 0)->randomFloat(2, 100, 1000),
+            'max_teams' => fake()->numberBetween(8, 64),
             'status' => 'upcoming',
         ];
     }

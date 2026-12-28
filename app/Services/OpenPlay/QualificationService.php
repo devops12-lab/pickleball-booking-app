@@ -5,12 +5,16 @@ namespace App\Services\OpenPlay;
 use App\Enums\CompetitionStage;
 use App\Enums\MatchLifecycleStatus;
 use App\Enums\ParticipantState;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayQualificationSnapshot;
 use App\Models\OpenPlaySession;
 use App\Support\Compat\QueueView;
+use App\Support\OpenPlay\GroupPlayoffs;
 use App\Support\OpenPlay\RetriesTransactions;
+use App\Support\OpenPlay\StandingsTally;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use RuntimeException;
 
@@ -35,25 +39,28 @@ class QualificationService
     public function __construct(
         private readonly AutomationLogger $automationLogger,
         private readonly MatchmakingEngine $matchmakingEngine,
+        private readonly GroupStandings $groupStandings,
     ) {}
 
     /**
-     * Build a live qualifying-stage status summary for the session.
+     * Build a live qualifying-stage status summary for the session, or for one skill group.
      *
      * @return array<string, mixed>
      */
-    public function qualifyingStatus(OpenPlaySession $session): array
+    public function qualifyingStatus(OpenPlaySession $session, ?OpenPlayGroup $group = null): array
     {
-        $playoffConfig = is_array($session->playoff_config) ? $session->playoff_config : [];
-        $playoffsEnabled = (bool) ($playoffConfig['enabled'] ?? false);
-        $targetGames = $session->max_qualifying_games ?? $session->min_qualifying_games;
+        $playoffConfig = GroupPlayoffs::config($session, $group);
+        $playoffsEnabled = (bool) ($playoffConfig['enabled'] ?? false)
+            && ($group !== null || GroupPlayoffs::canRunSessionWide($session));
+        $targetGames = $group?->games_per_player ?? $session->max_qualifying_games ?? $session->min_qualifying_games;
 
         $activeParticipants = $session->participants()
             ->whereNotIn('participant_state', [
                 ParticipantState::Withdrawn->value,
                 ParticipantState::CheckedOut->value,
             ])
-            ->where('status', '!=', 'cancelled')
+            ->whereNotIn('status', OpenPlayParticipant::NOT_IN)
+            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
             ->get();
 
         $qualifyMode = $this->resolveQualifyMode($playoffConfig);
@@ -63,6 +70,7 @@ class QualificationService
             ->where(function ($q): void {
                 $q->where('stage', 'qualifying')->orWhereNull('stage');
             })
+            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
             ->get();
 
         $completedCount = $qualifyingMatches->filter(
@@ -81,15 +89,18 @@ class QualificationService
             ? $activeParticipants->filter(fn (OpenPlayParticipant $p): bool => (int) $p->games_played >= $targetGames)->count()
             : 0;
 
-        $isQualifyingComplete = $targetGames !== null
+        $isScheduleDone = $group !== null && $activeCount === 0 && $completedCount > 0
+            && app(RoundSchedules::class)->isPlayedOut($session, $group);
+
+        $isQualifyingComplete = $isScheduleDone || ($targetGames !== null
             && $activeParticipants->isNotEmpty()
             && $activeCount === 0
-            && $playersAtTarget >= $activeParticipants->count();
+            && $playersAtTarget >= $activeParticipants->count());
 
-        $latestSnapshot = $session->qualificationSnapshots()->latest('id')->first();
+        $latestSnapshot = $this->latestSnapshot($session, $group);
 
         return [
-            'competition_stage' => $session->competitionStage()->value,
+            'competition_stage' => ($group ?? $session)->competitionStage()->value,
             'playoffs_enabled' => $playoffsEnabled,
             'qualify_mode' => $qualifyMode,
             'qualify_count' => $qualifyCount,
@@ -113,22 +124,65 @@ class QualificationService
         ];
     }
 
+    public function latestSnapshot(OpenPlaySession $session, ?OpenPlayGroup $group = null): ?OpenPlayQualificationSnapshot
+    {
+        return $session->qualificationSnapshots()->where('open_play_group_id', $group?->id)->latest('id')->first();
+    }
+
+    /**
+     * A group's players who can go to its playoffs, best first. Fixed partners rank
+     * as a team, so both come one after the other.
+     *
+     * @return Collection<int, array<string, mixed>>
+     */
+    private function groupRows(OpenPlaySession $session, OpenPlayGroup $group): Collection
+    {
+        $session->loadMissing('participants.user.playerProfile');
+        $people = $session->participants->keyBy('id');
+        $rows = GroupPlayoffs::hasFixedTeams($session)
+            ? $this->groupStandings->teams($session, $group)
+            : $this->groupStandings->players($session, $group);
+
+        return collect($rows)
+            ->filter(fn (array $row): bool => $row['can_qualify'])
+            ->flatMap(fn (array $row): array => array_map(fn (int $id): array => [
+                'participant_id' => $id,
+                'user_id' => (int) $people->get($id)?->user_id,
+                'player' => QueueView::player($people->get($id)),
+                'skill_rating' => (float) ($people->get($id)?->skill_rating ?? 3.0),
+                ...Arr::only($row, ['games', 'wins', 'losses', 'win_pct', 'points_for', 'points_against', 'point_diff']),
+            ], $row['ids']))
+            ->values()
+            ->map(fn (array $row, int $index): array => [...$row, 'rank' => $index + 1, 'qualified' => false]);
+    }
+
     /**
      * Compute full qualifying standings with configurable tiebreakers.
      *
      * @return Collection<int, array<string, mixed>>
      */
-    public function standings(OpenPlaySession $session): Collection
+    public function standings(OpenPlaySession $session, ?OpenPlayGroup $group = null): Collection
     {
+        if ($group !== null) {
+            $rows = $this->groupRows($session, $group);
+            $count = $this->resolveQualifyCount($session, GroupPlayoffs::config($session, $group), $rows->count());
+
+            return $rows->map(fn (array $row): array => [...$row, 'qualified' => $row['rank'] <= $count]);
+        }
+
         $session->loadMissing('participants.user.playerProfile');
 
         $playoffConfig = is_array($session->playoff_config) ? $session->playoff_config : [];
-        $tiebreakers = $this->resolveTiebreakers($playoffConfig);
+        $tiebreakers = self::resolveTiebreakers($playoffConfig);
 
-        $tallies = $this->tallyQualifyingMatches($session);
+        $tallies = StandingsTally::qualifying($session);
 
         $rows = $session->participants
-            ->filter(fn (OpenPlayParticipant $p): bool => $p->status !== 'cancelled' && $p->participant_state !== ParticipantState::Withdrawn)
+            ->filter(fn (OpenPlayParticipant $p): bool => ! in_array($p->status, OpenPlayParticipant::NOT_IN, true) && $p->participant_state !== ParticipantState::Withdrawn)
+            // Once play starts, someone who hasn't arrived or is on the waitlist can't qualify.
+            ->reject(fn (OpenPlayParticipant $p): bool => $session->status->isActive()
+                && (int) $p->games_played === 0
+                && in_array($p->participant_state, [ParticipantState::Registered, ParticipantState::Waitlisted], true))
             ->map(function (OpenPlayParticipant $participant) use ($tallies): array {
                 $id = (int) $participant->id;
                 $stats = $tallies[$id] ?? [
@@ -140,7 +194,7 @@ class QualificationService
 
                 $wins = $stats['wins'];
                 $losses = $stats['losses'];
-                $games = max((int) $participant->games_played, $wins + $losses);
+                $games = $wins + $losses > 0 ? $wins + $losses : (int) $participant->games_played;
                 $pointsFor = $stats['points_for'];
                 $pointsAgainst = $stats['points_against'];
                 $pointDiff = $pointsFor - $pointsAgainst;
@@ -197,9 +251,13 @@ class QualificationService
         ?int $actorId = null,
         ?int $overrideQualifyCount = null,
         bool $force = false,
+        ?OpenPlayGroup $group = null,
     ): OpenPlayQualificationSnapshot {
-        return $this->transaction(function () use ($session, $actorId, $overrideQualifyCount, $force): OpenPlayQualificationSnapshot {
+        return $this->transaction(function () use ($session, $actorId, $overrideQualifyCount, $force, $group): OpenPlayQualificationSnapshot {
             $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+            $group = $group === null ? null : OpenPlayGroup::query()->with('courts')->lockForUpdate()->findOrFail($group->id);
+            $this->checkScope($locked, $group);
+            $members = $group === null ? [] : $group->participants()->pluck('id')->map(fn ($id): int => (int) $id)->all();
 
             $activeQualifying = $locked->matches()
                 ->where(function ($q): void {
@@ -211,31 +269,37 @@ class QualificationService
                     MatchLifecycleStatus::Voided->value,
                     MatchLifecycleStatus::Proposed->value,
                 ])
+                ->get()
+                // A mixed match still holds players this group needs.
+                ->filter(fn (OpenPlayMatch $match): bool => $group === null
+                    || (int) $match->open_play_group_id === (int) $group->id
+                    || array_intersect($match->allPlayerIds(), $members) !== [])
                 ->count();
 
             if ($activeQualifying > 0 && ! $force) {
                 throw new RuntimeException(
-                    "Cannot freeze qualifying standings while {$activeQualifying} qualifying match(es) are still active."
+                    "Finish the qualifying matches still being played ({$activeQualifying}) before you lock the standings."
                 );
             }
 
             // Dismiss any pending Semi-Auto proposals so reserved players are released.
             $proposals = $locked->matches()
                 ->where('status', MatchLifecycleStatus::Proposed->value)
+                ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
                 ->get();
 
             foreach ($proposals as $proposal) {
                 $this->matchmakingEngine->dismissProposal($proposal);
             }
 
-            $playoffConfig = is_array($locked->playoff_config) ? $locked->playoff_config : [];
-            $tiebreakers = $this->resolveTiebreakers($playoffConfig);
+            $playoffConfig = GroupPlayoffs::config($locked, $group);
+            $tiebreakers = $group === null ? self::resolveTiebreakers($playoffConfig) : GroupPlayoffs::tiebreakers($group);
             $pairingStrategy = (string) ($playoffConfig['pairing_strategy'] ?? 'balanced_seed');
 
-            $standings = $this->standings($locked);
+            $standings = $this->standings($locked, $group);
 
             if ($standings->count() < 2) {
-                throw new RuntimeException('At least 2 eligible participants are required to freeze standings.');
+                throw new RuntimeException('You need at least 2 players with enough games before you can lock the standings.');
             }
 
             $requestedQualify = $overrideQualifyCount ?? $this->resolveQualifyCount($locked, $playoffConfig, $standings->count());
@@ -260,6 +324,7 @@ class QualificationService
 
             $snapshot = OpenPlayQualificationSnapshot::query()->create([
                 'open_play_session_id' => $locked->id,
+                'open_play_group_id' => $group?->id,
                 'frozen_by' => $actorId,
                 'tiebreaker_policy' => $tiebreakers,
                 'standings_snapshot' => $standingsArray,
@@ -269,9 +334,11 @@ class QualificationService
                 'frozen_at' => now(),
             ]);
 
-            if (in_array($locked->competitionStage(), [CompetitionStage::Qualifying, CompetitionStage::QualifyingPaused], true)) {
-                $locked->competition_stage = CompetitionStage::PlayoffPending->value;
-                $locked->save();
+            $scope = $group ?? $locked;
+
+            if (in_array($scope->competitionStage(), [CompetitionStage::Qualifying, CompetitionStage::QualifyingPaused], true)) {
+                $scope->competition_stage = CompetitionStage::PlayoffPending->value;
+                $scope->save();
             }
 
             $this->automationLogger->record(
@@ -280,6 +347,7 @@ class QualificationService
                 $actorId,
                 [
                     'snapshot_id' => $snapshot->id,
+                    'group' => $group?->name,
                     'qualify_count' => $qualifyCount,
                     'qualified_ids' => $qualifiedIds,
                     'tiebreakers' => $tiebreakers,
@@ -290,62 +358,26 @@ class QualificationService
         });
     }
 
-    /**
-     * Tally wins, losses, points_for, and points_against across completed qualifying matches.
-     *
-     * @return array<int, array{wins: int, losses: int, points_for: int, points_against: int}>
-     */
-    private function tallyQualifyingMatches(OpenPlaySession $session): array
+    /** @throws RuntimeException When this bracket would compare groups the host keeps apart, or isn't set up. */
+    public function checkScope(OpenPlaySession $session, ?OpenPlayGroup $group): void
     {
-        $tallies = [];
-
-        $matches = $session->matches()
-            ->where(function ($q): void {
-                $q->where('stage', 'qualifying')->orWhereNull('stage');
-            })
-            ->where('status', MatchLifecycleStatus::Completed->value)
-            ->get(['team_a', 'team_b', 'score', 'winner_side']);
-
-        foreach ($matches as $match) {
-            $teamA = array_map('intval', $match->team_a ?? []);
-            $teamB = array_map('intval', $match->team_b ?? []);
-
-            $aPoints = 0;
-            $bPoints = 0;
-            if (! empty($match->score)) {
-                preg_match_all('/(\d+)\s*[-:]\s*(\d+)/', (string) $match->score, $games, PREG_SET_ORDER);
-                foreach ($games as $game) {
-                    $aPoints += (int) $game[1];
-                    $bPoints += (int) $game[2];
-                }
+        if ($group === null) {
+            if (! GroupPlayoffs::canRunSessionWide($session)) {
+                throw new RuntimeException('This session has skill groups, so each group has its own playoffs. Choose a group first.');
             }
 
-            $winnerSide = $match->winner_side;
-
-            foreach ($teamA as $id) {
-                $tallies[$id] ??= ['wins' => 0, 'losses' => 0, 'points_for' => 0, 'points_against' => 0];
-                $tallies[$id]['points_for'] += $aPoints;
-                $tallies[$id]['points_against'] += $bPoints;
-                if ($winnerSide === 0) {
-                    $tallies[$id]['wins']++;
-                } elseif ($winnerSide === 1) {
-                    $tallies[$id]['losses']++;
-                }
-            }
-
-            foreach ($teamB as $id) {
-                $tallies[$id] ??= ['wins' => 0, 'losses' => 0, 'points_for' => 0, 'points_against' => 0];
-                $tallies[$id]['points_for'] += $bPoints;
-                $tallies[$id]['points_against'] += $aPoints;
-                if ($winnerSide === 1) {
-                    $tallies[$id]['wins']++;
-                } elseif ($winnerSide === 0) {
-                    $tallies[$id]['losses']++;
-                }
-            }
+            return;
         }
 
-        return $tallies;
+        $config = GroupPlayoffs::config($session, $group);
+
+        if (empty($config['enabled'])) {
+            throw new RuntimeException("Turn on playoffs for {$group->name} in the group settings first.");
+        }
+
+        if (isset(($problems = GroupPlayoffs::problems($session, $config, null))['pairing_strategy'])) {
+            throw new RuntimeException($problems['pairing_strategy'].' You can set it in the group settings.');
+        }
     }
 
     /**
@@ -389,7 +421,7 @@ class QualificationService
      * @param  array<string, mixed>  $playoffConfig
      * @return list<string>
      */
-    private function resolveTiebreakers(array $playoffConfig): array
+    public static function resolveTiebreakers(array $playoffConfig): array
     {
         $allowed = ['wins', 'win_pct', 'point_diff', 'points_for'];
         $configured = $playoffConfig['tiebreakers'] ?? self::DEFAULT_TIEBREAKERS;

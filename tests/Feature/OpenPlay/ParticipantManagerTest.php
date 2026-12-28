@@ -57,7 +57,7 @@ test('register rejects duplicate registration', function (): void {
 
     $manager->register($session, $user);
     $manager->register($session, $user);
-})->throws(RuntimeException::class, 'User is already registered for this session.');
+})->throws(RuntimeException::class, 'This player is already registered for this session.');
 
 test('register rejects when session is not accepting registrations', function (): void {
     $session = OpenPlaySession::factory()->inProgress()->create();
@@ -65,7 +65,7 @@ test('register rejects when session is not accepting registrations', function ()
     $manager = makeParticipantManager();
 
     $manager->register($session, $user);
-})->throws(RuntimeException::class, 'Session is not accepting registrations.');
+})->throws(RuntimeException::class, "Registration isn't open for this session.");
 
 test('check-in transitions participant to checked-in state', function (): void {
     $session = OpenPlaySession::factory()->create(['status' => 'check_in_open']);

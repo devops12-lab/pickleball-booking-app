@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\OpenPlaySession;
 use App\Models\Tournament;
+use App\Support\EventPlace;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 
@@ -30,7 +31,7 @@ class PublicBracketShareController extends Controller
         $base = (string) config('brackets.public_url', 'http://localhost:5174');
         $targetUrl = "{$base}/tournaments/{$tournament->slug}/bracket".($token !== '' ? "?token={$token}" : '');
         $title = "{$tournament->name} — Live Bracket | CourtFlex";
-        $venueName = $tournament->tenant?->name ?? 'CourtFlex Venue';
+        $venueName = EventPlace::name($tournament);
         $date = $tournament->starts_at?->format('M j, Y') ?? '';
         $description = trim("Follow live tournament brackets, scores, and standings at {$venueName}".($date !== '' ? " ({$date})" : '').'.');
         $image = $tournament->banner_image ?: "{$base}/icons/icon-512.png";
@@ -54,7 +55,7 @@ class PublicBracketShareController extends Controller
         $base = (string) config('brackets.public_url', 'http://localhost:5174');
         $targetUrl = "{$base}/open-play/{$slug}/matches".($token !== '' ? "?token={$token}" : '');
         $title = "{$session->title} — Live Open Play Matches | CourtFlex";
-        $venueName = $session->tenant?->name ?? 'CourtFlex Venue';
+        $venueName = EventPlace::name($session);
         $date = $session->starts_at?->format('M j, Y') ?? '';
         $description = trim("Live court assignments, match scores, and rotation queue at {$venueName}".($date !== '' ? " ({$date})" : '').'.');
         $image = "{$base}/icons/icon-512.png";

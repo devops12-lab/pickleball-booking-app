@@ -3,6 +3,7 @@
 namespace App\Services\OpenPlay;
 
 use App\Enums\ParticipantState;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
 use App\Models\OpenPlaySession;
@@ -102,11 +103,14 @@ class QueueManager
     public function moveUp(OpenPlaySession $session, OpenPlayParticipant $participant): void
     {
         if ($participant->participant_state !== ParticipantState::Waiting) {
-            throw new \RuntimeException('Only waiting participants can be moved up in the queue.');
+            throw new \RuntimeException('Only players waiting in the queue can be moved up.');
         }
 
         DB::transaction(function () use ($session, $participant): void {
-            $ranked = $this->rankQueue($session)->values();
+            $group = $participant->open_play_group_id === null
+                ? null
+                : OpenPlayGroup::query()->find($participant->open_play_group_id);
+            $ranked = $this->rankQueue($session, $group)->values();
             $index = $ranked->search(fn (OpenPlayParticipant $p): bool => (int) $p->id === (int) $participant->id);
 
             if ($index === false || $index === 0) {
@@ -200,17 +204,28 @@ class QueueManager
      * play first, and among them the best record plays first, so the leaders
      * meet each other in the next round.
      *
+     * A session with skill groups has one line per group. Without a group given,
+     * the lines come one after the other, and players in no group are left out.
+     *
      * @return Collection<int, OpenPlayParticipant>
      */
-    public function rankQueue(OpenPlaySession $session): Collection
+    public function rankQueue(OpenPlaySession $session, ?OpenPlayGroup $group = null): Collection
     {
+        if ($group === null) {
+            $groups = $session->groups()->orderBy('sort_order')->orderBy('id')->get();
+
+            if ($groups->isNotEmpty()) {
+                return $groups->flatMap(fn (OpenPlayGroup $one): Collection => $this->rankQueue($session, $one))->values();
+            }
+        }
+
         $this->syncLegacyStates($session);
 
-        $now = Carbon::now();
-        $maxQualGames = $session->max_qualifying_games;
+        $maxQualGames = $group?->games_per_player ?? $session->max_qualifying_games;
         $maxConsecutive = $session->max_consecutive_games;
 
         $ranked = $session->participants()
+            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
             ->where('participant_state', ParticipantState::Waiting->value)
             ->orderByDesc('fairness_score')
             ->orderBy('queue_since')
@@ -311,8 +326,11 @@ class QueueManager
     {
         $ranked = $this->rankQueue($session);
 
-        foreach ($ranked as $index => $participant) {
-            $position = $index + 1;
+        $places = [];
+
+        foreach ($ranked as $participant) {
+            $line = (int) $participant->open_play_group_id;
+            $position = $places[$line] = ($places[$line] ?? 0) + 1;
 
             if ((int) $participant->queue_position !== $position) {
                 $participant->queue_position = $position;

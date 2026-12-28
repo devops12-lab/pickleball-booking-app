@@ -22,11 +22,23 @@ class PlatformView
         'trial_days' => 14,
         'booking_hold_minutes' => 2,
         'max_player_clubs' => 3,
+        'location_change_cooldown_days' => 30,
         'venue_signups_open' => true,
         'support_email' => 'support@courtflex.test',
         'support_phone' => '0917 555 0100',
         'support_facebook_url' => '',
     ];
+
+    /**
+     * How often a player may move their ranking home barangay. 0 disables the
+     * cooldown; the leaderboards always recompute from the live location.
+     */
+    public static function locationChangeCooldownDays(): int
+    {
+        $days = (int) PlatformSetting::get('location_change_cooldown_days', self::DEFAULTS['location_change_cooldown_days']);
+
+        return max(0, min(365, $days));
+    }
 
     /**
      * How long a GCash/Maya booking holds its court while the receipt is sent.
@@ -52,7 +64,7 @@ class PlatformView
     }
 
     /**
-     * @return array{trial_days: int, trial_max_courts: int, booking_hold_minutes: int, max_player_clubs: int, venue_signups_open: bool, support_email: string, support_phone: string, support_facebook_url: string}
+     * @return array{trial_days: int, trial_max_courts: int, booking_hold_minutes: int, max_player_clubs: int, location_change_cooldown_days: int, venue_signups_open: bool, support_email: string, support_phone: string, support_facebook_url: string}
      */
     public static function settings(): array
     {
@@ -61,6 +73,7 @@ class PlatformView
             'trial_max_courts' => self::trialCourtLimit(),
             'booking_hold_minutes' => self::bookingHoldMinutes(),
             'max_player_clubs' => max(1, (int) PlatformSetting::get('max_player_clubs', self::DEFAULTS['max_player_clubs'])),
+            'location_change_cooldown_days' => self::locationChangeCooldownDays(),
             'venue_signups_open' => (bool) PlatformSetting::get('venue_signups_open', self::DEFAULTS['venue_signups_open']),
             'support_email' => (string) PlatformSetting::get('support_email', self::DEFAULTS['support_email']),
             'support_phone' => (string) PlatformSetting::get('support_phone', self::DEFAULTS['support_phone']),

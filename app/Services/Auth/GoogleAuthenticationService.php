@@ -205,7 +205,7 @@ class GoogleAuthenticationService
 
         // CRITICAL: Reject Admin and System Admin completely
         if (in_array($normalizedRole, ['admin', 'sysadmin'], true)) {
-            throw new AuthorizationException('Admin and System Admin accounts are strictly forbidden from authenticating or registering via Google OAuth.');
+            throw new AuthorizationException("Admin accounts can't sign in with Google. Use your email and password.");
         }
 
         $googleUser = $this->verifyIdToken($idToken);
@@ -256,7 +256,7 @@ class GoogleAuthenticationService
 
             'staff' => throw new AuthorizationException('Unregistered Google accounts cannot access the Staff portal. You must first be invited by a facility owner.'),
 
-            'organizer' => throw new AuthorizationException('Unregistered Google accounts cannot access the Organizer portal. You must be assigned to an active club or tournament first.'),
+            'organizer' => throw new AuthorizationException("This Google account isn't registered as an organizer yet. Sign up as an organizer first."),
 
             default => throw new AuthorizationException("Invalid role portal [{$role}]."),
         };

@@ -13,6 +13,8 @@ class PlayerRanking extends Model
     protected $fillable = [
         'user_id',
         'category',
+        'scope',
+        'area_id',
         'rank',
         'points',
         'recorded_date',

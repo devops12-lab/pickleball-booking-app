@@ -30,15 +30,18 @@ class RankingController extends Controller
         if (! in_array($scope, CompetitionView::SCOPES, true)) {
             return $this->errorResponse(
                 message: 'The given data was invalid.',
-                errors: ['scope' => ['Choose barangay, city, province or country.']],
+                errors: ['scope' => ['Choose barangay, city, province, country or global.']],
                 code: Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
 
+        // The global board has no area: one list, everywhere CourtFlex plays.
         if ($scope === 'global') {
-            return $this->errorResponse(
-                message: "Global rankings aren't open yet. They start once CourtFlex covers more countries.",
-                code: Response::HTTP_CONFLICT,
+            $viewer = $request->user() ?? Auth::guard('web')->user();
+            $viewerId = $viewer === null ? null : (int) $viewer->id;
+
+            return $this->successResponse(
+                data: CompetitionView::leaderboard($type, 'global', 'global', $viewerId),
             );
         }
 

@@ -26,7 +26,7 @@ test('unauthenticated request returns standardized 401 json structure', function
     $response->assertStatus(401)
         ->assertJson([
             'success' => false,
-            'message' => 'Unauthenticated.',
+            'message' => 'Sign in to continue.',
         ]);
 });
 

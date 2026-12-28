@@ -2,6 +2,7 @@
 
 namespace App\Support\Compat;
 
+use App\Enums\SessionStatus;
 use App\Enums\TenantPaymentMethodType;
 use App\Models\Booking;
 use App\Models\BookingReceipt;
@@ -10,6 +11,7 @@ use App\Models\Court;
 use App\Models\GeoLocation;
 use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayMatch;
+use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\OrganizerPaymentMethod;
 use App\Models\Payment;
@@ -18,10 +20,23 @@ use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
 use App\Models\TenantPaymentMethod;
 use App\Models\TenantSubscription;
+use App\Models\TenantUser;
 use App\Models\User;
 use App\Models\VenueProfile;
 use App\Services\FileUploadService;
+use App\Services\OpenPlay\DuprService;
+use App\Support\EventMoneyAccess;
+use App\Support\EventPlace;
+use App\Support\EventVisibility;
+use App\Support\OpenPlay\GameRules;
+use App\Support\OpenPlay\GroupView;
+use App\Support\OpenPlay\JoinRules;
+use App\Support\OpenPlay\RegistrationView;
+use App\Support\OpenPlay\SessionPaymentsView;
+use App\Support\OpenPlay\StartChecks;
+use App\Support\PublicPlayer;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -147,6 +162,55 @@ class Contract
         return $home;
     }
 
+    /**
+     * Public venue location derived from the venue profile and its geo chain —
+     * nothing is copied into the session, and venue contacts stay private.
+     *
+     * @return array{address: ?string, barangay: ?string, province: ?string, country: ?string, latitude: ?float, longitude: ?float, map_url: ?string}
+     */
+    public static function venueLocation(?VenueProfile $profile): array
+    {
+        $empty = [
+            'address' => null,
+            'barangay' => null,
+            'province' => null,
+            'country' => null,
+            'latitude' => null,
+            'longitude' => null,
+            'map_url' => null,
+        ];
+
+        if ($profile === null) {
+            return $empty;
+        }
+
+        $latitude = $profile->latitude !== null ? (float) $profile->latitude : null;
+        $longitude = $profile->longitude !== null ? (float) $profile->longitude : null;
+        $chain = GeoLocation::chain($profile->barangay_id);
+
+        $address = filled($profile->address) ? (string) $profile->address : null;
+        $barangay = $chain !== null ? (string) $chain['barangay']->name : null;
+        $province = filled($profile->province)
+            ? (string) $profile->province
+            : ($chain !== null ? (string) $chain['province']->name : null);
+        $country = $chain !== null ? (string) $chain['country']->name : null;
+
+        // Coordinates win; otherwise a readable address still opens Google Maps.
+        $query = $latitude !== null && $longitude !== null
+            ? $latitude.','.$longitude
+            : implode(', ', array_filter([$address, $barangay, $profile->city, $province], fn ($part) => filled($part)));
+
+        return [
+            'address' => $address,
+            'barangay' => $barangay,
+            'province' => $province,
+            'country' => $country,
+            'latitude' => $latitude,
+            'longitude' => $longitude,
+            'map_url' => $query !== '' ? 'https://www.google.com/maps/search/?api=1&query='.rawurlencode($query) : null,
+        ];
+    }
+
     public static function person(?User $user): ?array
     {
         if (! $user) {
@@ -173,11 +237,34 @@ class Contract
      */
     public static function avatarStyle(?User $user): ?string
     {
-        if ($user === null || $user->isAdmin() || $user->isSysadmin()) {
+        if ($user === null || ! $user->exists || ($user->isActive() && isset(self::platformStaff()[(int) $user->id]))) {
             return null;
         }
 
         return self::normalizeGender($user->gender);
+    }
+
+    /**
+     * Everyone who works for the platform, looked up once per request so a long
+     * list of people doesn't ask about each one. For display only: permission
+     * checks always ask the user's own roles.
+     *
+     * @return array<int, int>
+     */
+    private static function platformStaff(): array
+    {
+        $attributes = request()->attributes;
+
+        // Queue workers keep one request for their whole life, so they always look again.
+        if (request()->route() === null || ! $attributes->has('platform_staff')) {
+            $attributes->set('platform_staff', TenantUser::query()
+                ->where('status', 'active')
+                ->whereHas('role', fn ($role) => $role->whereIn('name', ['admin', 'sysadmin']))
+                ->pluck('user_id', 'user_id')
+                ->all());
+        }
+
+        return $attributes->get('platform_staff');
     }
 
     /**
@@ -515,23 +602,30 @@ class Contract
 
     /**
      * The channels players see when they join a session or register for a
-     * tournament: the host's own list, or the venue's while the host has none.
+     * tournament. The fee belongs to whoever runs the event, so a community or
+     * personal host only ever shows their own list (cash only while it is
+     * empty), and a venue's own event only shows the venue's.
      *
      * @return list<array<string, mixed>>
      */
-    public static function hostPaymentChannels(?int $hostId, ?Tenant $tenant): array
+    public static function hostPaymentChannels(?string $hostType, ?int $hostId, ?Tenant $tenant): array
     {
-        $own = $hostId === null
-            ? collect()
-            : OrganizerPaymentMethod::query()
-                ->where('user_id', $hostId)
-                ->where('is_active', true)
-                ->orderBy('sort_order')
-                ->orderBy('id')
-                ->get();
+        if (in_array($hostType, ['community', 'personal'], true)) {
+            return $hostId === null
+                ? []
+                : OrganizerPaymentMethod::query()
+                    ->where('user_id', $hostId)
+                    ->where('is_active', true)
+                    ->orderBy('sort_order')
+                    ->orderBy('id')
+                    ->get()
+                    ->map(fn (OrganizerPaymentMethod $method) => self::organizerPaymentMethod($method))
+                    ->values()
+                    ->all();
+        }
 
-        if ($own->isNotEmpty() || $tenant === null) {
-            return $own->map(fn (OrganizerPaymentMethod $method) => self::organizerPaymentMethod($method))->values()->all();
+        if ($tenant === null) {
+            return [];
         }
 
         return $tenant->paymentMethods()->where('is_active', true)
@@ -541,6 +635,24 @@ class Contract
             ->map(fn (TenantPaymentMethod $method) => self::tenantPaymentMethod($method))
             ->values()
             ->all();
+    }
+
+    /**
+     * How the host takes payment. Visitors read the names, but account numbers
+     * and QR codes are for people who are signed in and may pay.
+     *
+     * @param  list<array<string, mixed>>  $channels
+     * @return list<array<string, mixed>>
+     */
+    public static function channelsFor(?int $viewerId, array $channels): array
+    {
+        return $viewerId !== null ? $channels : array_map(fn (array $channel): array => [
+            ...$channel,
+            'account_name' => null,
+            'account_number' => null,
+            'instructions' => null,
+            'qr_image_url' => null,
+        ], $channels);
     }
 
     public static function tenantPaymentMethod(TenantPaymentMethod $method): array
@@ -929,7 +1041,7 @@ class Contract
             'method' => self::paymentMethod($payment->payment_method),
             'status' => $payment->status === 'refunded' ? 'voided' : 'paid',
             'reference_number' => $payment->transaction_reference,
-            'received_by' => self::person($payment->user) ?? ['id' => '0', 'name' => 'System'],
+            'received_by' => self::person($payment->recorder ?? $payment->user) ?? ['id' => '0', 'name' => 'System'],
             'received_at' => $payment->created_at->toIso8601String(),
         ];
     }
@@ -960,9 +1072,9 @@ class Contract
     public static function openPlayStatus(OpenPlaySession|string $session): string
     {
         if ($session instanceof OpenPlaySession) {
-            $stored = $session->status instanceof \BackedEnum
-                ? $session->status->value
-                : (string) $session->status;
+            // The state machine reads "pending_approval" and "rejected" as other
+            // states, so take the stored value and not the enum.
+            $stored = (string) ($session->getAttributes()['status'] ?? 'draft');
         } else {
             $stored = (string) $session;
         }
@@ -1058,7 +1170,28 @@ class Contract
         ];
     }
 
+    /** Who can run a session: check-in, the queue, courts and scores. */
     public static function canManageOpenPlay(OpenPlaySession $session, ?int $viewerId): bool
+    {
+        return self::ownsOpenPlay($session, $viewerId) || self::isCoHost($session, $viewerId);
+    }
+
+    public static function isCoHost(OpenPlaySession $session, ?int $viewerId): bool
+    {
+        if ($viewerId === null) {
+            return false;
+        }
+
+        return $session->relationLoaded('cohosts')
+            ? $session->cohosts->contains('id', $viewerId)
+            : $session->cohosts()->where('users.id', $viewerId)->exists();
+    }
+
+    /**
+     * Who the session belongs to: its setup, money, co-hosts and cancelling. Co-hosts
+     * run it without any of these.
+     */
+    public static function ownsOpenPlay(OpenPlaySession $session, ?int $viewerId): bool
     {
         if ($viewerId === null) {
             return false;
@@ -1096,8 +1229,8 @@ class Contract
     public static function openPlaySession(OpenPlaySession $session, ?int $viewerId): array
     {
         $session->loadMissing([
-            'court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription',
-            'organizerClub', 'participants.user.playerProfile', 'feePayments.refunds',
+            'court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'externalVenue',
+            'organizerClub', 'participants.user.playerProfile', 'feePayments.refunds', 'cohosts.playerProfile',
         ]);
 
         $tenant = $session->tenant;
@@ -1110,10 +1243,11 @@ class Contract
         $participants = $session->participants;
         $active = $participants->filter(fn ($p) => in_array($p->status, ['registered', 'checked_in', 'completed'], true));
         $waitlisted = $participants->filter(fn ($p) => $p->status === 'waitlisted');
+        $held = $waitlisted->filter(fn (OpenPlayParticipant $p): bool => $p->hasOffer());
         $checked = $participants->filter(fn ($p) => in_array($p->status, ['checked_in', 'completed'], true));
         $mine = $viewerId === null
             ? null
-            : $participants->first(fn ($p) => (int) $p->user_id === $viewerId && $p->status !== 'cancelled');
+            : $participants->first(fn ($p) => $p->user_id !== null && (int) $p->user_id === $viewerId && $p->status !== 'cancelled');
 
         $hours = (int) ($settings['open_play_cancellation_hours'] ?? 12);
         $courts = $session->courts->isNotEmpty()
@@ -1123,21 +1257,23 @@ class Contract
         return [
             'id' => (string) $session->id,
             'organizer' => self::organizerRef($type, (int) ($session->organizer_id ?? $session->tenant_id), $tenant, $session->organizerClub),
-            'venue' => [
-                'id' => (string) $tenant->id,
-                'slug' => (string) $tenant->slug,
-                'name' => (string) $tenant->name,
-                'city' => (string) ($profile?->city ?? ''),
+            'venue' => EventPlace::of($session),
+            // Null when no venue has to agree to the courts.
+            'court_request' => $session->court_request_status === null ? null : [
+                'status' => (string) $session->court_request_status,
+                'reason' => $session->court_request_reason,
             ],
             'host' => self::person($session->host)
                 ?? ['id' => (string) ($session->host_id ?? 0), 'name' => 'Host'],
-            // The host's own channels; the venue's list applies while they have none.
-            'payment_channels' => self::hostPaymentChannels(
+            'payment_channels' => self::channelsFor($viewerId, self::hostPaymentChannels(
+                $session->organizer_type,
                 $session->host_id === null ? null : (int) $session->host_id,
                 $tenant,
-            ),
+            )),
             'title' => (string) $session->title,
             'description' => (string) ($session->description ?? ''),
+            'cover_url' => $session->cover_path === null ? null : app(FileUploadService::class)->url($session->cover_path),
+            'co_hosts' => $session->cohosts->map(fn (User $user): array => PublicPlayer::card($user))->values()->all(),
             'session_type' => (string) ($session->session_type ?: 'open_play'),
             'skill_level' => self::skillLevel($session),
             'starts_at' => $session->starts_at->toIso8601String(),
@@ -1145,13 +1281,18 @@ class Contract
             'registration_deadline' => ($session->registration_deadline ?? $session->starts_at)->toIso8601String(),
             'courts' => $courts,
             'capacity' => (int) $session->max_participants,
+            'min_participants' => $session->min_participants,
             'registered_count' => $active->count(),
             'waitlist_count' => $waitlisted->count(),
+            // A spot being offered to someone on the waitlist isn't open to others.
+            'open_spots' => max(0, (int) $session->max_participants - $active->count() - $held->count()),
+            'join_rules' => JoinRules::of($session)->toArray(),
             'checked_in_count' => $checked->count(),
             'fee' => self::money($session->fee),
             'member_fee' => self::money($session->member_fee),
             'currency' => self::CURRENCY,
             'members_only' => (bool) $session->members_only,
+            'access' => EventVisibility::access($session),
             'status' => self::openPlayStatus($session),
             'status_reason' => $session->status_reason,
             'court_fee' => self::money($session->court_fee),
@@ -1163,12 +1304,20 @@ class Contract
                 'fee_due' => self::money($mine->fee_due),
                 'fee_status' => self::participantFeeStatus($session, $mine),
                 'cancel_until' => $session->starts_at->toImmutable()->subHours($hours)->toIso8601String(),
+                ...RegistrationView::own($session, $mine),
             ],
             'can_manage' => self::canManageOpenPlay($session, $viewerId),
+            // A co-host runs the session but can't change its setup, cancel it or copy it.
+            'can_edit' => self::ownsOpenPlay($session, $viewerId),
+            'play_mode' => $session->play_mode ?: 'doubles',
+            'team_mode' => $session->team_mode ?: 'ad_hoc',
             // Where the session sits in the v2 lifecycle (draft → published →
             // registration_open → check_in_open → ready). Null for sessions in
             // legacy-only states (live, completed, ...).
             'lifecycle_stage' => self::lifecycleStage($session),
+            // Confirmed results count toward the players' rankings.
+            'is_ranked' => (bool) ($session->is_ranked ?? false),
+            'dupr' => ['available' => DuprService::isAvailable(), 'enabled' => (bool) ($session->dupr_enabled ?? false)],
         ];
     }
 
@@ -1187,6 +1336,61 @@ class Contract
     }
 
     /**
+     * The other upcoming dates of a repeating session. Drafts only show to whoever set them up.
+     *
+     * @return list<array{id: string, starts_at: string, draft: bool}>
+     */
+    private static function openPlaySeries(OpenPlaySession $session, ?int $viewerId): array
+    {
+        if ($session->series_id === null) {
+            return [];
+        }
+
+        $ownsIt = self::ownsOpenPlay($session, $viewerId);
+
+        return OpenPlaySession::query()
+            ->where('series_id', $session->series_id)
+            ->whereKeyNot($session->id)
+            ->where('starts_at', '>', now())
+            ->whereNotIn('status', ['cancelled', 'rejected', 'completed'])
+            ->when(! $ownsIt, function (Builder $query) use ($viewerId): void {
+                $query->whereNotIn('status', ['draft', 'pending_approval']);
+                EventVisibility::limitSessions($query, $viewerId);
+            })
+            ->orderBy('starts_at')
+            ->limit(26)
+            ->get(['id', 'starts_at', 'status'])
+            ->map(fn (OpenPlaySession $date): array => [
+                'id' => (string) $date->id,
+                'starts_at' => $date->starts_at->toIso8601String(),
+                'draft' => $date->getRawOriginal('status') === 'draft',
+            ])
+            ->all();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function openPlaySetup(OpenPlaySession $session): array
+    {
+        $rules = GameRules::for($session);
+
+        return [
+            'automation_mode' => $session->automationMode()->value,
+            'match_format' => (string) ($session->match_format ?: 'fair_queue'),
+            'min_qualifying_games' => $session->min_qualifying_games,
+            'max_qualifying_games' => $session->max_qualifying_games,
+            'max_consecutive_games' => $session->max_consecutive_games,
+            'min_rest_minutes' => (int) $session->min_rest_minutes,
+            'playoff_config' => $session->playoff_config,
+            'target_score' => $rules['target'],
+            'win_by' => $rules['win_by'],
+            'score_cap' => $rules['cap'] ?? null,
+            'time_limit_minutes' => $rules['time_limit_minutes'] ?? null,
+        ];
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public static function openPlayDetail(OpenPlaySession $session, ?int $viewerId): array
@@ -1194,26 +1398,30 @@ class Contract
         $base = self::openPlaySession($session, $viewerId);
         $participants = $session->participants;
         $manage = $base['can_manage'];
+        $handlesMoney = EventMoneyAccess::canRecord($session, $viewerId);
         $settings = self::settings($session->tenant?->venueProfile);
         $hours = (int) ($settings['open_play_cancellation_hours'] ?? 12);
+        $liveSlug = EventVisibility::of($session) === 'public' && filled($session->slug) ? (string) $session->slug : null;
 
         $roster = $participants
             ->filter(fn ($p) => in_array($p->status, ['registered', 'checked_in', 'waitlisted'], true))
             ->sortBy(fn ($p) => [$p->waitlist_position ?? 0, $p->created_at?->getTimestamp() ?? 0])
             ->map(fn ($p) => [
-                'player' => (self::person($p->user) ?? ['id' => (string) $p->user_id, 'name' => 'Player'])
-                    + self::avatarFields($p->user),
+                'player' => PublicPlayer::card($p->user, $manage || (int) $p->user_id === $viewerId),
                 'status' => $p->status,
                 'waitlist_position' => $p->waitlist_position,
+                'is_guest' => $p->isGuest(),
             ])
             ->values()
             ->all();
 
+        $placing = $manage ? GroupView::placing($session) : [];
+        $details = $manage ? RegistrationView::details($session) : [];
         $list = $manage
             ? $participants
                 ->sortBy(fn ($p) => $p->created_at?->getTimestamp() ?? 0)
-                ->map(function ($p) use ($session): array {
-                    $profile = $p->user?->playerProfile?->skill_level;
+                ->map(function ($p) use ($session, $handlesMoney, $placing, $details): array {
+                    $profile = $p->user?->playerProfile?->skill_level ?? $p->event_level;
                     $pending = $session->feePayments
                         ->where('kind', 'session_fee')
                         ->where('open_play_participant_id', $p->id)
@@ -1224,7 +1432,7 @@ class Contract
                     return [
                         'id' => (string) $p->id,
                         'player' => [
-                            'id' => (string) $p->user_id,
+                            'id' => $p->playerKey(),
                             'name' => (string) ($p->user?->name ?? 'Player'),
                             'skill_level' => $profile ?: 'intermediate',
                         ] + self::avatarFields($p->user),
@@ -1238,10 +1446,11 @@ class Contract
                         'fee_paid' => self::money(self::participantFeePaid($session, $p)),
                         'fee_status' => self::participantFeeStatus($session, $p),
                         'payment_method' => $pending?->method,
-                        'payment_reference' => $pending?->reference_number,
-                        'receipt_url' => $pending?->receipt_url,
+                        // A scorer runs matches but doesn't handle money.
+                        'payment_reference' => $handlesMoney ? $pending?->reference_number : null,
+                        'receipt_url' => $handlesMoney ? SessionPaymentsView::receiptUrl($session, $pending) : null,
                         'games_played' => (int) $p->games_played,
-                    ];
+                    ] + ($placing[(int) $p->id] ?? []) + $details[(int) $p->id];
                 })
                 ->values()
                 ->all()
@@ -1309,17 +1518,63 @@ class Contract
         }
 
         return $base + [
+            'can_handle_payments' => $handlesMoney,
+            'can_refund_payments' => EventMoneyAccess::canRefund($session, $viewerId),
             'participants' => $list,
             'roster' => $roster,
             'cancellation_hours' => $hours,
+            'live_slug' => $liveSlug,
             'my_scorer_assignments' => $myScorerAssignments,
+            'skill_groups' => GroupView::setup($session, $viewerId),
+            ...RegistrationView::joining($session, $viewerId),
+            'my_guests' => $viewerId === null ? [] : RegistrationView::guestsOf($session, $viewerId),
+            // What to look at before starting, for whoever runs the session.
+            'start_checks' => $manage ? StartChecks::of($session) : [],
+            'rules' => $session->rules,
+            'cancellation_policy' => $session->cancellation_policy,
+            'series' => self::openPlaySeries($session, $viewerId),
+            // What the edit form starts from.
+            'setup' => $base['can_edit'] ? self::openPlaySetup($session) : null,
+            'has_schedule' => $session->schedules()->whereNull('ended_at')->exists(),
         ];
+    }
+
+    /** Whether someone may open the session: its host, its players, or whoever its host lets find it. */
+    public static function canViewOpenPlay(OpenPlaySession $session, ?int $viewerId, ?string $token = null): bool
+    {
+        if ($viewerId !== null && self::canManageOpenPlay($session, $viewerId)) {
+            return true;
+        }
+
+        if ($viewerId !== null && $session->participants
+            ->contains(fn ($p) => (int) $p->user_id === $viewerId && ! in_array($p->status, OpenPlayParticipant::OUT, true))) {
+            return true;
+        }
+
+        if (! EventVisibility::canOpen($session, $viewerId, $token)) {
+            return false;
+        }
+
+        // Players can look at a session that waits for its courts; it can't take them yet.
+        if ($session->court_request_status === 'pending') {
+            return true;
+        }
+
+        // Drafts stay invisible until published.
+        if ($session->status === SessionStatus::Draft) {
+            return false;
+        }
+
+        $legacy = self::openPlayStatus($session);
+
+        return ! in_array($legacy, ['pending_approval', 'rejected'], true);
     }
 
     public static function courtFeePaid(OpenPlaySession $session): float
     {
         return max(0, (float) $session->feePayments
             ->where('kind', 'court_fee')
+            ->where('status', 'confirmed')
             ->sum(fn ($payment) => (float) $payment->amount - (float) $payment->refunds->sum('amount')));
     }
 

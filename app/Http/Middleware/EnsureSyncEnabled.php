@@ -18,7 +18,7 @@ class EnsureSyncEnabled
         if (! config('sync.enabled', false)) {
             return response()->json([
                 'success' => false,
-                'message' => 'Offline synchronization is currently disabled.',
+                'message' => 'Saving changes while offline is turned off right now.',
                 'errors' => [
                     'code' => ['sync_disabled'],
                 ],

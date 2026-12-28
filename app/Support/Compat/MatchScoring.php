@@ -13,7 +13,7 @@ class MatchScoring
 
     /**
      * @param  list<array{type: string, winner: int|null}>  $events
-     * @param  array{target: int, win_by: int, best_of: int, scoring: string}  $format
+     * @param  array{target: int, win_by: int, best_of: int, scoring: string, cap?: int|null}  $format
      * @return array<string, mixed>
      */
     public static function replay(array $events, array $format, string $matchType, int $firstServing = 0): array
@@ -33,7 +33,7 @@ class MatchScoring
         $bestOf = (int) ($format['best_of'] ?? 1);
         $scoring = ($format['scoring'] ?? 'side_out') === 'rally' ? 'rally' : 'side_out';
         $doublesSideOut = $scoring === 'side_out' && $matchType === 'doubles';
-        $rules = ['target' => $target, 'win_by' => $winBy];
+        $rules = ['target' => $target, 'win_by' => $winBy, 'cap' => isset($format['cap']) ? max($target, (int) $format['cap']) : null];
 
         $games = [['points' => [0, 0], 'winner' => null]];
         $won = [0, 0];
@@ -95,7 +95,7 @@ class MatchScoring
             }
         }
 
-        $matchPoint = $gamePoint !== null && $won[$gamePoint] + 1 >= self::gamesToWin($bestOf)
+        $matchPoint = $gamePoint !== null && self::gamesToWin($bestOf) <= $won[$gamePoint] + 1
             ? $gamePoint
             : null;
 
@@ -187,14 +187,18 @@ class MatchScoring
 
     /**
      * @param  array{0: int, 1: int}  $points
-     * @param  array{target: int, win_by: int}  $format
+     * @param  array{target: int, win_by: int, cap: int|null}  $format
      */
     private static function gameWinner(array $points, array $format): ?int
     {
         foreach ([0, 1] as $side) {
             $other = $side === 0 ? 1 : 0;
 
-            if ($points[$side] >= $format['target'] && $points[$side] - $points[$other] >= $format['win_by']) {
+            $lead = $points[$side] - $points[$other];
+
+            // At the cap the next point decides, whatever the lead.
+            if (($points[$side] >= $format['target'] && $lead >= $format['win_by'])
+                || ($format['cap'] !== null && $points[$side] >= $format['cap'] && $lead > 0)) {
                 return $side;
             }
         }
@@ -204,7 +208,7 @@ class MatchScoring
 
     /**
      * @param  array{0: int, 1: int}  $points
-     * @param  array{target: int, win_by: int}  $format
+     * @param  array{target: int, win_by: int, cap: int|null}  $format
      */
     private static function oneAway(array $points, int $side, array $format): bool
     {

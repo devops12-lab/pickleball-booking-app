@@ -376,7 +376,7 @@ class SystemConfigService
             'APP_DEBUG='.((bool) config('app.debug') ? 'true' : 'false'),
             'APP_URL='.(string) config('app.url'),
             'APP_TIMEZONE='.(string) config('app.timezone', 'UTC'),
-            'TRUSTED_PROXIES='.(string) (config('trustedproxy.proxies') ?: ($isProd ? '*' : '')),
+            'TRUSTED_PROXIES='.(string) (config('trustedproxy.proxies') ?: ($isProd ? '10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1' : '')),
             '',
             'DB_CONNECTION='.(string) config('database.default'),
             'DB_PASSWORD=REPLACE_WITH_DB_PASSWORD',
@@ -508,7 +508,7 @@ class SystemConfigService
                 'key' => 'trusted_proxies_configured',
                 'passed' => ! $isProd || filled($runtime['app']['trusted_proxies']),
                 'severity' => 'high',
-                'message' => 'TRUSTED_PROXIES should be set behind Nginx Proxy Manager / Cloudflare.',
+                'message' => 'TRUSTED_PROXIES should list every proxy in front of the app. With * and two or more proxies, all visitors share one rate limit.',
             ],
             [
                 'key' => 'session_encrypted',

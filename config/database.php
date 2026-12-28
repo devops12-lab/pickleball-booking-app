@@ -38,10 +38,10 @@ return [
             'database' => env('DB_DATABASE', database_path('database.sqlite')),
             'prefix' => '',
             'foreign_key_constraints' => env('DB_FOREIGN_KEYS', true),
-            'busy_timeout' => env('DB_BUSY_TIMEOUT', 15000),
-            'journal_mode' => env('DB_JOURNAL_MODE', 'WAL'),
-            'synchronous' => null,
-            'transaction_mode' => 'IMMEDIATE',
+            'busy_timeout' => 5000,
+            'journal_mode' => env('DB_JOURNAL_MODE', 'delete'),
+            'synchronous' => 'NORMAL',
+            'transaction_mode' => 'DEFERRED',
         ],
 
         'mysql' => [
@@ -67,6 +67,9 @@ return [
             'prefix' => '',
             'prefix_indexes' => true,
             'strict' => true,
+            // The app locks a row and then reads. With MySQL's default level those
+            // reads still show data from before the wait, which miscounts results.
+            'isolation_level' => env('DB_ISOLATION_LEVEL', 'READ COMMITTED'),
             'engine' => null,
             'options' => extension_loaded('pdo_mysql') ? array_filter([
                 Mysql::ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),

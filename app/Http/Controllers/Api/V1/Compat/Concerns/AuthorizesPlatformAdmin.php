@@ -28,4 +28,22 @@ trait AuthorizesPlatformAdmin
 
         return null;
     }
+
+    /**
+     * Admins and System Admins: the community feed is run by both.
+     */
+    protected function denyUnlessPlatformStaff(): ?JsonResponse
+    {
+        $user = request()->user();
+
+        if ($user === null) {
+            return $this->errorResponse('Unauthenticated.', code: Response::HTTP_UNAUTHORIZED);
+        }
+
+        if (! $user->isAdmin() && ! $user->isSysadmin()) {
+            return $this->errorResponse("Your account doesn't have access to this area.", code: Response::HTTP_FORBIDDEN);
+        }
+
+        return null;
+    }
 }

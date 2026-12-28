@@ -10,13 +10,17 @@ use App\Http\Controllers\Api\V1\Compat\CommunityController;
 use App\Http\Controllers\Api\V1\Compat\CourtController;
 use App\Http\Controllers\Api\V1\Compat\CourtExceptionController;
 use App\Http\Controllers\Api\V1\Compat\DiscoveryController;
+use App\Http\Controllers\Api\V1\Compat\FeedbackController;
+use App\Http\Controllers\Api\V1\Compat\FeedController;
 use App\Http\Controllers\Api\V1\Compat\GeoController;
 use App\Http\Controllers\Api\V1\Compat\GuestBookingController;
 use App\Http\Controllers\Api\V1\Compat\MatchController;
 use App\Http\Controllers\Api\V1\Compat\MembershipController;
+use App\Http\Controllers\Api\V1\Compat\MyPaymentController;
 use App\Http\Controllers\Api\V1\Compat\NotificationController;
 use App\Http\Controllers\Api\V1\Compat\OpenPlayController;
 use App\Http\Controllers\Api\V1\Compat\OpenPlayQueueController;
+use App\Http\Controllers\Api\V1\Compat\OrganizerCourtBookingController;
 use App\Http\Controllers\Api\V1\Compat\OrganizerMoneyController;
 use App\Http\Controllers\Api\V1\Compat\OrganizerPaymentMethodController;
 use App\Http\Controllers\Api\V1\Compat\OrganizerReceiptController;
@@ -36,6 +40,9 @@ use App\Http\Controllers\Api\V1\Compat\ReportController;
 use App\Http\Controllers\Api\V1\Compat\StaffController;
 use App\Http\Controllers\Api\V1\Compat\SubscriptionController;
 use App\Http\Controllers\Api\V1\Compat\TournamentController;
+use App\Http\Controllers\Api\V1\Compat\TournamentDivisionController;
+use App\Http\Controllers\Api\V1\Compat\TournamentPaymentController;
+use App\Http\Controllers\EmailUnsubscribeController;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -124,11 +131,19 @@ Route::middleware('throttle:public-api')->group(function (): void {
     Route::get('/announcements', [PlatformController::class, 'publicAnnouncements'])->name('compat.announcements');
     // The player home carousel: only the ads showing right now, in the order the Super Admin set.
     Route::get('/advertisements', [AdvertisementController::class, 'index'])->name('compat.advertisements');
+    // The community feed: visitors read the posts made for everyone.
+    Route::get('/feed', [FeedController::class, 'index'])->name('compat.feed.index');
+    Route::get('/feed/{post}', [FeedController::class, 'show'])->whereNumber('post')->name('compat.feed.show');
     Route::get('/tournaments', [TournamentController::class, 'index'])->name('compat.tournaments.index');
     // Open play browsing moved to the v2 controller (routes/api/v1/open-play.php):
     // GET /open-play and GET /open-play/{session} are served there now. Joining
     // still runs through the signed-in action routes below.
     Route::get('/rankings', [RankingController::class, 'index'])->name('compat.rankings.index');
+    // The signed "Stop emails like this" link. GET shows a page; mail apps' one-click POSTs.
+    Route::match(['get', 'post'], '/email/unsubscribe/{user}/{category}', EmailUnsubscribeController::class)
+        ->whereNumber('user')
+        ->middleware('signed:relative')
+        ->name('email.unsubscribe');
     Route::get('/rankings/areas', [RankingController::class, 'areas'])->name('compat.rankings.areas');
     Route::get('/geo/reverse', [GeoController::class, 'reverse'])->name('compat.geo.reverse');
     Route::get('/geo/{level}', [GeoController::class, 'index'])->name('compat.geo.index');
@@ -191,6 +206,25 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
     Route::get('/notification-preferences', [NotificationController::class, 'preferences'])->name('compat.notification_preferences.show');
     Route::put('/notification-preferences', [NotificationController::class, 'updatePreferences'])->name('compat.notification_preferences.update');
 
+    // The community feed: what each account may post as is decided in FeedAccess.
+    Route::get('/feed/options', [FeedController::class, 'options'])->name('compat.feed.options');
+    // How many posts are new since this person last opened the feed, and marking it opened.
+    Route::get('/feed/unread-count', [FeedController::class, 'unreadCount'])->name('compat.feed.unread_count');
+    Route::post('/feed/seen', [FeedController::class, 'markSeen'])->name('compat.feed.seen');
+    // Administrators find people to tag. Only name, role, photo and venue or club come back.
+    Route::get('/feed/people', [FeedController::class, 'people'])->middleware('throttle:feed-reaction')->name('compat.feed.people');
+    Route::post('/feed', [FeedController::class, 'store'])->middleware('throttle:feed-post')->name('compat.feed.store');
+    Route::post('/feed/reports', [FeedController::class, 'report'])->middleware('throttle:feed-report')->name('compat.feed.report');
+    Route::patch('/feed/comments/{comment}', [FeedController::class, 'updateComment'])->whereNumber('comment')->middleware('throttle:feed-comment')->name('compat.feed.comments.update');
+    Route::delete('/feed/comments/{comment}', [FeedController::class, 'destroyComment'])->whereNumber('comment')->name('compat.feed.comments.destroy');
+    Route::patch('/feed/{post}', [FeedController::class, 'update'])->whereNumber('post')->middleware('throttle:feed-comment')->name('compat.feed.update');
+    Route::delete('/feed/{post}', [FeedController::class, 'destroy'])->whereNumber('post')->name('compat.feed.destroy');
+    Route::put('/feed/{post}/reaction', [FeedController::class, 'react'])->whereNumber('post')->middleware('throttle:feed-reaction')->name('compat.feed.react');
+    Route::delete('/feed/{post}/reaction', [FeedController::class, 'unreact'])->whereNumber('post')->middleware('throttle:feed-reaction')->name('compat.feed.unreact');
+    Route::post('/feed/{post}/shares', [FeedController::class, 'share'])->whereNumber('post')->middleware('throttle:feed-reaction')->name('compat.feed.share');
+    Route::get('/feed/{post}/comments', [FeedController::class, 'comments'])->whereNumber('post')->name('compat.feed.comments.index');
+    Route::post('/feed/{post}/comments', [FeedController::class, 'storeComment'])->whereNumber('post')->middleware('throttle:feed-comment')->name('compat.feed.comments.store');
+
     Route::get('/players', [PlayerSearchController::class, 'index'])->name('compat.players.search');
     Route::get('/players/{player}/stats', [MatchController::class, 'stats'])->name('compat.players.stats');
     Route::get('/discovery/clubs', [CommunityController::class, 'index'])->name('compat.community.index');
@@ -199,6 +233,9 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
     // Any active member of a club (player, owner, staff, organizer, admin) can read
     // the active member/admin roster; controller enforces membership and redacts private fields.
     Route::get('/organizers/{type}/{id}/members', [MembershipController::class, 'members'])->name('compat.membership.members');
+
+    // Players and organizers both open receipts; the controller checks whose it is.
+    Route::get('/tournaments/{tournament}/entries/{participant}/receipt', [TournamentController::class, 'entryReceipt'])->whereNumber('participant')->name('compat.tournaments.entry_receipt');
 
     // ----------------------------------------------------------------
     // Player-Only Compat Routes (role:player)
@@ -210,12 +247,6 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::patch('/player/profile', [PlayerProfileController::class, 'update'])->name('compat.player.profile.update');
         Route::patch('/player/location', [PlayerProfileController::class, 'updateLocation'])->name('compat.player.location');
         Route::get('/player/home', [PlayerHomeController::class, 'show'])->name('compat.player.home');
-
-        Route::get('/player/bookings', [PlayerBookingController::class, 'index'])->name('compat.player.bookings.index');
-        Route::post('/bookings', [PlayerBookingController::class, 'store'])->name('compat.bookings.store');
-        Route::get('/bookings/{booking}', [PlayerBookingController::class, 'show'])->name('compat.bookings.show');
-        Route::post('/bookings/{booking}/receipt', [PlayerBookingController::class, 'receipt'])->name('compat.bookings.receipt');
-        Route::post('/bookings/{booking}/cancel', [PlayerBookingController::class, 'cancel'])->name('compat.bookings.cancel');
 
         Route::post('/organizers/{type}/{id}/join', [MembershipController::class, 'join'])->name('compat.membership.join');
         Route::post('/organizers/community/{id}/membership/receipt', [MembershipController::class, 'receipt'])->name('compat.membership.receipt');
@@ -237,6 +268,7 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::post('/organizer/payment-methods', [OrganizerPaymentMethodController::class, 'store'])->name('compat.organizer.payment_methods.store');
         Route::patch('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'update'])->name('compat.organizer.payment_methods.update');
         Route::delete('/organizer/payment-methods/{paymentMethod}', [OrganizerPaymentMethodController::class, 'destroy'])->name('compat.organizer.payment_methods.destroy');
+        Route::get('/organizer/court-bookings', [OrganizerCourtBookingController::class, 'index'])->name('compat.organizer.court_bookings.index');
         Route::get('/organizer/payment-reviews', [OrganizerReceiptController::class, 'index'])->name('compat.organizer.payment_reviews.index');
 
         Route::post('/communities/media', [CommunityController::class, 'uploadMedia'])
@@ -247,6 +279,26 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::delete('/communities/{club}', [CommunityController::class, 'destroy'])->name('compat.community.destroy');
     });
 
+    // A host's own ledger. Platform admins may read any of them.
+    Route::middleware('role:organizer,owner,staff,admin,sysadmin')->group(function (): void {
+        Route::get('/organizers/{type}/{id}/payments', [OrganizerMoneyController::class, 'payments'])->name('compat.organizers.payments');
+        Route::get('/organizers/{type}/{id}/reports/revenue', [OrganizerMoneyController::class, 'revenue'])->name('compat.organizers.revenue');
+    });
+
+    // What the signed-in person paid, whatever their role.
+    Route::get('/me/payments', [MyPaymentController::class, 'index'])->name('compat.me.payments');
+
+    // ----------------------------------------------------------------
+    // Court Bookings (players for themselves, organizers for their events)
+    // ----------------------------------------------------------------
+    Route::middleware('role:player,organizer')->group(function (): void {
+        Route::get('/player/bookings', [PlayerBookingController::class, 'index'])->name('compat.player.bookings.index');
+        Route::post('/bookings', [PlayerBookingController::class, 'store'])->name('compat.bookings.store');
+        Route::get('/bookings/{booking}', [PlayerBookingController::class, 'show'])->name('compat.bookings.show');
+        Route::post('/bookings/{booking}/receipt', [PlayerBookingController::class, 'receipt'])->name('compat.bookings.receipt');
+        Route::post('/bookings/{booking}/cancel', [PlayerBookingController::class, 'cancel'])->name('compat.bookings.cancel');
+    });
+
     // ----------------------------------------------------------------
     // Organizer + Venue (Owner/Staff) Event Management Routes
     // (Organizers for community/personal; Owners/Staff for venue-hosted)
@@ -255,8 +307,16 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::get('/tournaments/hosting-options', [TournamentController::class, 'hostingOptions'])->name('compat.tournaments.hosting_options');
         Route::post('/tournaments', [TournamentController::class, 'store'])->name('compat.tournaments.store');
         Route::post('/tournaments/{tournament}/entries/{participant}/payment/{decision}', [TournamentController::class, 'decideEntryPayment'])->name('compat.tournaments.entry_payment');
+        Route::get('/tournaments/{tournament}/payments', [TournamentPaymentController::class, 'index'])->name('compat.tournaments.payments.index');
+        Route::post('/tournaments/{tournament}/entries/{participant}/payments', [TournamentPaymentController::class, 'store'])->name('compat.tournaments.payments.store');
+        Route::post('/tournaments/{tournament}/entries/{participant}/refund', [TournamentPaymentController::class, 'refund'])->name('compat.tournaments.payments.refund');
+        Route::post('/tournaments/{tournament}/court-request/{decision}', [TournamentController::class, 'decideCourts'])->whereIn('decision', ['approve', 'decline'])->name('compat.tournaments.court_request');
         Route::post('/tournaments/{tournament}/start', [TournamentController::class, 'start'])->name('compat.tournaments.start');
         Route::post('/tournaments/{tournament}/cancel', [TournamentController::class, 'cancel'])->name('compat.tournaments.cancel');
+        Route::post('/tournaments/{tournament}/divisions/{division}/cancel', [TournamentDivisionController::class, 'cancel'])->whereNumber('division')->name('compat.tournaments.divisions.cancel');
+        Route::post('/tournaments/{tournament}/entries/{participant}/division', [TournamentDivisionController::class, 'moveEntry'])->whereNumber('participant')->name('compat.tournaments.entries.division');
+        Route::put('/tournaments/{tournament}/court-rules', [TournamentDivisionController::class, 'saveCourtRules'])->name('compat.tournaments.court_rules');
+        Route::patch('/tournaments/{tournament}/matches/{match}/court', [TournamentDivisionController::class, 'moveMatch'])->whereNumber('match')->name('compat.tournaments.matches.court');
         Route::patch('/tournaments/{tournament}', [TournamentController::class, 'update'])->name('compat.tournaments.update');
         Route::delete('/tournaments/{tournament}', [TournamentController::class, 'destroy'])->name('compat.tournaments.destroy');
 
@@ -266,10 +326,8 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::get('/organizers/{type}/{id}/plans', [MembershipController::class, 'plans'])->name('compat.membership.plans');
         Route::post('/organizers/{type}/{id}/plans', [MembershipController::class, 'storePlan'])->name('compat.membership.plans.store');
         Route::patch('/organizers/{type}/{id}/plans/{plan}', [MembershipController::class, 'updatePlan'])->name('compat.membership.plans.update');
-        Route::get('/organizers/{type}/{id}/payments', [OrganizerMoneyController::class, 'payments'])->name('compat.organizers.payments');
-        Route::get('/organizers/{type}/{id}/reports/revenue', [OrganizerMoneyController::class, 'revenue'])->name('compat.organizers.revenue');
 
-        Route::post('/open-play/{session}/queue/{command}', [OpenPlayQueueController::class, 'command'])->name('compat.open_play.queue.command');
+        Route::post('/open-play/{session}/queue/{command}', [OpenPlayQueueController::class, 'command'])->middleware('offline.hold')->name('compat.open_play.queue.command');
         // Session create/update/delete moved to the v2 controller
         // (routes/api/v1/open-play.php): POST /open-play, PATCH/DELETE /open-play/{session}.
         Route::post('/open-play/{session}/participants', [OpenPlayController::class, 'addParticipant'])->name('compat.open_play.add_participant');
@@ -297,6 +355,18 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
 
     // Live scoring actions: any eligible registered scorer (player, organizer, owner, staff, admin, sysadmin)
     // who is assigned as scorer or manager of the match (enforced by MatchController::canScore).
+    // Private feedback to CourtFlex. Each person sees only their own; see FeedbackController.
+    Route::middleware('role:player,organizer,owner,staff')->group(function (): void {
+        Route::get('/feedback', [FeedbackController::class, 'index'])->name('compat.feedback.index');
+        Route::post('/feedback', [FeedbackController::class, 'store'])->middleware('throttle:feedback')->name('compat.feedback.store');
+        Route::get('/feedback/{feedback}', [FeedbackController::class, 'show'])->whereNumber('feedback')->name('compat.feedback.show');
+    });
+    // Screenshots: the sender or an Admin. The controller checks which.
+    Route::get('/feedback/attachments/{attachment}', [FeedbackController::class, 'attachment'])
+        ->whereNumber('attachment')
+        ->middleware('role:player,organizer,owner,staff,admin')
+        ->name('compat.feedback.attachment');
+
     Route::middleware('role:player,organizer,owner,staff,admin,sysadmin')->group(function (): void {
         Route::post('/matches/{match}/start', [MatchController::class, 'start'])->name('compat.matches.start');
         Route::post('/matches/{match}/score-events', [MatchController::class, 'score'])->name('compat.matches.score');
@@ -369,7 +439,7 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
 
 // Public: anyone can open a tournament's page and the hosting options keep the
 // dynamic detail route from shadowing the authenticated hosting-options route.
-Route::middleware('throttle:public-api')->group(function (): void {
+Route::middleware('throttle:live-board')->group(function (): void {
     Route::get('/tournaments/{tournament}', [TournamentController::class, 'show'])->name('compat.tournaments.show');
 
     // Public: anyone with the link can watch a match and its point history.

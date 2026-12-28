@@ -11,7 +11,6 @@ use App\Models\GuestBookingCode;
 use App\Services\BookingAvailabilityService;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\PlatformView;
-use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -196,7 +195,10 @@ class GuestBookingController extends Controller
         $hold = in_array($method, ['gcash', 'maya'], true);
 
         $booking = DB::transaction(function () use ($court, $startsAt, $endsAt, $name, $email, $phone, $notes, $method, $hold, $row) {
-            if ($this->availability->hasConflictingBooking($court, Carbon::parse($startsAt), Carbon::parse($endsAt))) {
+            // Lock the court row so two bookings can't pass the check together.
+            Court::query()->lockForUpdate()->find($court->id);
+
+            if (! $this->availability->isAvailable($court, $startsAt, $endsAt)) {
                 return null;
             }
 

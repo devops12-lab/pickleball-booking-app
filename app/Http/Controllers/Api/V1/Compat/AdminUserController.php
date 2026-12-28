@@ -15,6 +15,7 @@ use App\Models\UserSuspension;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\AdminView;
 use App\Support\Compat\Contract;
+use App\Support\Compat\UserDirectory;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -49,6 +50,12 @@ class AdminUserController extends Controller
     {
         if ($denied = $this->denyUnlessPlatformAdmin()) {
             return $denied;
+        }
+
+        // The tabbed lists page in the database. Without a tab the older
+        // single list still answers, for admin apps that predate the tabs.
+        if ($request->filled('tab')) {
+            return $this->directory($request);
         }
 
         $q = mb_strtolower(trim((string) $request->query('q', '')));
@@ -251,7 +258,76 @@ class AdminUserController extends Controller
             return $this->errorResponse('This account was deleted.', code: Response::HTTP_NOT_FOUND);
         }
 
-        return $this->successResponse(data: AdminView::userDetail($user));
+        return $this->successResponse(data: AdminView::userDetail($user) + ['activity' => UserDirectory::detail($user)]);
+    }
+
+    /**
+     * `POST /admin/users/:user/verify`: confirm an email address the person
+     * couldn't confirm themselves, for example after a typo was fixed.
+     */
+    public function verifyEmail(Request $request, User $user): JsonResponse
+    {
+        if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        if ($user->account_status === 'deleted') {
+            return $this->errorResponse('This account was deleted.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if ($denied = $this->denyChangesToSystemAdmin($request, $user)) {
+            return $denied;
+        }
+
+        if ($user->email_verified_at !== null) {
+            return $this->errorResponse('This email address is already confirmed.', code: Response::HTTP_CONFLICT);
+        }
+
+        $reason = trim((string) $request->input('reason', ''));
+
+        if (mb_strlen($reason) < 10) {
+            return $this->validationError(['reason' => ['Say how you checked the address (at least 10 characters).']]);
+        }
+
+        $user->forceFill(['email_verified_at' => now()])->save();
+
+        AdminView::writeAudit(
+            action: 'user.email_verified',
+            summary: "Confirmed {$user->name}'s email address",
+            type: 'user',
+            id: (int) $user->id,
+            name: (string) $user->name,
+            reason: $reason,
+        );
+
+        return $this->successResponse(data: AdminView::userRow($user->fresh(['suspensions'])), message: 'Email address confirmed.');
+    }
+
+    private function directory(Request $request): JsonResponse
+    {
+        $filters = $request->validate([
+            'tab' => ['required', 'in:'.implode(',', UserDirectory::TABS)],
+            'q' => ['nullable', 'string', 'max:100'],
+            'status' => ['nullable', 'in:active,suspended,unverified'],
+            'verified' => ['nullable', 'in:yes,no'],
+            'registered_from' => ['nullable', 'date_format:Y-m-d'],
+            'registered_to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:registered_from'],
+            'location' => ['nullable', 'string', 'max:100'],
+            'club' => ['nullable', 'string', 'max:100'],
+            'plan' => ['nullable', 'string', 'max:60'],
+            'subscription_status' => ['nullable', 'in:trialing,active,past_due,grace_period,cancelled,expired,suspended'],
+            'sort' => ['nullable', 'in:'.implode(',', UserDirectory::SORTS)],
+            'page' => ['nullable', 'integer', 'min:1'],
+        ], [
+            'registered_to.after_or_equal' => 'End the range on or after its start.',
+        ]);
+
+        $rows = UserDirectory::page($filters['tab'], $filters, (int) ($filters['page'] ?? 1));
+
+        return $this->successResponse(
+            data: UserDirectory::rows($filters['tab'], $rows->getCollection()),
+            meta: ['page' => $rows->currentPage(), 'pages' => $rows->lastPage(), 'total' => $rows->total(), 'per_page' => $rows->perPage()],
+        );
     }
 
     /**
@@ -266,6 +342,10 @@ class AdminUserController extends Controller
 
         if ($user->account_status === 'deleted') {
             return $this->errorResponse('This account was deleted.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if ($denied = $this->denyChangesToSystemAdmin($request, $user)) {
+            return $denied;
         }
 
         $name = trim((string) $request->input('name', $user->name));
@@ -300,6 +380,14 @@ class AdminUserController extends Controller
 
         if (mb_strlen($phone) > 50) {
             $errors['phone'][] = 'Keep the mobile number under 50 characters.';
+        }
+
+        // A new email on another admin's account would let a password reset
+        // reach whoever changed it.
+        if ($email !== mb_strtolower((string) $user->email)
+            && $user->isAdmin()
+            && (int) $user->id !== (int) $request->user()->id) {
+            $errors['email'][] = "Only a System Admin can change another admin's email.";
         }
 
         $venue = null;
@@ -435,6 +523,10 @@ class AdminUserController extends Controller
             return $this->errorResponse('This account was already deleted.', code: Response::HTTP_CONFLICT);
         }
 
+        if ($denied = $this->denyChangesToSystemAdmin($request, $user)) {
+            return $denied;
+        }
+
         if ((int) $user->id === (int) $request->user()->id) {
             return $this->errorResponse("You can't delete your own account.", code: Response::HTTP_CONFLICT);
         }
@@ -482,6 +574,10 @@ class AdminUserController extends Controller
     public function updateStatus(Request $request, User $user): JsonResponse
     {
         if ($denied = $this->denyUnlessPlatformAdmin()) {
+            return $denied;
+        }
+
+        if ($denied = $this->denyChangesToSystemAdmin($request, $user)) {
             return $denied;
         }
 
@@ -576,6 +672,10 @@ class AdminUserController extends Controller
             return $denied;
         }
 
+        if ($denied = $this->denyChangesToSystemAdmin($request, $user)) {
+            return $denied;
+        }
+
         $user->loadMissing('suspensions');
         $active = $user->suspensions->first(fn (UserSuspension $row): bool => $row->lifted_at === null);
 
@@ -616,6 +716,22 @@ class AdminUserController extends Controller
         return $this->successResponse(
             data: ['sent' => true],
             message: 'Password reset link sent.',
+        );
+    }
+
+    /**
+     * System Admins hold the highest authority, so an Admin may look at their
+     * account but never edit, reset, suspend, reactivate or delete it.
+     */
+    private function denyChangesToSystemAdmin(Request $request, User $user): ?JsonResponse
+    {
+        if (! $user->isSysadmin() || $request->user()->isSysadmin()) {
+            return null;
+        }
+
+        return $this->errorResponse(
+            "Only a System Admin can change a System Admin's account.",
+            code: Response::HTTP_FORBIDDEN,
         );
     }
 

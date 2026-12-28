@@ -122,7 +122,7 @@ it('refuses teams that would exceed the session capacity', function (): void {
         'participant_ids' => [$extra1->id, $extra2->id],
     ], apiToken($this->owner, 'team-c'))
         ->assertStatus(409)
-        ->assertJsonPath('message', 'Adding this team would exceed the session capacity.');
+        ->assertJsonPath('message', "This session doesn't have room for another team.");
 });
 
 it('only works for fixed-partner sessions', function (): void {

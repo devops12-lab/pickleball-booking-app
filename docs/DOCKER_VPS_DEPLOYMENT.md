@@ -309,7 +309,7 @@ APP_KEY=base64:<PASTE_GENERATED_APP_KEY>
 APP_DEBUG=false
 APP_URL=https://api.yourdomain.com
 APP_TIMEZONE=UTC
-TRUSTED_PROXIES=*
+TRUSTED_PROXIES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1
 
 # MySQL 8.4 (KVM 2: 2G buffer pool + 300 max connections fits safely in 8 GB RAM)
 DB_CONNECTION=mysql
@@ -753,4 +753,4 @@ docker stats --no-stream
 | Backup stays `pending` | `backup-worker` not running or Redis unreachable | Check `docker compose ps backup-worker` and `docker compose logs backup-worker` |
 | Scheduled backups not triggering | `scheduler` container stopped, host `crontab` missing, or wrong timezone | Check `docker compose logs scheduler` (Option A) or `crontab -l` + `sudo journalctl -t courtflex-scheduler -n 30` (Option B), and verify `DB_BACKUP_TIMEZONE=Asia/Manila` |
 | Host `crontab` fails with `the input device is not a TTY` | Missing `-T` flag on `docker compose exec` | Always use `docker compose exec -T app php artisan schedule:run --no-interaction` inside cron jobs |
-| Rate limiter blocking all users together | External proxy headers not trusted | Ensure `TRUSTED_PROXIES=*` in `.env.docker` (NPM sends `X-Forwarded-For` automatically) |
+| Rate limiter blocking all users together | External proxy headers not trusted | Set `TRUSTED_PROXIES=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1` in `.env.docker`, not `*`, which trusts only the last proxy. Behind Cloudflare, add its ranges too |

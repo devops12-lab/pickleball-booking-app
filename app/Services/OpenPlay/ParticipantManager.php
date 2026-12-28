@@ -30,6 +30,11 @@ class ParticipantManager
         return $this->autoPlanner ?? app(AutoPlanner::class);
     }
 
+    private function registrations(): Registrations
+    {
+        return app(Registrations::class);
+    }
+
     /**
      * Register a user as a participant in a session.
      *
@@ -42,46 +47,27 @@ class ParticipantManager
         User $user,
         bool $isMember = false,
         ?float $feeDue = null,
+        ?int $preferredGroupId = null,
     ): OpenPlayParticipant {
         if (! $session->status->acceptsRegistrations()) {
-            throw new RuntimeException('Session is not accepting registrations.');
+            throw new RuntimeException("Registration isn't open for this session.");
         }
 
         // Check if already registered
         $existing = $session->participants()
             ->where('user_id', $user->id)
-            ->whereNotIn('status', ['cancelled'])
+            ->whereNotIn('status', OpenPlayParticipant::OUT)
             ->first();
 
         if ($existing !== null) {
-            throw new RuntimeException('User is already registered for this session.');
+            throw new RuntimeException('This player is already registered for this session.');
         }
 
-        // Check capacity inside a transaction with a row lock so concurrent
-        // registrations cannot overbook the session.
-        $fee = $feeDue ?? ($isMember ? (float) $session->member_fee : (float) $session->fee);
-
-        return $this->transaction(function () use ($session, $user, $isMember, $fee): OpenPlayParticipant {
-            OpenPlaySession::query()->lockForUpdate()->find($session->id);
-
-            $isWaitlisted = ! $this->hasCapacity($session);
-            $participant = OpenPlayParticipant::query()->create([
-                'open_play_session_id' => $session->id,
-                'user_id' => $user->id,
-                'status' => $isWaitlisted ? 'waitlisted' : 'registered',
-                'participant_state' => $isWaitlisted
-                    ? ParticipantState::Waitlisted->value
-                    : ParticipantState::Registered->value,
-                'is_member' => $isMember,
-                'fee_due' => $fee,
-                'fee_status' => $fee > 0 ? 'unpaid' : 'free',
-                'waitlist_position' => $isWaitlisted
-                    ? $this->nextWaitlistPosition($session)
-                    : null,
-            ]);
-
-            return $participant;
-        });
+        return $this->registrations()->join($session, $user, [
+            'is_member' => $isMember,
+            'fee' => $feeDue,
+            'group_id' => $preferredGroupId,
+        ]);
     }
 
     /**
@@ -92,13 +78,13 @@ class ParticipantManager
         $session = $participant->session;
 
         if (! $session->status->acceptsCheckIn()) {
-            throw new RuntimeException('Session is not accepting check-ins.');
+            throw new RuntimeException("Check-in isn't open for this session yet.");
         }
 
         $currentState = $participant->participant_state ?? ParticipantState::Registered;
 
         if ($currentState !== ParticipantState::Registered) {
-            throw new RuntimeException("Cannot check in from {$currentState->label()} state.");
+            throw new RuntimeException("This player can't be checked in right now (status: {$currentState->label()}).");
         }
 
         $this->transaction(function () use ($participant, $actorId): void {
@@ -125,7 +111,7 @@ class ParticipantManager
         $currentState = $participant->participant_state ?? ParticipantState::CheckedIn;
 
         if ($currentState !== ParticipantState::CheckedIn && $currentState !== ParticipantState::Waiting) {
-            throw new RuntimeException("Cannot undo check-in from {$currentState->label()} state.");
+            throw new RuntimeException("This check-in can't be undone right now (status: {$currentState->label()}).");
         }
 
         $participant->transitionTo(ParticipantState::Registered, $actorId);
@@ -164,8 +150,7 @@ class ParticipantManager
     {
         $this->queueManager->withdraw($participant, $actorId);
 
-        // Promote from waitlist if applicable
-        $this->promoteFromWaitlist($participant->session);
+        $this->registrations()->afterLeaving($participant->session, $participant, User::query()->find($actorId));
     }
 
     /**
@@ -189,68 +174,35 @@ class ParticipantManager
     }
 
     /**
-     * Promote the next waitlisted participant to registered.
+     * Give the open spots to the waitlist, the way the host set it up.
      *
-     * Capacity is re-checked under a session row lock so a promotion never
-     * overbooks the session.
+     * @return OpenPlayParticipant|null The first player who was moved up.
      */
     public function promoteFromWaitlist(OpenPlaySession $session): ?OpenPlayParticipant
     {
-        return $this->transaction(function () use ($session): ?OpenPlayParticipant {
-            $locked = OpenPlaySession::query()->lockForUpdate()->find($session->id);
-
-            if ($locked === null || ! $this->hasCapacity($locked)) {
-                return null;
-            }
-
-            $next = $locked->participants()
-                ->where('status', 'waitlisted')
-                ->orderBy('waitlist_position')
-                ->orderBy('created_at')
-                ->first();
-
-            if ($next === null) {
-                return null;
-            }
-
-            $next->transitionTo(ParticipantState::Registered);
-            $next->status = 'registered';
-            $next->waitlist_position = null;
-            $next->save();
-
-            $this->renumberWaitlist($locked);
-
-            return $next;
-        });
+        return $this->registrations()->moveUp($session)->first();
     }
 
     /**
-     * Check in all registered players and move everyone present to the waiting
-     * queue. Called when a session starts so the first matches are planned
-     * without manual check-in or matchmaking steps.
+     * Move everyone who checked in to the waiting queue. Called when a session
+     * starts, so the first matches are planned from the players who are there.
+     * Registered players who haven't arrived join the line when they check in.
      */
     public function activateCheckedInParticipants(OpenPlaySession $session): int
     {
         $present = $session->participants()
             ->whereIn('status', ['registered', 'checked_in'])
-            ->get();
+            ->get()
+            // Read through the model: older rows keep their state in other columns.
+            ->filter(fn (OpenPlayParticipant $p): bool => in_array(
+                $p->participant_state,
+                [ParticipantState::CheckedIn, ParticipantState::Waiting],
+                true,
+            ));
 
         $activated = 0;
 
         foreach ($present as $participant) {
-            $state = $participant->participant_state;
-
-            if ($state === ParticipantState::Registered) {
-                $participant->transitionTo(ParticipantState::CheckedIn);
-                $participant->checked_in_at ??= Carbon::now();
-                $participant->save();
-                $state = $participant->participant_state;
-            }
-
-            if ($state !== ParticipantState::CheckedIn && $state !== ParticipantState::Waiting) {
-                continue;
-            }
-
             $this->queueManager->enqueue($participant);
             $activated++;
         }
@@ -265,7 +217,7 @@ class ParticipantManager
     {
         return $session->participants()
             ->where('user_id', $userId)
-            ->whereNotIn('status', ['cancelled'])
+            ->whereNotIn('status', OpenPlayParticipant::NOT_IN)
             ->first();
     }
 
@@ -275,45 +227,5 @@ class ParticipantManager
     public function isRegistered(OpenPlaySession $session, int $userId): bool
     {
         return $this->findParticipant($session, $userId) !== null;
-    }
-
-    private function nextWaitlistPosition(OpenPlaySession $session): int
-    {
-        return (int) $session->participants()
-            ->where('status', 'waitlisted')
-            ->max('waitlist_position') + 1;
-    }
-
-    private function renumberWaitlist(OpenPlaySession $session): void
-    {
-        $waitlisted = $session->participants()
-            ->where('status', 'waitlisted')
-            ->orderBy('waitlist_position')
-            ->orderBy('created_at')
-            ->get();
-
-        foreach ($waitlisted as $index => $participant) {
-            $participant->waitlist_position = $index + 1;
-            $participant->save();
-        }
-    }
-
-    /**
-     * Whether the session still has an open seat for a registered player.
-     *
-     * Mirrors the legacy active-count convention: only registered, checked-in
-     * and completed participants occupy seats; waitlisted players do not.
-     */
-    private function hasCapacity(OpenPlaySession $session): bool
-    {
-        if ($session->max_participants === null) {
-            return true;
-        }
-
-        $activeCount = $session->participants()
-            ->whereIn('status', ['registered', 'checked_in', 'completed'])
-            ->count();
-
-        return $activeCount < (int) $session->max_participants;
     }
 }

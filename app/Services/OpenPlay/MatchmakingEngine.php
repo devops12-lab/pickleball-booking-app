@@ -9,6 +9,7 @@ use App\Enums\RotationStrategy;
 use App\Events\OpenPlay\MatchGenerated;
 use App\Events\OpenPlay\ParticipantCalled;
 use App\Events\OpenPlay\QueueUpdated;
+use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
@@ -41,25 +42,25 @@ class MatchmakingEngine
      *
      * @return Collection<int, Matchup>
      */
-    public function generateMatchups(OpenPlaySession $session, int $availableCourts): Collection
+    public function generateMatchups(OpenPlaySession $session, int $availableCourts, ?OpenPlayGroup $group = null): Collection
     {
         if ($availableCourts <= 0) {
             return collect();
         }
 
-        $rankedQueue = $this->queueManager->rankQueue($session);
+        $rankedQueue = $this->queueManager->rankQueue($session, $group);
 
-        $strategy = $this->resolveStrategy($session);
+        $strategy = $this->resolveStrategy($session, $group);
 
-        return $strategy->generateMatchups($session, $rankedQueue, $availableCourts);
+        return $strategy->generateMatchups($session, $rankedQueue, $availableCourts, $group);
     }
 
     /**
      * Reserve a matchup by creating an OpenPlayMatch and marking participants as Reserved.
      */
-    public function reserveMatchup(OpenPlaySession $session, Matchup $matchup, ?int $courtId = null): OpenPlayMatch
+    public function reserveMatchup(OpenPlaySession $session, Matchup $matchup, ?int $courtId = null, ?int $groupId = null): OpenPlayMatch
     {
-        $match = DB::transaction(function () use ($session, $matchup, $courtId): OpenPlayMatch {
+        $match = DB::transaction(function () use ($session, $matchup, $courtId, $groupId): OpenPlayMatch {
             // Verify all players are still eligible
             $allIds = $matchup->allPlayerIds();
             $participants = OpenPlayParticipant::query()
@@ -74,7 +75,7 @@ class MatchmakingEngine
 
             if ($ineligible->isNotEmpty()) {
                 $names = $ineligible->pluck('id')->implode(', ');
-                throw new \RuntimeException("Participants [{$names}] are no longer eligible for matchmaking.");
+                throw new \RuntimeException("{$names} can't be put in a match right now. They may be playing, resting or gone.");
             }
 
             // Determine next match number
@@ -89,6 +90,7 @@ class MatchmakingEngine
 
             $created = OpenPlayMatch::query()->create([
                 'open_play_session_id' => $session->id,
+                'open_play_group_id' => $groupId,
                 'court_id' => $courtId,
                 'round_number' => $currentRound,
                 'match_number' => $maxMatch + 1,
@@ -144,6 +146,11 @@ class MatchmakingEngine
         foreach ($participants as $participant) {
             $participant->transitionTo(ParticipantState::Called);
 
+            // A guest has no phone to tell. The host calls them by name.
+            if ($participant->isGuest()) {
+                continue;
+            }
+
             $pendingEvents[] = [
                 'sessionId' => $match->open_play_session_id,
                 'userId' => (int) $participant->user_id,
@@ -194,9 +201,9 @@ class MatchmakingEngine
     /**
      * Create a Semi-Automatic recommendation (status = Proposed) without calling players yet.
      */
-    public function proposeMatchup(OpenPlaySession $session, Matchup $matchup, ?int $courtId = null): OpenPlayMatch
+    public function proposeMatchup(OpenPlaySession $session, Matchup $matchup, ?int $courtId = null, ?int $groupId = null): OpenPlayMatch
     {
-        return DB::transaction(function () use ($session, $matchup, $courtId): OpenPlayMatch {
+        return DB::transaction(function () use ($session, $matchup, $courtId, $groupId): OpenPlayMatch {
             $allIds = $matchup->allPlayerIds();
             $participants = OpenPlayParticipant::query()
                 ->where('open_play_session_id', $session->id)
@@ -210,7 +217,7 @@ class MatchmakingEngine
 
             if ($ineligible->isNotEmpty()) {
                 $names = $ineligible->pluck('id')->implode(', ');
-                throw new \RuntimeException("Participants [{$names}] are no longer eligible for recommendation.");
+                throw new \RuntimeException("{$names} can't be put in a match right now. They may be playing, resting or gone.");
             }
 
             $maxMatch = OpenPlayMatch::query()
@@ -223,6 +230,7 @@ class MatchmakingEngine
 
             $created = OpenPlayMatch::query()->create([
                 'open_play_session_id' => $session->id,
+                'open_play_group_id' => $groupId,
                 'court_id' => $courtId,
                 'round_number' => $currentRound,
                 'stage' => 'qualifying',
@@ -247,7 +255,7 @@ class MatchmakingEngine
     public function dismissProposal(OpenPlayMatch $match): void
     {
         if ($match->status !== MatchLifecycleStatus::Proposed) {
-            throw new \RuntimeException('Only proposed recommendations can be dismissed.');
+            throw new \RuntimeException('This suggested match was already handled. Refresh to see the latest list.');
         }
 
         $this->expireReservation($match);
@@ -256,9 +264,9 @@ class MatchmakingEngine
     /**
      * Resolve the matchmaking strategy for a session.
      */
-    public function resolveStrategy(OpenPlaySession $session): MatchmakingStrategy
+    public function resolveStrategy(OpenPlaySession $session, ?OpenPlayGroup $group = null): MatchmakingStrategy
     {
-        $rotation = $session->rotationStrategy();
+        $rotation = $group?->rotationStrategy($session) ?? $session->rotationStrategy();
 
         return match ($rotation) {
             RotationStrategy::FairQueue => new FairQueueStrategy,

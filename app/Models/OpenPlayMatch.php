@@ -7,6 +7,7 @@ use App\Support\OpenPlay\HasStateMachine;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OpenPlayMatch extends Model
 {
@@ -17,6 +18,7 @@ class OpenPlayMatch extends Model
      */
     protected $fillable = [
         'open_play_session_id',
+        'open_play_group_id',
         'court_id',
         'match_id',
         'scoring_mode',
@@ -130,6 +132,16 @@ class OpenPlayMatch extends Model
     public function gameMatch(): BelongsTo
     {
         return $this->belongsTo(GameMatch::class, 'match_id');
+    }
+
+    /**
+     * Scores that disagreed with the recorded result.
+     *
+     * @return HasMany<MatchResultSubmission, $this>
+     */
+    public function submissions(): HasMany
+    {
+        return $this->hasMany(MatchResultSubmission::class);
     }
 
     /**

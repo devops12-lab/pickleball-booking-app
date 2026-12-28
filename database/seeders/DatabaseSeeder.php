@@ -16,6 +16,7 @@ class DatabaseSeeder extends Seeder
             PlatformAdminSeeder::class,
             AdminSeeder::class,
             GeoLocationSeeder::class,
+            LegalDocumentsSeeder::class,
         ]);
     }
 }

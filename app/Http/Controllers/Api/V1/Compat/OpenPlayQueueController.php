@@ -9,6 +9,7 @@ use App\Models\OpenPlayQueueGame;
 use App\Models\OpenPlaySession;
 use App\Support\Compat\Contract;
 use App\Support\Compat\QueueView;
+use App\Support\EventVisibility;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -54,6 +55,14 @@ class OpenPlayQueueController extends Controller
         if (! $this->queueOpen($session)) {
             return $this->errorResponse(
                 message: 'The queue opens 30 minutes before the session starts.',
+                code: Response::HTTP_CONFLICT,
+            );
+        }
+
+        // This older queue knows one line only and would mix the groups.
+        if (in_array($command, ['fill', 'move'], true) && $session->groups()->exists()) {
+            return $this->errorResponse(
+                message: 'This session has skill groups. Run it from Courts and queue.',
                 code: Response::HTTP_CONFLICT,
             );
         }
@@ -337,15 +346,7 @@ class OpenPlayQueueController extends Controller
 
     private function canSee(OpenPlaySession $session, int $viewer): bool
     {
-        if (Contract::openPlayStatus($session) === 'published') {
-            return true;
-        }
-
-        if (Contract::canManageOpenPlay($session, $viewer)) {
-            return true;
-        }
-
-        return $session->participants()->where('user_id', $viewer)->exists();
+        return EventVisibility::isKnownToSession($session, $viewer);
     }
 
     /**

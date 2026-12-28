@@ -234,7 +234,7 @@ class GuestBookingController extends PlayerBookingController
         $hold = in_array($method, ['gcash', 'maya'], true);
 
         $booking = DB::transaction(function () use ($tenant, $court, $startsLocal, $endsLocal, $notes, $method, $hold, $total, $email, $name, $phone, $row) {
-            if ($this->overlap($court, $startsLocal, $endsLocal) !== null) {
+            if ($this->isTaken($court, $startsLocal, $endsLocal)) {
                 return null;
             }
 

@@ -22,7 +22,7 @@ class OpenPlayBracketController extends Controller
 
     public function index(Request $request, OpenPlaySession $session): JsonResponse
     {
-        Gate::authorize('view', $session);
+        Gate::authorize('viewPlayers', $session);
 
         $includePrivate = $request->user() !== null && $this->service->canManage($request->user(), $session);
 
@@ -39,6 +39,11 @@ class OpenPlayBracketController extends Controller
             'play_mode' => ['sometimes', 'string', Rule::in(['singles', 'doubles'])],
             'court_limit' => ['sometimes', 'integer', 'min:1', 'max:32'],
         ]);
+
+        // This generator pairs the whole session, whatever group a player is in.
+        if ($session->groups()->exists()) {
+            return $this->errorResponse('This session has skill groups. Run it from Courts and queue.', code: 409);
+        }
 
         $payload = $this->service->generateMatches($session, $request->user(), $validated);
 
@@ -103,7 +108,7 @@ class OpenPlayBracketController extends Controller
         if ($visibility === 'unlisted') {
             $provided = (string) $request->query('token', '');
             if ($shareToken === '' || ! hash_equals($shareToken, $provided)) {
-                return $this->errorResponse('A valid sharing token is required to view this unlisted scoreboard.', ['code' => ['invalid_share_token']], 403);
+                return $this->errorResponse('This scoreboard needs its full link. Ask the host to share it again.', ['code' => ['invalid_share_token']], 403);
             }
         }
 

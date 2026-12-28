@@ -11,9 +11,16 @@ use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
 use App\Models\OpenPlaySession;
-use App\Models\TenantUser;
 use App\Models\User;
+use App\Services\OpenPlay\MatchLifecycleManager;
+use App\Services\OpenPlay\MatchResultCorrector;
+use App\Services\OpenPlay\PostMatchProcessor;
 use App\Services\Sync\SyncChangeTracker;
+use App\Services\UmpireAssignmentManager;
+use App\Support\Compat\Contract;
+use App\Support\EventPlace;
+use App\Support\OpenPlay\ResultConflictException;
+use App\Support\PublicPlayer;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -35,6 +42,9 @@ class OpenPlayBracketService
 
     public function __construct(
         private readonly SyncChangeTracker $tracker,
+        private readonly MatchLifecycleManager $matchLifecycleManager,
+        private readonly PostMatchProcessor $postMatchProcessor,
+        private readonly MatchResultCorrector $matchResultCorrector,
     ) {}
 
     public function canManage(User $user, OpenPlaySession $session): bool
@@ -43,19 +53,7 @@ class OpenPlayBracketService
             return true;
         }
 
-        if ((int) $session->host_id === (int) $user->id) {
-            return true;
-        }
-
-        if ($session->tenant_id !== null) {
-            return TenantUser::query()
-                ->where('user_id', $user->id)
-                ->where('tenant_id', $session->tenant_id)
-                ->where('status', 'active')
-                ->exists();
-        }
-
-        return false;
+        return Contract::canManageOpenPlay($session, (int) $user->id);
     }
 
     /**
@@ -68,7 +66,7 @@ class OpenPlayBracketService
     public function generateMatches(OpenPlaySession $session, User $actor, array $options = []): array
     {
         if (! $this->canManage($actor, $session)) {
-            throw new AccessDeniedHttpException('You do not have permission to generate matches for this Open Play session.');
+            throw new AccessDeniedHttpException("You don't have permission to make matches for this session.");
         }
 
         return DB::transaction(function () use ($session, $actor, $options): array {
@@ -91,7 +89,7 @@ class OpenPlayBracketService
 
             $courts = $this->resolveSessionCourts($locked, isset($options['court_limit']) ? (int) $options['court_limit'] : null);
             if ($courts === []) {
-                throw new UnprocessableEntityHttpException('At least one court is required to generate Open Play matches.');
+                throw new UnprocessableEntityHttpException('Add at least one court before making matches.');
             }
 
             // Busy participants in ANY non-terminal match must NOT be double-booked
@@ -135,7 +133,7 @@ class OpenPlayBracketService
                 ->get();
 
             if ($eligible->count() < $playersPerMatch) {
-                throw new UnprocessableEntityHttpException("At least {$playersPerMatch} checked-in available participants are required for {$playMode}.");
+                throw new UnprocessableEntityHttpException("You need at least {$playersPerMatch} checked-in players for {$playMode}.");
             }
 
             $nextRound = ((int) OpenPlayMatch::query()->where('open_play_session_id', $locked->id)->max('round_number')) + 1;
@@ -195,6 +193,7 @@ class OpenPlayBracketService
                         $allocation->status = CourtAllocationStatus::InPlay;
                         $allocation->assigned_at = now();
                         $allocation->save();
+                        app(UmpireAssignmentManager::class)->matchPlaced($allocation, $match, null);
                     }
                 }
             }
@@ -228,86 +227,69 @@ class OpenPlayBracketService
     public function submitResult(OpenPlaySession $session, OpenPlayMatch $match, User $actor, array $data): array
     {
         if (! $this->canManage($actor, $session)) {
-            throw new AccessDeniedHttpException('Not authorized to record Open Play match results.');
+            throw new AccessDeniedHttpException("You don't have permission to record results for this session.");
         }
 
         if ((int) $match->open_play_session_id !== (int) $session->id) {
-            throw new UnprocessableEntityHttpException('Match does not belong to this Open Play session.');
+            throw new UnprocessableEntityHttpException("That match isn't part of this session.");
         }
 
-        return DB::transaction(function () use ($session, $match, $actor, $data): array {
-            $lockedMatch = OpenPlayMatch::query()->lockForUpdate()->findOrFail($match->id);
-            $isCorrection = (bool) ($data['is_correction'] ?? false);
+        $winnerSide = (int) ($data['winner_side'] ?? -1);
+        if (! in_array($winnerSide, [0, 1], true)) {
+            throw new UnprocessableEntityHttpException('winner_side must be 0 (Team A) or 1 (Team B).');
+        }
 
-            if ($lockedMatch->status === MatchLifecycleStatus::Completed && ! $isCorrection) {
-                throw new ConflictHttpException('This Open Play match is already completed.');
+        $current = $match->fresh();
+        $isFinished = $current->status === MatchLifecycleStatus::Completed;
+
+        if ($isFinished && empty($data['is_correction'])) {
+            throw new ConflictHttpException('This match has already ended.');
+        }
+
+        try {
+            if ($isFinished) {
+                $this->matchResultCorrector->correct($current, $data['score'] ?? null, $winnerSide, (int) $actor->id);
+            } else {
+                $this->matchLifecycleManager->submitQuickResult($current, $data['score'] ?? null, $winnerSide, (int) $actor->id);
+
+                // The caller plans the next match itself with rotate or generate.
+                $this->postMatchProcessor->process($current->fresh(), (int) $actor->id, planNext: false);
             }
+        } catch (ResultConflictException $e) {
+            throw new ConflictHttpException($e->getMessage(), $e);
+        }
 
-            $winnerSide = (int) ($data['winner_side'] ?? -1);
-            if (! in_array($winnerSide, [0, 1], true)) {
-                throw new UnprocessableEntityHttpException('winner_side must be 0 (Team A) or 1 (Team B).');
-            }
+        $recorded = $current->fresh();
 
-            $prev = [
-                'status' => $lockedMatch->status,
-                'score' => $lockedMatch->score,
-                'winner_side' => $lockedMatch->winner_side,
-            ];
-
-            $newVersion = ((int) ($lockedMatch->getAttributes()['version'] ?? 1)) + 1;
-            $lockedMatch->score = isset($data['score']) ? trim((string) $data['score']) : null;
-            $lockedMatch->winner_side = $winnerSide;
-            $lockedMatch->status = 'completed';
-            $lockedMatch->ended_at = now();
-            $lockedMatch->version = $newVersion;
-            $lockedMatch->save();
-
-            // Increment games_played once when first completing
-            if ($prev['status'] !== MatchLifecycleStatus::Completed) {
-                $participantIds = array_merge((array) $lockedMatch->team_a, (array) $lockedMatch->team_b);
-                OpenPlayParticipant::query()
-                    ->whereIn('id', $participantIds)
-                    ->increment('games_played');
-
-                // Return players to waiting line (order adjusted during rotate())
-                $maxPos = (int) OpenPlayParticipant::query()
-                    ->where('open_play_session_id', $session->id)
-                    ->max('queue_position');
-
-                foreach ($participantIds as $offset => $pid) {
-                    OpenPlayParticipant::query()
-                        ->where('id', (int) $pid)
-                        ->update([
-                            'queue_state' => 'waiting',
-                            'queue_position' => $maxPos + $offset + 1,
-                        ]);
-                }
-            }
-
+        if (! $isFinished) {
             MatchResultAudit::query()->create([
                 'entity_type' => 'open_play_match',
-                'entity_id' => $lockedMatch->id,
+                'entity_id' => $recorded->id,
                 'actor_id' => $actor->id,
-                'action' => $isCorrection ? 'score_corrected' : 'result_submitted',
-                'previous_state' => $prev,
+                'action' => 'result_submitted',
+                'previous_state' => [
+                    'status' => $current->status,
+                    'score' => $current->score,
+                    'winner_side' => $current->winner_side,
+                ],
                 'new_state' => [
                     'status' => 'completed',
-                    'score' => $lockedMatch->score,
-                    'winner_side' => $winnerSide,
+                    'score' => $recorded->score,
+                    'winner_side' => $recorded->winner_side,
                 ],
             ]);
+        }
 
-            $this->tracker->recordUpsert('open_play_match', $lockedMatch->id, $session->tenant_id, $actor->id, $newVersion, [
-                'id' => (string) $lockedMatch->id,
-                'session_id' => (string) $session->id,
-                'status' => $lockedMatch->status,
-                'score' => $lockedMatch->score,
-                'winner_side' => $lockedMatch->winner_side,
-                'version' => $newVersion,
-            ]);
+        $this->tracker->recordUpsert('open_play_match', $recorded->id, $session->tenant_id, $actor->id, (int) $recorded->version, [
+            'id' => (string) $recorded->id,
+            'session_id' => (string) $session->id,
+            'status' => $recorded->status,
+            'score' => $recorded->score,
+            'winner_side' => $recorded->winner_side,
+            'version' => (int) $recorded->version,
+        ]);
 
-            return $this->buildPayload($session->fresh(), includePrivate: true);
-        });
+        return $this->buildPayload($session->fresh(), includePrivate: true);
     }
 
     /**
@@ -318,11 +300,15 @@ class OpenPlayBracketService
     public function rotateAfterMatch(OpenPlaySession $session, OpenPlayMatch $match, User $actor): array
     {
         if (! $this->canManage($actor, $session)) {
-            throw new AccessDeniedHttpException('Not authorized to rotate Open Play courts.');
+            throw new AccessDeniedHttpException("You don't have permission to rotate these courts.");
+        }
+
+        if ((int) $match->open_play_session_id !== (int) $session->id) {
+            throw new UnprocessableEntityHttpException("That match isn't part of this session.");
         }
 
         if ($match->status !== MatchLifecycleStatus::Completed || $match->winner_side === null) {
-            throw new UnprocessableEntityHttpException('Complete the match result before rotating.');
+            throw new UnprocessableEntityHttpException('Record the result before you rotate the court.');
         }
 
         return DB::transaction(function () use ($session, $match): array {
@@ -439,7 +425,7 @@ class OpenPlayBracketService
     public function setPublication(OpenPlaySession $session, User $actor, bool $publish, ?string $visibility = null): array
     {
         if (! $this->canManage($actor, $session)) {
-            throw new AccessDeniedHttpException('Not authorized to publish this Open Play scoreboard.');
+            throw new AccessDeniedHttpException("You don't have permission to share this scoreboard.");
         }
 
         if (empty($session->slug)) {
@@ -473,13 +459,14 @@ class OpenPlayBracketService
         $session->loadMissing(['tenant', 'courts']);
 
         $participants = OpenPlayParticipant::query()
-            ->with(['user:id,name'])
+            ->with(['user:id,name,avatar,gender', 'user.playerProfile'])
             ->where('open_play_session_id', $session->id)
             ->orderByRaw('CASE WHEN queue_position IS NULL THEN 999999 ELSE queue_position END ASC')
             ->orderBy('id')
             ->get();
 
-        $participantMap = $participants->keyBy('id');
+        // On the public board, someone who limited their profile shows a first name only.
+        $names = $participants->mapWithKeys(fn (OpenPlayParticipant $p): array => [(int) $p->id => PublicPlayer::card($p->user, $includePrivate)['name']]);
 
         $matches = OpenPlayMatch::query()
             ->with(['court:id,name'])
@@ -490,14 +477,10 @@ class OpenPlayBracketService
             ->get();
 
         $resolveTeam = static fn (array $ids): array => array_values(array_map(
-            static function ($id) use ($participantMap): array {
-                $p = $participantMap->get((int) $id);
-
-                return [
-                    'id' => (string) $id,
-                    'name' => $p?->user?->name ?? "Player #{$id}",
-                ];
-            },
+            static fn ($id): array => [
+                'id' => (string) $id,
+                'name' => $names->get((int) $id, "Player #{$id}"),
+            ],
             $ids
         ));
 
@@ -508,7 +491,7 @@ class OpenPlayBracketService
         $publicUrl = "{$publicBase}/open-play/{$slug}/matches"
             .($visibility === 'unlisted' && $shareToken ? "?token={$shareToken}" : '');
 
-        $standings = $this->computeOpenPlayStandings($participants, $matches);
+        $standings = $this->computeOpenPlayStandings($names, $matches);
         $lastUpdated = $matches->max('updated_at') ?? $session->updated_at;
 
         return [
@@ -525,7 +508,7 @@ class OpenPlayBracketService
                 'max_participants' => (int) $session->max_participants,
                 'venue' => [
                     'id' => $session->tenant_id !== null ? (string) $session->tenant_id : null,
-                    'name' => $session->tenant?->name ?? 'CourtFlex Venue',
+                    'name' => EventPlace::name($session),
                 ],
                 'courts' => $session->courts->map(fn ($c): array => [
                     'id' => (string) $c->id,
@@ -541,7 +524,7 @@ class OpenPlayBracketService
                 ->filter(fn (OpenPlayParticipant $p): bool => $p->queue_state === 'waiting' && ($p->status === 'checked_in' || $p->check_in_status === 'checked_in'))
                 ->map(fn (OpenPlayParticipant $p): array => [
                     'id' => (string) $p->id,
-                    'name' => $p->user?->name ?? 'Player',
+                    'name' => $names[(int) $p->id],
                     'games_played' => (int) ($p->games_played ?? 0),
                     'queue_position' => $p->queue_position,
                 ])->values()->all(),
@@ -748,17 +731,17 @@ class OpenPlayBracketService
     }
 
     /**
-     * @param  Collection<int, OpenPlayParticipant>  $participants
+     * @param  Collection<int, string>  $names  By participant id.
      * @param  Collection<int, OpenPlayMatch>  $matches
      * @return list<array<string, mixed>>
      */
-    private function computeOpenPlayStandings(Collection $participants, Collection $matches): array
+    private function computeOpenPlayStandings(Collection $names, Collection $matches): array
     {
         $stats = [];
-        foreach ($participants as $p) {
-            $stats[(int) $p->id] = [
-                'participant_id' => (string) $p->id,
-                'name' => $p->user?->name ?? 'Player',
+        foreach ($names as $id => $name) {
+            $stats[(int) $id] = [
+                'participant_id' => (string) $id,
+                'name' => $name,
                 'played' => 0,
                 'wins' => 0,
                 'losses' => 0,
@@ -766,7 +749,7 @@ class OpenPlayBracketService
         }
 
         foreach ($matches as $m) {
-            if ($m->status !== 'completed' || $m->winner_side === null) {
+            if ($m->status !== MatchLifecycleStatus::Completed || $m->winner_side === null) {
                 continue;
             }
             $winners = $m->winner_side === 0 ? (array) $m->team_a : (array) $m->team_b;

@@ -57,33 +57,14 @@ class FeedController extends Controller
     public function index(Request $request): JsonResponse
     {
         $input = $request->validate([
-            'category' => ['nullable', Rule::in(FeedPost::CATEGORIES)],
-            'mine' => ['nullable', 'boolean'],
             'before' => ['nullable', 'integer', 'min:1'],
         ]);
         $viewer = $this->viewer($request);
-        $query = FeedPost::query()->with(FeedView::WITH);
-
-        if (($input['mine'] ?? false) && $viewer !== null) {
-            // Their own list also shows what a moderator hid, and why.
-            $this->whereMine($query, $viewer);
-        } else {
-            FeedAccess::visibleTo($query, $viewer);
-        }
-
-        $query->when($input['category'] ?? null, fn (Builder $q, string $category): Builder => $q->where('category', $category));
-
-        // Pinned posts lead the first page, most important first, and stay out
-        // of the pages after it so nothing repeats.
-        $pinned = isset($input['before']) ? collect() : (clone $query)
-            ->where('is_pinned', true)
-            ->orderByDesc('priority')
-            ->orderByDesc('feed_posts.id')
-            ->limit(self::MAX_PINNED)
-            ->get();
-
-        $posts = $query
-            ->where('is_pinned', false)
+        // Community Feed displays only live Advertisements, visible to everyone,
+        // with full reactions, comments, shares, and sponsor mentions.
+        $posts = FeedPost::query()
+            ->with(FeedView::WITH)
+            ->whereHas('advertisement', fn (Builder $q): Builder => $q->showing())
             ->when($input['before'] ?? null, fn (Builder $q, mixed $before): Builder => $q->where('feed_posts.id', '<', (int) $before))
             ->orderByDesc('feed_posts.id')
             ->limit(self::PAGE_SIZE + 1)
@@ -91,7 +72,7 @@ class FeedController extends Controller
         $page = $posts->take(self::PAGE_SIZE);
 
         return $this->successResponse(
-            data: FeedView::posts($pinned->concat($page), $viewer),
+            data: FeedView::posts($page, $viewer),
             meta: ['next_cursor' => $posts->count() > self::PAGE_SIZE ? (string) $page->last()->id : null],
         );
     }
@@ -554,6 +535,16 @@ class FeedController extends Controller
     {
         if (! ctype_digit($id)) {
             return null;
+        }
+
+        // Live advertisements are readable by everyone, even if created by an account later changed.
+        $adPost = FeedPost::query()
+            ->with(FeedView::WITH)
+            ->whereHas('advertisement', fn (Builder $q): Builder => $q->showing())
+            ->find($id);
+
+        if ($adPost !== null) {
+            return $adPost;
         }
 
         $post = FeedAccess::visibleTo(FeedPost::query()->with(FeedView::WITH), $viewer)->find($id);

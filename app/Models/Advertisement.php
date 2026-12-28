@@ -18,6 +18,7 @@ class Advertisement extends Model
     protected $fillable = [
         'title',
         'tagline',
+        'body',
         'advertiser',
         'image_path',
         'link_url',
@@ -27,6 +28,7 @@ class Advertisement extends Model
         'starts_at',
         'ends_at',
         'created_by',
+        'feed_post_id',
     ];
 
     protected function casts(): array
@@ -42,6 +44,11 @@ class Advertisement extends Model
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    public function feedPost(): BelongsTo
+    {
+        return $this->belongsTo(FeedPost::class, 'feed_post_id');
     }
 
     /** Paused ads and anything outside its window never reaches the player app. */

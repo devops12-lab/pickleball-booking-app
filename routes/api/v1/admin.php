@@ -184,11 +184,6 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api
     Route::post('/announcements', [PlatformController::class, 'storeAnnouncement'])->name('announcements.store');
     Route::patch('/announcements/{announcement}', [PlatformController::class, 'updateAnnouncement'])->name('announcements.update');
     Route::post('/announcements/{announcement}/end', [PlatformController::class, 'endAnnouncement'])->name('announcements.end');
-    // Paid banners for the player home carousel.
-    Route::get('/advertisements', [AdvertisementController::class, 'adminIndex'])->name('advertisements.index');
-    Route::post('/advertisements', [AdvertisementController::class, 'store'])->name('advertisements.store');
-    Route::patch('/advertisements/{advertisement}', [AdvertisementController::class, 'update'])->name('advertisements.update');
-    Route::delete('/advertisements/{advertisement}', [AdvertisementController::class, 'destroy'])->name('advertisements.destroy');
     Route::get('/settings', [PlatformController::class, 'adminSettings'])->name('settings');
     Route::put('/settings', [PlatformController::class, 'updateSettings'])->name('settings.update');
     Route::get('/email-settings', [AdminEmailSettingsController::class, 'show'])->name('email_settings.show');
@@ -219,6 +214,12 @@ Route::middleware(['auth:sanctum', 'account.active', 'role:admin', 'throttle:api
 Route::middleware(['auth:sanctum', 'account.active', 'role:admin,sysadmin', 'throttle:api'])->group(function (): void {
     // Offline sync at a glance: outcomes over the last day, conflicts to review, devices holding unsent work.
     Route::get('/sync-health', [SyncHealthController::class, 'index'])->name('sync_health');
+
+    // Paid banners for the player home carousel and Community Feed (Admin & System Admin).
+    Route::get('/advertisements', [AdvertisementController::class, 'adminIndex'])->name('advertisements.index');
+    Route::post('/advertisements', [AdvertisementController::class, 'store'])->name('advertisements.store');
+    Route::patch('/advertisements/{advertisement}', [AdvertisementController::class, 'update'])->name('advertisements.update');
+    Route::delete('/advertisements/{advertisement}', [AdvertisementController::class, 'destroy'])->name('advertisements.destroy');
 
     // Community feed posts and moderation.
     Route::prefix('feed')->name('feed.')->group(function (): void {

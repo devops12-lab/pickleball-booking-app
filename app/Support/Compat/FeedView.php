@@ -25,6 +25,7 @@ class FeedView
 
     /** @var list<string> */
     public const WITH = [
+        'advertisement',
         'user.playerProfile', 'images', 'venue', 'court', 'authorVenue', 'authorClub',
         'tags.user.playerProfile', 'tags.user.tenantUsers.role', 'tags.user.tenantUsers.tenant',
     ];
@@ -45,19 +46,30 @@ class FeedView
         $clubs = FeedAccess::clubsByCreator($posts->flatMap(fn (FeedPost $post) => $post->tags->pluck('user_id'))->unique()->values()->all());
 
         return $posts->map(function (FeedPost $post) use ($liked, $manageable, $events, $reactionCounts, $clubs): array {
-            $canManage = $manageable[(int) $post->id];
+            $isAd = $post->advertisement !== null;
+            $canManage = $isAd ? false : $manageable[(int) $post->id];
+            $images = $post->images->map(fn (FeedPostImage $image): array => [
+                'url' => self::imageUrl((string) $image->path),
+                'width' => $image->width,
+                'height' => $image->height,
+            ])->all();
+
+            if ($images === [] && $post->advertisement !== null) {
+                $adImageUrl = AdvertisementView::imageUrl($post->advertisement);
+
+                if ($adImageUrl !== null) {
+                    $images = [['url' => $adImageUrl, 'width' => 1280, 'height' => 720]];
+                }
+            }
 
             return [
                 'id' => (string) $post->id,
-                'author' => self::author($post),
-                'category' => (string) $post->category,
+                'author' => $isAd ? ['type' => 'platform', 'slug' => null, ...self::official()] : self::author($post),
+                'category' => $isAd ? 'advertisement' : (string) $post->category,
                 'title' => $post->title,
                 'body' => (string) $post->body,
-                'images' => $post->images->map(fn (FeedPostImage $image): array => [
-                    'url' => self::imageUrl((string) $image->path),
-                    'width' => $image->width,
-                    'height' => $image->height,
-                ])->all(),
+                'advertiser' => $post->advertisement?->advertiser,
+                'images' => $images,
                 'visibility' => (string) $post->visibility,
                 'status' => (string) $post->status,
                 // Scheduled and expired are worked out from the dates.
@@ -79,7 +91,7 @@ class FeedView
                     'label' => (string) ($post->cta_label ?: 'Learn more'),
                     'url' => (string) $post->cta_url,
                 ],
-                'is_sponsored' => (bool) $post->is_sponsored,
+                'is_sponsored' => $isAd ? true : (bool) $post->is_sponsored,
                 'is_pinned' => (bool) $post->is_pinned,
                 'priority' => (int) $post->priority,
                 'tags' => self::tags($post, $clubs),

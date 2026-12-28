@@ -1,6 +1,12 @@
 <?php
 
 use App\Models\Advertisement;
+use App\Models\AppNotification;
+use App\Models\FeedPost;
+use App\Models\PlayerProfile;
+use App\Models\Role;
+use App\Models\Tenant;
+use App\Models\TenantUser;
 use App\Models\User;
 use Database\Seeders\PlatformAdminSeeder;
 use Database\Seeders\RolesAndPermissionsSeeder;
@@ -116,7 +122,7 @@ test('removing a banner deletes it', function (): void {
     $this->getJson('/api/v1/advertisements')->assertOk()->assertJsonCount(0, 'data');
 });
 
-test('only the super admin reaches the advertisement desk', function (): void {
+test('only admins and sysadmins reach the advertisement desk', function (): void {
     $player = User::create([
         'name' => 'Pat Player',
         'email' => 'pat@courtflex.test',
@@ -125,4 +131,94 @@ test('only the super admin reaches the advertisement desk', function (): void {
     ]);
 
     $this->actingAs($player)->getJson('/api/v1/admin/advertisements')->assertForbidden();
+
+    $sysadmin = User::factory()->create(['name' => 'Sam Sysadmin', 'account_status' => 'active']);
+    $platformTenant = Tenant::query()->where('slug', 'platform-admin')->first() ?? Tenant::factory()->create(['slug' => 'platform-admin', 'status' => 'active']);
+    $sysRole = Role::query()->where('name', 'sysadmin')->firstOrFail();
+    TenantUser::query()->create(['tenant_id' => $platformTenant->id, 'user_id' => $sysadmin->id, 'role_id' => $sysRole->id, 'status' => 'active']);
+
+    $this->actingAs($sysadmin)->getJson('/api/v1/admin/advertisements')->assertOk();
+});
+
+test('community feed shows only live advertisements posted as CourtFlex Official with sponsor mentions and full engagement', function (): void {
+    // Non-advertisement feed post should NOT appear in Community Feed.
+    FeedPost::factory()->platform()->create(['body' => 'Regular non-ad post']);
+
+    // Create a taggable sponsor (venue owner) plus player, staff, and organizer accounts.
+    $venue = Tenant::factory()->create(['name' => 'Dinks Arena', 'status' => 'active']);
+    $owner = User::factory()->create(['name' => 'Olivia Owner', 'account_status' => 'active']);
+    TenantUser::factory()->owner()->create(['tenant_id' => $venue->id, 'user_id' => $owner->id]);
+
+    $staff = User::factory()->create(['name' => 'Steve Staff', 'account_status' => 'active']);
+    TenantUser::factory()->staff()->create(['tenant_id' => $venue->id, 'user_id' => $staff->id, 'staff_role' => 'front_desk']);
+
+    $organizer = User::factory()->create(['name' => 'Owen Organizer', 'account_status' => 'active', 'organizer_status' => 'approved']);
+    $player = User::factory()->create(['name' => 'Pia Player', 'account_status' => 'active']);
+    PlayerProfile::query()->create(['user_id' => $player->id, 'display_name' => 'Pia Player', 'visibility' => 'public']);
+
+    // Sysadmin creates a new advertisement tagging the sponsor.
+    $sysadmin = User::factory()->create(['name' => 'Secret Sysadmin', 'account_status' => 'active']);
+    $platformTenant = Tenant::query()->where('slug', 'platform-admin')->first() ?? Tenant::factory()->create(['slug' => 'platform-admin', 'status' => 'active']);
+    $sysRole = Role::query()->where('name', 'sysadmin')->firstOrFail();
+    TenantUser::query()->create(['tenant_id' => $platformTenant->id, 'user_id' => $sysadmin->id, 'role_id' => $sysRole->id, 'status' => 'active']);
+
+    $created = $this->actingAs($sysadmin)->postJson('/api/v1/admin/advertisements', [
+        'title' => 'Weekend Smash Promo',
+        'body' => 'Join us this weekend for discounted courts!',
+        'advertiser' => 'Dinks Arena',
+        'image_url' => 'https://example.test/promo.jpg',
+        'link_url' => '/venues/dinks-arena',
+        'cta_label' => 'Book now',
+        'is_active' => true,
+        'tags' => [$owner->id],
+    ])->assertCreated();
+
+    $adId = $created->json('data.id');
+    $postId = $created->json('data.feed_post_id');
+    expect($postId)->not->toBeNull();
+    $created->assertJsonPath('data.tags.0.name', 'Olivia Owner');
+
+    // Tagged sponsor is notified.
+    expect(AppNotification::query()->where('user_id', $owner->id)->where('type', 'feed.tagged')->count())->toBe(1);
+
+    // Public visitor sees ONLY the advertisement in Community Feed, posted as CourtFlex Official (never sysadmin credentials).
+    $feed = $this->getJson('/api/v1/feed')->assertOk()->assertJsonCount(1, 'data');
+    $feed->assertJsonPath('data.0.id', $postId)
+        ->assertJsonPath('data.0.title', 'Weekend Smash Promo')
+        ->assertJsonPath('data.0.body', 'Join us this weekend for discounted courts!')
+        ->assertJsonPath('data.0.advertiser', 'Dinks Arena')
+        ->assertJsonPath('data.0.author.name', 'CourtFlex Official')
+        ->assertJsonPath('data.0.author.id', '')
+        ->assertJsonPath('data.0.author.is_official', true)
+        ->assertJsonPath('data.0.tags.0.name', 'Olivia Owner')
+        ->assertJsonPath('data.0.images.0.url', 'https://example.test/promo.jpg');
+
+    // Players, owners, staff, and organizers can react, comment, and share.
+    foreach ([$player, $owner, $staff, $organizer] as $actor) {
+        $this->actingAs($actor)->putJson("/api/v1/feed/{$postId}/reaction", ['type' => 'like'])->assertOk();
+        $this->actingAs($actor)->postJson("/api/v1/feed/{$postId}/comments", ['body' => "Great promo from {$actor->name}!"])->assertCreated();
+        $this->actingAs($actor)->postJson("/api/v1/feed/{$postId}/shares", ['channel' => 'copy_link'])->assertOk();
+    }
+
+    $this->getJson("/api/v1/feed/{$postId}")
+        ->assertOk()
+        ->assertJsonPath('data.reactions_count', 4)
+        ->assertJsonPath('data.comments_count', 4)
+        ->assertJsonPath('data.shares_count', 4);
+
+    // Updating the advertisement can add/update sponsor tags (works for existing/old ads too).
+    $this->actingAs($this->admin)->patchJson("/api/v1/admin/advertisements/{$adId}", [
+        'title' => 'Weekend Smash Promo Updated',
+        'tags' => [$owner->id, $organizer->id],
+    ])->assertOk()->assertJsonCount(2, 'data.tags');
+
+    expect(AppNotification::query()->where('user_id', $organizer->id)->where('type', 'feed.tagged')->count())->toBe(1);
+
+    // Pausing removes it from Community Feed.
+    $this->actingAs($this->admin)->patchJson("/api/v1/admin/advertisements/{$adId}", [
+        'title' => 'Weekend Smash Promo Updated',
+        'is_active' => false,
+    ])->assertOk();
+
+    $this->getJson('/api/v1/feed')->assertOk()->assertJsonCount(0, 'data');
 });

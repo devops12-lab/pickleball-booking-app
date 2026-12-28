@@ -6,9 +6,13 @@ use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesPlatformAdmin;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\Advertisement;
+use App\Models\FeedPost;
+use App\Models\User;
+use App\Services\FeedService;
 use App\Services\FileUploadService;
 use App\Support\Compat\AdminView;
 use App\Support\Compat\AdvertisementView;
+use App\Support\FeedAccess;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -16,8 +20,9 @@ use Illuminate\Support\Facades\Validator;
 use Symfony\Component\HttpFoundation\Response;
 
 /**
- * Paid banners on the player home carousel. The Super Admin configures the
- * photo, the copy and the link; the player app reads only what is showing.
+ * Paid banners on the player home carousel and interactive posts in the
+ * Community Feed. Admins and System Admins configure the photo, copy, sponsor
+ * tags, and link; everyone sees what is showing, posted as CourtFlex Official.
  */
 class AdvertisementController extends Controller
 {
@@ -29,6 +34,15 @@ class AdvertisementController extends Controller
     private const IMAGE_DIRECTORY = 'advertisements';
 
     private const STATUS_RANK = ['live' => 0, 'scheduled' => 1, 'paused' => 2, 'ended' => 3];
+
+    /** @var list<string> */
+    private const ADMIN_WITH = [
+        'feedPost.tags.user.playerProfile',
+        'feedPost.tags.user.tenantUsers.role',
+        'feedPost.tags.user.tenantUsers.tenant',
+    ];
+
+    public function __construct(private FeedService $feed) {}
 
     public function index(): JsonResponse
     {
@@ -46,13 +60,14 @@ class AdvertisementController extends Controller
 
     public function adminIndex(): JsonResponse
     {
-        if ($denied = $this->denyUnlessPlatformAdmin()) {
+        if ($denied = $this->denyUnlessPlatformStaff()) {
             return $denied;
         }
 
         $now = CarbonImmutable::now();
 
         $rows = Advertisement::query()
+            ->with(self::ADMIN_WITH)
             ->orderBy('sort_order')
             ->orderBy('id')
             ->get()
@@ -62,16 +77,20 @@ class AdvertisementController extends Controller
                     ?: $a->sort_order <=> $b->sort_order
                     ?: $a->id <=> $b->id;
             })
-            ->values()
-            ->map(fn (Advertisement $advertisement): array => AdvertisementView::advertisement($advertisement))
-            ->all();
+            ->values();
 
-        return $this->successResponse(data: $rows);
+        $clubs = FeedAccess::clubsByCreator(
+            $rows->flatMap(fn (Advertisement $ad) => $ad->feedPost?->tags->pluck('user_id') ?? collect())->unique()->values()->all(),
+        );
+
+        return $this->successResponse(
+            data: $rows->map(fn (Advertisement $advertisement): array => AdvertisementView::advertisement($advertisement, $clubs))->all(),
+        );
     }
 
     public function store(Request $request): JsonResponse
     {
-        if ($denied = $this->denyUnlessPlatformAdmin()) {
+        if ($denied = $this->denyUnlessPlatformStaff()) {
             return $denied;
         }
 
@@ -82,9 +101,12 @@ class AdvertisementController extends Controller
         }
 
         $values = $input['values'];
+        /** @var User $actor */
+        $actor = $request->user();
         $advertisement = new Advertisement([
             'title' => $values['title'],
             'tagline' => $values['tagline'],
+            'body' => $values['body'],
             'advertiser' => $values['advertiser'],
             'link_url' => $values['link_url'],
             'cta_label' => $values['cta_label'],
@@ -92,15 +114,17 @@ class AdvertisementController extends Controller
             'sort_order' => $values['sort_order'],
             'starts_at' => $values['starts_at'],
             'ends_at' => $values['ends_at'],
-            'created_by' => $request->user()?->id,
+            'created_by' => $actor->id,
         ]);
 
         $advertisement->image_path = $this->storeImage($request, $values['image_url']);
         $advertisement->save();
 
+        $this->syncFeedPost($advertisement, $actor, $values['tags'] ?? []);
+
         AdminView::writeAudit(
             action: 'advertisement.created',
-            summary: 'Added "'.$advertisement->title.'" to the home carousel'
+            summary: 'Added "'.$advertisement->title.'" to the home carousel and community feed'
                 .($advertisement->advertiser !== null ? ' for '.$advertisement->advertiser : ''),
             type: 'advertisement',
             id: (int) $advertisement->id,
@@ -109,7 +133,7 @@ class AdvertisementController extends Controller
         );
 
         return $this->successResponse(
-            data: AdvertisementView::advertisement($advertisement->fresh()),
+            data: AdvertisementView::advertisement($advertisement->fresh(self::ADMIN_WITH)),
             message: 'Advertisement added.',
             code: Response::HTTP_CREATED,
         );
@@ -117,11 +141,11 @@ class AdvertisementController extends Controller
 
     public function update(Request $request, string $advertisement): JsonResponse
     {
-        if ($denied = $this->denyUnlessPlatformAdmin()) {
+        if ($denied = $this->denyUnlessPlatformStaff()) {
             return $denied;
         }
 
-        $row = Advertisement::query()->find($advertisement);
+        $row = Advertisement::query()->with(self::ADMIN_WITH)->find($advertisement);
 
         if ($row === null) {
             return $this->errorResponse("This advertisement doesn't exist.", code: Response::HTTP_NOT_FOUND);
@@ -143,6 +167,7 @@ class AdvertisementController extends Controller
         $row->fill([
             'title' => $values['title'],
             'tagline' => $values['tagline'],
+            'body' => $values['body'],
             'advertiser' => $values['advertiser'],
             'link_url' => $values['link_url'],
             'cta_label' => $values['cta_label'],
@@ -153,9 +178,13 @@ class AdvertisementController extends Controller
         ]);
         $row->save();
 
+        /** @var User $actor */
+        $actor = $request->user();
+        $this->syncFeedPost($row, $actor, $values['tags']);
+
         AdminView::writeAudit(
             action: 'advertisement.updated',
-            summary: 'Edited "'.$row->title.'" on the home carousel',
+            summary: 'Edited "'.$row->title.'" on the home carousel and community feed',
             type: 'advertisement',
             id: (int) $row->id,
             name: (string) $row->title,
@@ -163,18 +192,18 @@ class AdvertisementController extends Controller
         );
 
         return $this->successResponse(
-            data: AdvertisementView::advertisement($row->fresh()),
+            data: AdvertisementView::advertisement($row->fresh(self::ADMIN_WITH)),
             message: 'Advertisement saved.',
         );
     }
 
     public function destroy(string $advertisement): JsonResponse
     {
-        if ($denied = $this->denyUnlessPlatformAdmin()) {
+        if ($denied = $this->denyUnlessPlatformStaff()) {
             return $denied;
         }
 
-        $row = Advertisement::query()->find($advertisement);
+        $row = Advertisement::query()->with('feedPost')->find($advertisement);
 
         if ($row === null) {
             return $this->errorResponse("This advertisement doesn't exist.", code: Response::HTTP_NOT_FOUND);
@@ -183,11 +212,16 @@ class AdvertisementController extends Controller
         $this->deleteStoredImage($row);
         $name = (string) $row->title;
         $id = (int) $row->id;
+        $feedPost = $row->feedPost;
         $row->delete();
+
+        if ($feedPost !== null) {
+            $this->feed->deletePost($feedPost);
+        }
 
         AdminView::writeAudit(
             action: 'advertisement.deleted',
-            summary: 'Removed "'.$name.'" from the home carousel',
+            summary: 'Removed "'.$name.'" from the home carousel and community feed',
             type: 'advertisement',
             id: $id,
             name: $name,
@@ -212,14 +246,57 @@ class AdvertisementController extends Controller
             $errors['title'] = ['Give the banner a headline of up to 80 characters.'];
         }
 
-        $tagline = $this->nullableString($request->input('tagline'));
+        $tagline = $request->has('tagline')
+            ? $this->nullableString($request->input('tagline'))
+            : $advertisement?->tagline;
         if ($tagline !== null && mb_strlen($tagline) > 160) {
             $errors['tagline'] = ['Keep the supporting line under 160 characters.'];
         }
 
-        $advertiser = $this->nullableString($request->input('advertiser'));
+        $body = $request->has('body')
+            ? $this->nullableMultilineString($request->input('body'))
+            : $advertisement?->body;
+        if ($body !== null && mb_strlen($body) > 2000) {
+            $errors['body'] = ['Keep the post message under 2,000 characters.'];
+        }
+
+        $advertiser = $request->has('advertiser')
+            ? $this->nullableString($request->input('advertiser'))
+            : $advertisement?->advertiser;
         if ($advertiser !== null && mb_strlen($advertiser) > 80) {
             $errors['advertiser'] = ['Keep the advertiser name under 80 characters.'];
+        }
+
+        $tags = null;
+        if ($request->has('tags') || $request->boolean('tags_cleared')) {
+            $rawTags = $request->boolean('tags_cleared') ? [] : $request->input('tags', []);
+
+            if (! is_array($rawTags)) {
+                $errors['tags'] = ['Choose valid sponsors to tag.'];
+            } else {
+                $ids = [];
+                $invalid = false;
+
+                foreach ($rawTags as $rawId) {
+                    if (is_int($rawId) || (is_string($rawId) && ctype_digit($rawId))) {
+                        $ids[] = (int) $rawId;
+                    } else {
+                        $invalid = true;
+                    }
+                }
+
+                $ids = array_values(array_unique($ids));
+
+                if ($invalid) {
+                    $errors['tags'] = ['Choose valid sponsors to tag.'];
+                } elseif (count($ids) > FeedAccess::MAX_TAGS) {
+                    $errors['tags'] = ['Tag up to '.FeedAccess::MAX_TAGS.' sponsors.'];
+                } elseif ($ids !== [] && FeedAccess::taggable()->whereIn('id', $ids)->count() !== count($ids)) {
+                    $errors['tags'] = ['Tag players, venue owners and organizers with an active account.'];
+                } else {
+                    $tags = $ids;
+                }
+            }
         }
 
         $ctaLabel = $this->nullableString($request->input('cta_label')) ?? 'Learn more';
@@ -316,6 +393,7 @@ class AdvertisementController extends Controller
             'values' => [
                 'title' => $title,
                 'tagline' => $tagline,
+                'body' => $body,
                 'advertiser' => $advertiser,
                 'link_url' => $linkUrl,
                 'cta_label' => $ctaLabel,
@@ -324,8 +402,66 @@ class AdvertisementController extends Controller
                 'starts_at' => $startsAt,
                 'ends_at' => $endsAt,
                 'image_url' => $imageUrl,
+                'tags' => $tags,
             ],
         ];
+    }
+
+    /**
+     * Keep a 1-to-1 CourtFlex Official FeedPost synced with this advertisement
+     * so players, owners, staff, and organizers can react, comment, and share,
+     * and tagged sponsors receive notifications when the advertisement is live.
+     *
+     * @param  list<int>|null  $tagIds  Null leaves existing tags untouched.
+     */
+    private function syncFeedPost(Advertisement $advertisement, User $actor, ?array $tagIds): FeedPost
+    {
+        $postBody = $advertisement->body ?: ($advertisement->tagline ?: $advertisement->title);
+        $attributes = [
+            'author_type' => 'platform',
+            'author_id' => 0,
+            'category' => 'advertisement',
+            'title' => $advertisement->title,
+            'body' => $postBody,
+            'visibility' => 'public',
+            'status' => $advertisement->is_active ? 'published' : 'archived',
+            'published_at' => $advertisement->starts_at,
+            'expires_at' => $advertisement->ends_at,
+            'cta_label' => $advertisement->link_url ? ($advertisement->cta_label ?: 'Learn more') : null,
+            'cta_url' => $advertisement->link_url,
+            'is_sponsored' => true,
+            'is_pinned' => false,
+            'priority' => 0,
+        ];
+
+        $post = $advertisement->feedPost;
+
+        if ($post === null) {
+            $post = $this->feed->publish($actor, $attributes, [], $tagIds ?? []);
+            $advertisement->forceFill(['feed_post_id' => $post->id])->saveQuietly();
+        } else {
+            if ($post->body !== $postBody || $post->title !== $advertisement->title) {
+                $attributes['edited_at'] = now();
+            }
+
+            $this->feed->savePost($post, $attributes, $tagIds);
+        }
+
+        $post->refresh();
+        $this->feed->notifyTags($post);
+
+        return $post;
+    }
+
+    private function nullableMultilineString(mixed $value): ?string
+    {
+        if (! is_string($value)) {
+            return null;
+        }
+
+        $trimmed = trim(str_replace("\r\n", "\n", $value));
+
+        return $trimmed === '' ? null : $trimmed;
     }
 
     private function storeImage(Request $request, ?string $imageUrl): string

@@ -3,7 +3,9 @@
 namespace App\Support\Compat;
 
 use App\Models\Advertisement;
+use App\Models\Club;
 use App\Services\FileUploadService;
+use App\Support\FeedAccess;
 use Carbon\CarbonImmutable;
 
 /**
@@ -32,14 +34,34 @@ class AdvertisementView
     }
 
     /**
-     * Everything the Super Admin desk lists and edits.
+     * Everything the Admin & Sysadmin desk lists and edits.
      *
+     * @param  array<int, Club>|null  $clubs
      * @return array<string, mixed>
      */
-    public static function advertisement(Advertisement $advertisement): array
+    public static function advertisement(Advertisement $advertisement, ?array $clubs = null): array
     {
+        $post = $advertisement->feedPost;
+        $tags = [];
+
+        if ($post !== null) {
+            $post->loadMissing(['tags.user.playerProfile', 'tags.user.tenantUsers.role', 'tags.user.tenantUsers.tenant']);
+            $activeTags = $post->tags->filter(fn ($tag): bool => $tag->user !== null && $tag->user->isActive());
+            $clubs ??= FeedAccess::clubsByCreator($activeTags->pluck('user_id')->map(fn ($id): int => (int) $id)->unique()->values()->all());
+            $tags = $activeTags
+                ->map(fn ($tag): array => FeedAccess::taggedPerson($tag->user, $clubs))
+                ->values()
+                ->all();
+        }
+
         return [
             ...self::banner($advertisement),
+            'body' => $advertisement->body,
+            'feed_post_id' => $advertisement->feed_post_id === null ? null : (string) $advertisement->feed_post_id,
+            'tags' => $tags,
+            'reactions_count' => (int) ($post?->reactions_count ?? 0),
+            'comments_count' => (int) ($post?->comments_count ?? 0),
+            'shares_count' => (int) ($post?->shares_count ?? 0),
             'is_active' => (bool) $advertisement->is_active,
             'sort_order' => (int) $advertisement->sort_order,
             'starts_at' => $advertisement->starts_at->toIso8601String(),

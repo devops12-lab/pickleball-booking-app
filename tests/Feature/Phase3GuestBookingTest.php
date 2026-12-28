@@ -352,3 +352,28 @@ test('a walk-in without a player or guest name is refused', function (): void {
         ->assertStatus(422)
         ->assertJsonPath('errors.guest_name.0', 'Pick a player or enter the guest name.');
 });
+
+test('a guest cancelling through the public address follows the venue rules', function (int $startsInMinutes, int $status, string $after): void {
+    $start = now()->addMinutes($startsInMinutes);
+    $booking = Booking::create([
+        'booking_reference' => 'GUESTX01',
+        'tenant_id' => $this->tenant->id,
+        'court_id' => $this->court->id,
+        'guest_name' => 'Guest Person',
+        'guest_email' => 'guest@example.test',
+        'source' => 'guest_web',
+        'starts_at' => $start,
+        'ends_at' => $start->copy()->addHour(),
+        'status' => 'confirmed',
+        'total_amount' => 300,
+    ]);
+
+    $this->postJson('/api/v1/public/guest-bookings/cancel', ['booking_code' => 'GUESTX01', 'email' => 'guest@example.test'])
+        ->assertStatus($status);
+
+    expect($booking->fresh()->status)->toBe($after);
+})->with([
+    'well ahead' => [60 * 24 * 7, 200, 'cancelled'],
+    'already started' => [-30, 409, 'confirmed'],
+    'past the cutoff' => [5, 409, 'confirmed'],
+]);

@@ -185,6 +185,7 @@ class MePayload
             'gender' => ($isAdmin || $isSysadmin) ? null : Contract::normalizeGender($user->gender),
             'avatar_url' => Contract::avatarUrl($user->avatar),
             'auth_provider' => $user->auth_provider === User::AUTH_PROVIDER_GOOGLE ? User::AUTH_PROVIDER_GOOGLE : User::AUTH_PROVIDER_PASSWORD,
+            'two_step_enabled' => (bool) $user->mfa_enabled,
             'global_roles' => $globalRoles,
             'is_organizer' => $isOrganizer,
             'pending_owner' => $user->isPendingOwnerSignup(),

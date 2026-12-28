@@ -11,7 +11,6 @@ use App\Http\Traits\ApiResponse;
 use App\Services\Auth\AuthenticationService;
 use App\Services\Auth\PasswordResetService;
 use App\Services\Auth\TokenManagementService;
-use App\Services\Auth\TotpService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
@@ -23,8 +22,7 @@ class SysadminAuthController extends Controller
 
     public function __construct(
         protected AuthenticationService $authService,
-        protected TokenManagementService $tokenService,
-        protected TotpService $totpService
+        protected TokenManagementService $tokenService
     ) {}
 
     /**
@@ -37,27 +35,9 @@ class SysadminAuthController extends Controller
         $user = $this->authService->attempt(
             email: $validated['email'],
             password: $validated['password'],
-            role: 'sysadmin'
+            role: 'sysadmin',
+            mfaCode: $validated['mfa_code'] ?? null
         );
-
-        if ($user->mfa_enabled) {
-            $code = (string) ($validated['mfa_code'] ?? '');
-
-            if ($code === '') {
-                return $this->errorResponse(
-                    message: 'MFA challenge required. Please provide a valid 6-digit MFA code.',
-                    code: Response::HTTP_UNPROCESSABLE_ENTITY
-                );
-            }
-
-            if (! $this->totpService->verify((string) $user->mfa_secret, $code)) {
-                return $this->errorResponse(
-                    message: 'Invalid MFA code provided.',
-                    errors: ['mfa_code' => ['The provided MFA code is invalid or expired.']],
-                    code: Response::HTTP_UNPROCESSABLE_ENTITY
-                );
-            }
-        }
 
         $response = $this->authService->buildAuthResponse(
             user: $user,

@@ -406,6 +406,13 @@ docker compose exec app php artisan db:seed --force
 docker compose exec app php artisan admin:create
 ```
 
+Turn on two-step sign-in for every admin account before going live. Admins do it themselves under **Profile → Two-step sign-in**; system administrators use the first command below. The second one lets an admin back in after losing their phone:
+
+```bash
+docker compose exec app php artisan admin:two-step sysadmin@example.com
+docker compose exec app php artisan admin:two-step admin@example.com --disable
+```
+
 ---
 
 ## Step 9: Configure Nginx Proxy Manager & Free HTTPS (Let's Encrypt)

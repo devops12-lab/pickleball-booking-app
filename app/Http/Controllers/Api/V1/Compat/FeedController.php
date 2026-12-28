@@ -105,8 +105,7 @@ class FeedController extends Controller
     }
 
     /**
-     * Posts and ads this person can read that went live since they last opened
-     * the feed, including the sponsored ads shown between posts. Their own posts don't count.
+     * Live advertisements that went live since this person last opened the feed.
      */
     public function unreadCount(Request $request): JsonResponse
     {
@@ -114,15 +113,7 @@ class FeedController extends Controller
         $user = $request->user();
         $since = $user->feed_seen_at ?? now()->subDays(self::FIRST_VISIT_DAYS);
 
-        $count = FeedAccess::visibleTo(FeedPost::query(), $user)
-            ->where('feed_posts.user_id', '!=', $user->id)
-            ->where(fn (Builder $q): Builder => $q
-                ->where('feed_posts.published_at', '>', $since)
-                ->orWhere(fn (Builder $now): Builder => $now
-                    ->whereNull('feed_posts.published_at')
-                    ->where('feed_posts.created_at', '>', $since)))
-            ->count();
-        $count += Advertisement::query()->showing()->where('starts_at', '>', $since)->count();
+        $count = Advertisement::query()->showing()->where('starts_at', '>', $since)->count();
 
         return $this->successResponse(data: ['count' => min($count, self::MAX_UNREAD + 1), 'max' => self::MAX_UNREAD]);
     }

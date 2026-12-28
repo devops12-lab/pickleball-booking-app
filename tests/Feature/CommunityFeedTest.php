@@ -460,17 +460,10 @@ describe('moderation', function (): void {
     });
 });
 
-describe('new posts count', function (): void {
-    test('the count covers posts this person can read that went live since they last opened the feed', function (): void {
+describe('new advertisements count', function (): void {
+    test('the count covers only live advertisements that started since they last opened the feed', function (): void {
         $this->player->forceFill(['feed_seen_at' => now()->subHour()])->save();
-        FeedPost::factory()->platform()->create(['published_at' => now()->subDay(), 'body' => 'Seen already']);
-        FeedPost::factory()->platform()->create(['body' => 'New for everyone']);
-        FeedPost::factory()->platform()->create(['category' => 'advertisement', 'visibility' => 'members', 'body' => 'New ad']);
-        FeedPost::factory()->platform()->create(['status' => 'draft']);
-        FeedPost::factory()->platform()->hidden()->create();
-        FeedPost::factory()->platform()->create(['published_at' => now()->addDay()]);
-        FeedPost::factory()->platform()->create(['published_at' => now()->subMinutes(30), 'expires_at' => now()->subMinute()]);
-        FeedPost::factory()->create(['user_id' => $this->player->id, 'body' => 'My own post']);
+        FeedPost::factory()->platform()->create(['body' => 'Feed post should not count']);
         $ad = fn (array $overrides): Advertisement => Advertisement::create([
             'title' => 'Night play', 'advertiser' => 'Metro Pickleball Club', 'image_path' => 'https://example.test/court.jpg',
             'is_active' => true, 'sort_order' => 1, 'starts_at' => now()->subMinutes(5), ...$overrides,
@@ -478,26 +471,38 @@ describe('new posts count', function (): void {
         $ad([]);
         $ad(['starts_at' => now()->subDay()]);
         $ad(['is_active' => false]);
+        $ad(['starts_at' => now()->addDay()]);
+        $ad(['starts_at' => now()->subMinutes(30), 'ends_at' => now()->subMinute()]);
 
         $this->actingAs($this->player)->getJson('/api/v1/feed/unread-count')
-            ->assertOk()->assertJsonPath('data.count', 3)->assertJsonPath('data.max', 99);
+            ->assertOk()->assertJsonPath('data.count', 1)->assertJsonPath('data.max', 99);
     });
 
-    test('opening the feed clears the count until something new is posted', function (): void {
-        FeedPost::factory()->platform()->create();
+    test('opening the feed clears the count until a new advertisement starts', function (): void {
+        $ad = fn (): Advertisement => Advertisement::create([
+            'title' => 'Night play', 'advertiser' => 'Metro Pickleball Club', 'image_path' => 'https://example.test/court.jpg',
+            'is_active' => true, 'sort_order' => 1, 'starts_at' => now()->subSeconds(5),
+        ]);
+        $ad();
         $this->actingAs($this->player)->getJson('/api/v1/feed/unread-count')->assertJsonPath('data.count', 1);
 
         $this->actingAs($this->player)->postJson('/api/v1/feed/seen')->assertOk()->assertJsonPath('data.count', 0);
         $this->actingAs($this->player)->getJson('/api/v1/feed/unread-count')->assertJsonPath('data.count', 0);
 
         $this->travel(1)->minutes();
-        FeedPost::factory()->platform()->create();
+        $ad();
         $this->actingAs($this->player)->getJson('/api/v1/feed/unread-count')->assertJsonPath('data.count', 1);
     });
 
-    test('someone who never opened the feed counts the last week of posts', function (): void {
-        FeedPost::factory()->platform()->create(['published_at' => now()->subDays(8)]);
-        FeedPost::factory()->platform()->create(['published_at' => now()->subDays(2)]);
+    test('someone who never opened the feed counts the last week of live advertisements', function (): void {
+        Advertisement::create([
+            'title' => 'Old ad', 'advertiser' => 'Club', 'image_path' => 'https://example.test/old.jpg',
+            'is_active' => true, 'sort_order' => 1, 'starts_at' => now()->subDays(8),
+        ]);
+        Advertisement::create([
+            'title' => 'Recent ad', 'advertiser' => 'Club', 'image_path' => 'https://example.test/new.jpg',
+            'is_active' => true, 'sort_order' => 2, 'starts_at' => now()->subDays(2),
+        ]);
 
         $this->actingAs($this->player)->getJson('/api/v1/feed/unread-count')->assertJsonPath('data.count', 1);
     });

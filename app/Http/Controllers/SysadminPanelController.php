@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\User;
 use App\Services\AuditLogService;
+use App\Services\Auth\MfaService;
 use App\Services\Sysadmin\SystemConfigService;
 use App\Services\Sysadmin\SystemHealthService;
 use Illuminate\Http\RedirectResponse;
@@ -17,6 +18,7 @@ class SysadminPanelController extends Controller
         private readonly SystemHealthService $health,
         private readonly SystemConfigService $config,
         private readonly AuditLogService $auditLogs,
+        private readonly MfaService $mfa,
     ) {}
 
     public function showLogin(Request $request): Response|RedirectResponse
@@ -65,6 +67,22 @@ class SysadminPanelController extends Controller
             return back()
                 ->withInput($request->only('email'))
                 ->withErrors(['email' => 'This account does not have System Operations Administrator (sysadmin) access.']);
+        }
+
+        $refusal = $this->mfa->refusal($user, $request->input('mfa_code'));
+
+        if ($refusal !== null) {
+            if ($request->filled('mfa_code')) {
+                $this->auditLogs->log(action: 'sysadmin.panel.mfa_failed', user: $user);
+            }
+
+            Auth::guard('sysadmin')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+
+            return back()
+                ->withInput($request->only('email'))
+                ->withErrors(['mfa_code' => $refusal]);
         }
 
         $request->session()->regenerate();

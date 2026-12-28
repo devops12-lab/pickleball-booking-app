@@ -8,21 +8,25 @@ use App\Services\AuditLogService;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Validation\ValidationException;
 
 class AuthenticationService
 {
     public function __construct(
         protected RoleAuthenticationService $roleAuthService,
         protected TokenManagementService $tokenService,
-        protected AuditLogService $auditLogService
+        protected AuditLogService $auditLogService,
+        protected MfaService $mfa
     ) {}
 
     /**
      * Authenticate user credentials against a specific role portal.
      *
-     * @throws AuthenticationException|AuthorizationException
+     * An account with two-step sign-in is refused on every portal unless its code is given.
+     *
+     * @throws AuthenticationException|AuthorizationException|ValidationException
      */
-    public function attempt(string $email, string $password, string $role, ?int $tenantId = null): User
+    public function attempt(string $email, string $password, string $role, ?int $tenantId = null, ?string $mfaCode = null): User
     {
         $user = User::where('email', strtolower(trim($email)))->first();
 
@@ -63,6 +67,20 @@ class AuthenticationService
             );
 
             throw new AuthorizationException("Access denied: Your account is not authorized as [{$role}].");
+        }
+
+        $refusal = $this->mfa->refusal($user, $mfaCode);
+
+        if ($refusal !== null) {
+            if ($mfaCode !== null) {
+                $this->auditLogService->log(
+                    action: 'auth.mfa_failed',
+                    user: $user,
+                    oldValues: ['attempted_role' => $role]
+                );
+            }
+
+            throw ValidationException::withMessages(['mfa_code' => [$refusal]]);
         }
 
         $this->auditLogService->log(

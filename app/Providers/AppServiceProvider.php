@@ -317,7 +317,10 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('login', function (Request $request) {
             $email = strtolower((string) $request->input('email', ''));
 
-            return Limit::perMinute(10)->by($email.'|'.$request->ip());
+            return [
+                Limit::perMinute(10)->by($email.'|'.$request->ip()),
+                Limit::perMinute(60)->by('login-ip|'.$request->ip()),
+            ];
         });
 
         // Auth Registration: 10 requests/minute per email & IP + 60/min burst per IP
@@ -335,7 +338,10 @@ class AppServiceProvider extends ServiceProvider
         RateLimiter::for('forgot-password', function (Request $request) {
             $email = strtolower((string) $request->input('email', ''));
 
-            return Limit::perMinute(5)->by($email.'|'.$request->ip());
+            return [
+                Limit::perMinute(5)->by($email.'|'.$request->ip()),
+                Limit::perMinute(30)->by('forgot-ip|'.$request->ip()),
+            ];
         });
 
         // Password Reset: 10 requests/minute per email & IP

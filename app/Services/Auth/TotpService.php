@@ -17,6 +17,33 @@ class TotpService
     private const DIGITS = 6;
 
     /**
+     * A new 128-bit key, as the 26 Base32 characters authenticator apps accept.
+     */
+    public function generateSecret(): string
+    {
+        $bits = '';
+        foreach (str_split(random_bytes(16)) as $byte) {
+            $bits .= str_pad(decbin(ord($byte)), 8, '0', STR_PAD_LEFT);
+        }
+
+        $secret = '';
+        foreach (str_split($bits, 5) as $chunk) {
+            $secret .= self::BASE32_ALPHABET[(int) bindec(str_pad($chunk, 5, '0'))];
+        }
+
+        return $secret;
+    }
+
+    /**
+     * The address authenticator apps read from a QR code.
+     */
+    public function uri(string $secret, string $account, string $issuer): string
+    {
+        return 'otpauth://totp/'.rawurlencode($issuer).':'.rawurlencode($account)
+            .'?secret='.$secret.'&issuer='.rawurlencode($issuer);
+    }
+
+    /**
      * Verify a 6-digit TOTP code against a Base32-encoded secret.
      */
     public function verify(string $secret, string $code, ?int $timestamp = null, int $window = 1): bool

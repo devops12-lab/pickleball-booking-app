@@ -11,6 +11,7 @@ use App\Models\GuestBookingCode;
 use App\Services\BookingAvailabilityService;
 use App\Services\Mail\EmailSettingsService;
 use App\Support\Compat\PlatformView;
+use App\Support\Compat\PlayerBookingView;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -276,12 +277,23 @@ class GuestBookingController extends Controller
             return $result;
         }
 
-        [$booking] = $result;
+        [$booking, $email] = $result;
 
         if (in_array($booking->status, ['cancelled', 'completed'], true)) {
             return $this->errorResponse(
                 "This booking is already {$booking->status}.",
                 code: Response::HTTP_UNPROCESSABLE_ENTITY
+            );
+        }
+
+        // The same rules as the app's own cancel button: not after it started, and
+        // not past the venue's cancellation cutoff.
+        $view = PlayerBookingView::view($booking, 'guest:'.$email);
+
+        if (! $view['can_cancel']) {
+            return $this->errorResponse(
+                (string) ($view['cancel_blocked_reason'] ?? "This booking can't be cancelled."),
+                code: Response::HTTP_CONFLICT
             );
         }
 

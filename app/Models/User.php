@@ -95,6 +95,7 @@ class User extends Authenticatable
             'organizer_approved_at' => 'datetime',
             'password' => 'hashed',
             'mfa_enabled' => 'boolean',
+            'mfa_secret' => 'encrypted',
         ];
     }
 

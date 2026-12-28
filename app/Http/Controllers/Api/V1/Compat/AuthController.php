@@ -12,6 +12,7 @@ use App\Models\UserSuspension;
 use App\Services\AuditLogService;
 use App\Services\Auth\AccountProvisioningService;
 use App\Services\Auth\GoogleAuthenticationService;
+use App\Services\Auth\MfaService;
 use App\Support\Compat\MePayload;
 use App\Support\Compat\PlatformView;
 use Illuminate\Http\JsonResponse;
@@ -40,6 +41,7 @@ class AuthController extends Controller
         private readonly AuditLogService $auditLogs,
         private readonly GoogleAuthenticationService $googleAuth,
         private readonly AccountProvisioningService $provisioning,
+        private readonly MfaService $mfa,
     ) {}
 
     public function login(Request $request): JsonResponse
@@ -181,6 +183,26 @@ class AuthController extends Controller
             return $this->errorResponse(
                 message: $message,
                 code: Response::HTTP_FORBIDDEN,
+            );
+        }
+
+        $refusal = $this->mfa->refusal($user, $request->input('mfa_code'));
+
+        if ($refusal !== null) {
+            if ($request->filled('mfa_code')) {
+                $this->auditLogs->log(action: 'auth.mfa_failed', user: $user);
+            }
+
+            Auth::guard('web')->logout();
+            if ($request->hasSession()) {
+                $request->session()->invalidate();
+                $request->session()->regenerateToken();
+            }
+
+            return $this->errorResponse(
+                message: $refusal,
+                errors: ['mfa_code' => [$refusal]],
+                code: Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
 

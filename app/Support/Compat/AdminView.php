@@ -437,6 +437,17 @@ class AdminView
             return 'Suspended account tried to sign in';
         }
 
+        $twoStep = match ($action) {
+            'auth.mfa_failed', 'sysadmin.panel.mfa_failed' => 'Wrong two-step sign-in code',
+            'auth.mfa_enabled' => 'Turned on two-step sign-in',
+            'auth.mfa_disabled' => 'Turned off two-step sign-in',
+            default => null,
+        };
+
+        if ($twoStep !== null) {
+            return $twoStep;
+        }
+
         return Str::headline(str_replace('.', ' ', $action));
     }
 

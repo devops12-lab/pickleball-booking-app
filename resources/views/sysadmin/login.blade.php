@@ -75,6 +75,21 @@
                         >
                     </div>
 
+                    <div class="field">
+                        <label for="mfa_code">Authenticator code</label>
+                        <input
+                            id="mfa_code"
+                            name="mfa_code"
+                            type="text"
+                            inputmode="numeric"
+                            maxlength="7"
+                            autocomplete="one-time-code"
+                            aria-describedby="mfa_code_hint"
+                            placeholder="123456"
+                        >
+                        <span id="mfa_code_hint" class="muted">Leave blank if two-step sign-in isn't on for your account.</span>
+                    </div>
+
                     <button type="submit" class="btn btn-primary btn-block" data-login-submit>
                         <span class="btn-label">Sign in to Operations Panel</span>
                     </button>

@@ -42,6 +42,7 @@ use App\Http\Controllers\Api\V1\Compat\SubscriptionController;
 use App\Http\Controllers\Api\V1\Compat\TournamentController;
 use App\Http\Controllers\Api\V1\Compat\TournamentDivisionController;
 use App\Http\Controllers\Api\V1\Compat\TournamentPaymentController;
+use App\Http\Controllers\Api\V1\Compat\TwoStepController;
 use App\Http\Controllers\EmailUnsubscribeController;
 use Illuminate\Support\Facades\Route;
 
@@ -199,6 +200,12 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
     Route::post('/account/password', [AccountController::class, 'changePassword'])
         ->middleware('throttle:sensitive')
         ->name('compat.account.password');
+    // Two-step sign-in for platform admins.
+    Route::middleware(['role:admin,sysadmin', 'throttle:sensitive'])->group(function (): void {
+        Route::post('/account/two-step/setup', [TwoStepController::class, 'setup'])->name('compat.account.two_step.setup');
+        Route::post('/account/two-step/confirm', [TwoStepController::class, 'confirm'])->name('compat.account.two_step.confirm');
+        Route::post('/account/two-step/disable', [TwoStepController::class, 'disable'])->name('compat.account.two_step.disable');
+    });
 
     Route::get('/notifications', [NotificationController::class, 'index'])->name('compat.notifications.index');
     Route::post('/notifications/read-all', [NotificationController::class, 'readAll'])->name('compat.notifications.read_all');

@@ -6,6 +6,7 @@ use App\Contracts\OpenPlay\MatchmakingStrategy;
 use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Services\OpenPlay\FixedPairs;
 use App\Support\OpenPlay\Matchup;
 use Illuminate\Support\Collection;
 
@@ -25,8 +26,7 @@ class FifoStrategy implements MatchmakingStrategy
     ): Collection {
         $matchups = collect();
         $playMode = $session->play_mode ?? 'doubles';
-        $playersPerMatch = $playMode === 'singles' ? 2 : 4;
-        $teamSize = intdiv($playersPerMatch, 2);
+        $teamSize = $playMode === 'singles' ? 1 : 2;
 
         $ordered = $rankedQueue
             ->sortBy([
@@ -35,24 +35,14 @@ class FifoStrategy implements MatchmakingStrategy
             ])
             ->values();
 
-        $cursor = 0;
-        for ($i = 0; $i < $availableCourts; $i++) {
-            $slice = $ordered->slice($cursor, $playersPerMatch)->values();
-            if ($slice->count() < $playersPerMatch) {
-                break;
+        $teams = FixedPairs::applies($session)
+            ? FixedPairs::inLine($session, $ordered)
+            : $ordered->map(fn (OpenPlayParticipant $p): int => (int) $p->id)->chunk($teamSize)->map->values()->map->all()->all();
+
+        foreach (array_slice(array_chunk($teams, 2), 0, max(0, $availableCourts)) as $sides) {
+            if (count($sides) === 2 && count($sides[1]) === $teamSize) {
+                $matchups->push(new Matchup(teamA: $sides[0], teamB: $sides[1], score: 1.0));
             }
-
-            $ids = $slice->pluck('id')->map(fn ($id): int => (int) $id)->all();
-            $teamA = array_slice($ids, 0, $teamSize);
-            $teamB = array_slice($ids, $teamSize, $teamSize);
-
-            $matchups->push(new Matchup(
-                teamA: $teamA,
-                teamB: $teamB,
-                score: 1.0,
-            ));
-
-            $cursor += $playersPerMatch;
         }
 
         return $matchups;

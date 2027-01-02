@@ -114,6 +114,7 @@ class UmpireAssignmentManager
      */
     public function matchPlaced(OpenPlayCourtAllocation $allocation, OpenPlayMatch $match, ?int $previousCourtId): void
     {
+        $match->loadMissing(['session', 'gameMatch']);
         $courtId = (int) $allocation->court_id;
         $hasMoved = $previousCourtId !== null && $previousCourtId !== $courtId;
         $placement = (string) ($allocation->assigned_at?->timestamp ?? now()->timestamp);
@@ -151,7 +152,7 @@ class UmpireAssignmentManager
      */
     public function matchQueued(OpenPlayMatch $match): void
     {
-        $session = $match->session;
+        $session = $match->loadMissing('session')->session;
         $assignment = $session === null || $match->court_id === null
             ? null
             : $this->current($session, (int) $match->court_id);

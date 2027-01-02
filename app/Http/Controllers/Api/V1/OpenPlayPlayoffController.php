@@ -312,6 +312,59 @@ class OpenPlayPlayoffController extends Controller
     }
 
     /**
+     * Two players trade places in the draft teams, before the bracket is made.
+     */
+    public function swapPlayoffPlayers(Request $request, OpenPlaySession $session): JsonResponse
+    {
+        Gate::authorize('manage', $session);
+
+        $validated = $request->validate([
+            'participant_ids' => ['required', 'array', 'size:2'],
+            'participant_ids.*' => ['required', 'integer', 'distinct'],
+        ], ['participant_ids.*' => 'Choose two players to swap.']);
+        $group = $this->group($request, $session);
+
+        try {
+            [$one, $two] = array_map('intval', array_values($validated['participant_ids']));
+            $this->playoffTeamGenerator->swap($session, $one, $two, $request->user()->id, $group);
+
+            return $this->successResponse(
+                data: $this->playoffBracketEngine->bracketPayload($session->fresh(), $group?->fresh()),
+                message: 'Players swapped.',
+            );
+        } catch (RuntimeException $e) {
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+    }
+
+    /**
+     * The host's own teams, from the players who got through.
+     */
+    public function choosePlayoffTeams(Request $request, OpenPlaySession $session): JsonResponse
+    {
+        Gate::authorize('manage', $session);
+
+        $validated = $request->validate([
+            'teams' => ['required', 'array', 'min:2', 'max:32'],
+            'teams.*' => ['required', 'array', 'size:2'],
+            'teams.*.*' => ['required', 'integer'],
+        ], ['teams.*' => 'Put two players on every team.']);
+        $group = $this->group($request, $session);
+
+        try {
+            $teams = array_map(fn (array $ids): array => array_map('intval', array_values($ids)), array_values($validated['teams']));
+            $this->playoffTeamGenerator->chooseTeams($session, $teams, $request->user()->id, $group);
+
+            return $this->successResponse(
+                data: $this->playoffBracketEngine->bracketPayload($session->fresh(), $group?->fresh()),
+                message: 'Teams saved.',
+            );
+        } catch (RuntimeException $e) {
+            return $this->exceptionResponse($e, Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+    }
+
+    /**
      * Generate the playoff bracket (Single Elim, Double Elim, or Championship Only).
      */
     public function generatePlayoffBracket(Request $request, OpenPlaySession $session): JsonResponse

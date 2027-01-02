@@ -115,7 +115,7 @@ class SessionFees
                 $reference,
                 $participant->isGuest() ? "{$participant->guest_name}'s" : 'their',
             ),
-            "/open-play/{$session->id}",
+            $session->publicPath(),
         );
 
         return $payment;
@@ -134,7 +134,7 @@ class SessionFees
             $isConfirmed
                 ? "The host confirmed your payment{$who} for {$session->title}."
                 : "The host didn't accept your payment{$who} for {$session->title}.".($reason === null ? '' : " Reason: {$reason}").' Open the session to send a new receipt.',
-            "/sessions/{$session->id}",
+            $session->publicPath(),
         );
     }
 

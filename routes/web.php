@@ -12,6 +12,7 @@ use App\Http\Controllers\Api\V1\Sysadmin\SystemUserController;
 use App\Http\Controllers\ApiDocumentationController;
 use App\Http\Controllers\DataModelDocumentationController;
 use App\Http\Controllers\PublicBracketShareController;
+use App\Http\Controllers\SearchAndSharingController;
 use App\Http\Controllers\SysadminPanelController;
 use App\Http\Controllers\WorkflowDocumentationController;
 use App\Http\Middleware\EnsureBracketsEnabled;
@@ -128,4 +129,20 @@ Route::prefix('share')
             ->name('share.tournament.bracket');
         Route::get('/open-play/{slug}/matches', [PublicBracketShareController::class, 'openPlay'])
             ->name('share.open_play.matches');
+    });
+
+/*
+|--------------------------------------------------------------------------
+| Search engines and link previews
+|--------------------------------------------------------------------------
+| Reached through the web server's own rules (CourtFlex deploy/nginx). No
+| session or cookies: only machines ask, and the answer is the same for all.
+*/
+Route::prefix('share')
+    ->withoutMiddleware('web')
+    ->middleware('throttle:public-api')
+    ->controller(SearchAndSharingController::class)
+    ->group(function (): void {
+        Route::get('/sitemap.xml', 'sitemap')->name('share.sitemap');
+        Route::get('/preview/{path?}', 'preview')->where('path', '.*')->name('share.preview');
     });

@@ -304,3 +304,16 @@ test('public tournament listing returns banner_image field', function (): void {
     $bannerTourney = collect($data)->firstWhere('name', 'Banner Tourney');
     expect($bannerTourney['banner_image'])->toBe('tournaments/banner123.jpg');
 });
+
+test('public tournaments leave out the venue contact details and plan', function (): void {
+    $tournament = Tournament::factory()->create(['tenant_id' => $this->tenant->id, 'visibility' => 'public', 'status' => 'upcoming']);
+
+    foreach ([
+        $this->getJson('/api/v1/public/tournaments')->assertOk()->json('data.0.tenant'),
+        $this->getJson("/api/v1/public/tournaments/{$tournament->id}")->assertOk()->json('data.tenant'),
+    ] as $venue) {
+        expect($venue)->toHaveKeys(['id', 'name', 'slug', 'address', 'logo'])
+            ->toHaveCount(5)
+            ->name->toBe($this->tenant->name);
+    }
+});

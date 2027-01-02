@@ -4,18 +4,21 @@ namespace App\Console\Commands;
 
 use App\Models\Booking;
 use App\Models\OpenPlayParticipant;
+use App\Models\OpenPlaySession;
 use App\Models\TenantSubscription;
 use App\Models\TournamentParticipant;
 use App\Services\Mail\AccountEmails;
+use App\Services\OrganizerCourtBookings;
 use App\Support\Compat\NotificationService;
 use Illuminate\Console\Command;
 use Illuminate\Support\Carbon;
 
 /**
- * Reminders a day ahead: court bookings, open play, tournaments, and trials
- * that are about to end. Runs every hour; each reminder goes out once,
- * however often it runs. Booking and event reminders are app notices that
- * are emailed to people who switched email on for them.
+ * Reminders a day ahead: court bookings, open play, tournaments, open play
+ * still waiting for a venue's answer, and trials that are about to end. Runs
+ * every hour; each reminder goes out once, however often it runs. Booking and
+ * event reminders are app notices that are emailed to people who switched email
+ * on for them.
  */
 class SendRemindersCommand extends Command
 {
@@ -30,7 +33,7 @@ class SendRemindersCommand extends Command
 
     private const TRIAL_DAYS_AHEAD = 3;
 
-    public function handle(AccountEmails $emails): int
+    public function handle(AccountEmails $emails, OrganizerCourtBookings $courtBookings): int
     {
         $from = now()->addHours(self::MIN_HOURS_AHEAD);
         $to = now()->addHours(self::MAX_HOURS_AHEAD);
@@ -49,7 +52,7 @@ class SendRemindersCommand extends Command
                     'booking_reminder',
                     'Your court booking is coming up',
                     ($booking->court?->name ?? 'Your court').' at '.($booking->tenant?->name ?? 'the venue').', '.self::when($booking->starts_at).'.',
-                    "/bookings/{$booking->id}",
+                    $booking->publicPath(),
                 );
             });
 
@@ -65,8 +68,19 @@ class SendRemindersCommand extends Command
                     'open_play_reminder',
                     'Open play is coming up',
                     ($entry->session?->title ?? 'Your session').' starts '.self::when($entry->session?->starts_at).'.',
-                    "/sessions/{$entry->open_play_session_id}",
+                    $entry->session->publicPath(),
                 );
+            });
+
+        OpenPlaySession::query()
+            ->with('tenant.venueProfile')
+            ->where('status', 'pending_approval')
+            // Requests that lapsed long ago stay as they are, without a late notice.
+            ->whereBetween('starts_at', [now()->subDays(2), $to])
+            ->eachById(function (OpenPlaySession $session) use ($courtBookings, &$sent): void {
+                $session->starts_at->isPast()
+                    ? $courtBookings->expire($session)
+                    : $sent += $courtBookings->remindVenue($session);
             });
 
         TournamentParticipant::query()

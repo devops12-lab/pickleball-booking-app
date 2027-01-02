@@ -50,7 +50,7 @@ class CoHosts
                 'open_play_cohost_added',
                 "You're a co-host",
                 "{$actor->name} asked you to help run {$session->title}.",
-                "/sessions/{$session->id}",
+                $session->publicPath(),
             );
         }
 

@@ -2,6 +2,7 @@
 
 use App\Models\AppNotification;
 use App\Models\Booking;
+use App\Models\Club;
 use App\Models\Court;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayParticipant;
@@ -16,6 +17,7 @@ use App\Services\OpenPlay\AutoPlanner;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Testing\TestResponse;
@@ -395,3 +397,48 @@ test('courts are added and taken out during the session, but not one with a matc
     expect(collect($this->getJson("{$url}/dashboard")->assertOk()->json('data.courts'))->pluck('court_id')->all())
         ->toEqualCanonicalizing([(string) $busy, (string) $added->id]);
 });
+
+it('changes only the part that was sent', function (array $change, array $alsoChanges = []): void {
+    $club = Club::factory()->create(['creator_id' => $this->organizer->id]);
+    $session = setUpSession($this->organizer, setupInput([
+        'organizer_type' => 'community', 'organizer_id' => $club->id, 'members_only' => true, 'member_fee' => '50', 'rules' => 'White shoes.',
+        'min_participants' => 8, 'target_score' => 15, 'win_by' => 1, 'team_mode' => 'fixed_partners', 'match_format' => 'fair_queue',
+        'playoff_config' => ['enabled' => true, 'qualify_count' => 8], 'group_setup' => twoGroupSetup(),
+    ]));
+    $saved = fn (): array => Arr::except($session->fresh()->getAttributes(), ['updated_at']);
+    $before = $saved();
+
+    $this->patchJson("/api/v1/open-play/{$session->id}", $change)->assertOk();
+
+    expect(array_keys(array_diff_assoc($saved(), $before)))->toEqualCanonicalizing([...$alsoChanges])
+        ->and($session->groups()->count())->toBe(2)
+        ->and($session->courts()->count())->toBe(2);
+})->with([
+    'name' => [['title' => 'Saturday dinks'], ['title']],
+    'players' => [['capacity' => 20], ['max_participants']],
+    'time, and sign-ups close as long before it' => [['starts_at' => '2026-12-05T08:00:00+08:00', 'ends_at' => '2026-12-05T11:00:00+08:00'], ['starts_at', 'ends_at', 'registration_deadline']],
+    'a lower fee, for members too' => [['fee' => '30'], ['fee', 'member_fee']],
+    'way to play' => [['play_mode' => 'singles', 'team_mode' => 'ad_hoc', 'match_format' => 'round_robin'], ['play_mode', 'team_mode', 'match_format']],
+    'bracket' => [['playoff_config' => ['enabled' => false]], ['playoff_config']],
+]);
+
+it('tells everyone how the session is played', function (array $setup, bool $byLevel, ?array $bracket): void {
+    $session = setUpSession($this->organizer, setupInput([
+        'target_score' => 15, 'win_by' => 1, 'match_format' => 'winners_stay', 'visibility' => 'public', 'status' => 'published', ...$setup,
+    ]));
+
+    $data = $this->actingAs(User::factory()->create(), 'sanctum')->getJson("/api/v1/open-play/{$session->id}")->assertOk()->json('data');
+
+    expect($data['setup'])->toBeNull()
+        ->and($data['game'])->toBe([
+            'match_format' => 'winners_stay', 'target_score' => 15, 'win_by' => 1, 'time_limit_minutes' => null,
+            'max_wins' => 3, 'by_level' => $byLevel,
+            'levels' => $byLevel ? [['name' => 'Beginner', 'courts' => ['Gym B']], ['name' => 'Advanced', 'courts' => ['Gym A']]] : [],
+            'bracket' => $bracket,
+        ]);
+})->with([
+    'no bracket' => [['playoff_config' => ['enabled' => false]], false, null],
+    'top 4 teams' => [['playoff_config' => ['enabled' => true, 'qualify_mode' => 'top_n', 'qualify_count' => 8]], false, ['players' => 8, 'straight' => false, 'games' => null]],
+    'everyone' => [['playoff_config' => ['enabled' => true, 'qualify_mode' => 'all_checked_in']], false, ['players' => null, 'straight' => false, 'games' => null]],
+    'courts by level' => [['group_setup' => twoGroupSetup()], true, null],
+]);

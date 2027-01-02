@@ -245,6 +245,10 @@ class StaffController extends Controller
             return $this->errorResponse('Staff member not found in this facility.', code: Response::HTTP_NOT_FOUND);
         }
 
+        if (! $tenantUser->isStaffOnlyAccount()) {
+            return $this->errorResponse(TenantUser::SHARED_ACCOUNT_MESSAGE, code: Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
         $validated = $request->validated();
         $changes = [];
 

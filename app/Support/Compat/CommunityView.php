@@ -143,6 +143,7 @@ class CommunityView
                 ->filter(fn ($court): bool => Contract::court($court)['status'] === 'active')
                 ->map(fn ($court): array => [
                     'id' => (string) $court->id,
+                    'public_path' => $court->publicPath(),
                     'name' => (string) $court->name,
                     'indoor_outdoor' => $court->court_type === 'outdoor' ? 'outdoor' : 'indoor',
                     'image_url' => Contract::courtCover($court),
@@ -173,6 +174,7 @@ class CommunityView
         $organizer = ($canViewOrganizer && $creator !== null && $creator->account_status !== 'deleted')
             ? [
                 'id' => (string) $creator->id,
+                'public_path' => $creator->publicPath(),
                 'name' => (string) $creator->name,
                 'avatar_url' => Contract::avatarUrl($creator->avatar),
                 'avatar_style' => Contract::avatarStyle($creator),

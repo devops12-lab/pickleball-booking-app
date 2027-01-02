@@ -2,6 +2,9 @@
 
 use App\Models\AuditLog;
 use App\Models\Booking;
+use App\Models\Club;
+use App\Models\ClubMember;
+use App\Models\ClubMembershipPayment;
 use App\Models\Court;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayFeeRefund;
@@ -103,6 +106,21 @@ test('a booking payment recorded by staff belongs to the venue and shows in the 
         ->assertJsonPath('data.0.kind', 'court_booking')
         ->assertJsonPath('data.0.paid_to', $this->venue->name);
     $this->getJson('/api/v1/players/payment-history')->assertOk()->assertJsonCount(1, 'data');
+});
+
+test('club dues show in the member payment history', function (): void {
+    $club = Club::factory()->create();
+    $member = ClubMember::factory()->create(['club_id' => $club->id, 'user_id' => $this->player->id]);
+    ClubMembershipPayment::query()->create([
+        'club_id' => $club->id, 'club_member_id' => $member->id, 'payer_id' => $this->player->id,
+        'amount' => 300, 'method' => 'cash', 'description' => 'Monthly dues', 'received_by' => User::factory()->create()->id, 'received_at' => now(),
+    ]);
+
+    $this->actingAs($this->player, 'sanctum')->getJson('/api/v1/me/payments')
+        ->assertOk()
+        ->assertJsonCount(1, 'data')
+        ->assertJsonPath('data.0.status', 'paid')
+        ->assertJsonPath('data.0.amount', '300.00');
 });
 
 test('a booking takes its price once', function (): void {

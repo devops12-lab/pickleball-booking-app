@@ -133,6 +133,7 @@ class PlayerBookingView
 
         return [
             'id' => (string) $booking->id,
+            'public_path' => $booking->publicPath(),
             'booking_code' => (string) $booking->booking_reference,
             'source' => $base['source'],
             'status' => $base['status'],
@@ -151,6 +152,7 @@ class PlayerBookingView
             'guest_email' => $base['guest_email'],
             'court' => [
                 'id' => (string) $court->id,
+                'public_path' => $court->publicPath(),
                 'name' => (string) $court->name,
                 'indoor_outdoor' => $court->court_type === 'outdoor' ? 'outdoor' : 'indoor',
                 'surface_type' => (string) ($court->surface_type ?? ''),

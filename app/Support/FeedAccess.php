@@ -11,6 +11,7 @@ use App\Models\OpenPlaySession;
 use App\Models\TenantUser;
 use App\Models\Tournament;
 use App\Models\User;
+use App\Support\Compat\FeedView;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 
@@ -87,6 +88,39 @@ final class FeedAccess
         }
 
         return [self::identity('platform', 0, 'CourtFlex', null, FeedPost::CATEGORIES)];
+    }
+
+    /**
+     * One post this person may open. Live advertisements are readable by everyone,
+     * even if created by an account later changed, and whoever manages a post can
+     * open it while it's hidden.
+     */
+    public static function readable(string $id, ?User $viewer): ?FeedPost
+    {
+        $id = FeedPost::findByAddress($id)?->id;
+
+        if ($id === null) {
+            return null;
+        }
+
+        $adPost = FeedPost::query()
+            ->with(FeedView::WITH)
+            ->whereHas('advertisement', fn (Builder $q): Builder => $q->showing())
+            ->find($id);
+
+        if ($adPost !== null) {
+            return $adPost;
+        }
+
+        $post = self::visibleTo(FeedPost::query()->with(FeedView::WITH), $viewer)->find($id);
+
+        if ($post !== null || $viewer === null) {
+            return $post;
+        }
+
+        $hidden = FeedPost::query()->with(FeedView::WITH)->find($id);
+
+        return $hidden !== null && self::canManage($hidden, $viewer) ? $hidden : null;
     }
 
     /** Administrators manage every post. */
@@ -196,7 +230,7 @@ final class FeedAccess
             'affiliation' => $owned?->tenant?->name ?? $club?->name,
             'link' => match (true) {
                 $owned !== null => '/venues/'.$owned->tenant->slug,
-                $card['profile_open'] => '/players/'.$user->id,
+                $card['profile_open'] => $user->publicPath(),
                 default => null,
             },
         ];

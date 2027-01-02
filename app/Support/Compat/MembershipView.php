@@ -114,6 +114,7 @@ class MembershipView
             'organizer_id' => (string) $member->club_id,
             'player' => [
                 'id' => (string) $member->user_id,
+                'public_path' => $member->user?->publicPath(),
                 'name' => (string) ($member->user?->name ?? 'Player'),
                 'home_city' => $chain === null ? null : $chain['city']->name,
                 'skill_level' => (string) ($profile?->skill_level ?: 'intermediate'),

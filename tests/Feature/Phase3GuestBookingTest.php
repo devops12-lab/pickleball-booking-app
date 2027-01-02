@@ -377,3 +377,63 @@ test('a guest cancelling through the public address follows the venue rules', fu
     'already started' => [-30, 409, 'confirmed'],
     'past the cutoff' => [5, 409, 'confirmed'],
 ]);
+
+// ──────────────────────────────────────────────────────────────
+// Staff jobs on the older staff routes
+// ──────────────────────────────────────────────────────────────
+
+describe('staff jobs on the older staff routes', function (): void {
+    beforeEach(function (): void {
+        $this->booking = Booking::factory()->create([
+            'tenant_id' => $this->tenant->id,
+            'court_id' => $this->court->id,
+            'user_id' => User::factory(),
+            'status' => 'confirmed',
+        ]);
+        $this->withHeaders(['X-Tenant-ID' => (string) $this->tenant->id])->actingAs($this->staff);
+        $this->desk = fn (?string $job) => TenantUser::query()->where('user_id', $this->staff->id)->update(['staff_role' => $job]);
+        $this->walkIn = [
+            'court_id' => $this->court->id,
+            'guest_name' => 'Walk-in Guest',
+            'guest_email' => 'walkin@guest.test',
+            'guest_phone' => '09171234567',
+            'starts_at' => now()->addDays(3)->setTime(10, 0)->toDateTimeString(),
+            'ends_at' => now()->addDays(3)->setTime(11, 0)->toDateTimeString(),
+        ];
+    });
+
+    test('a scorer cannot change bookings', function (): void {
+        ($this->desk)('scorer');
+        $refusal = 'Only the venue owner, manager, or front desk staff can perform this action.';
+
+        $this->postJson("/api/v1/staff/guest-bookings/{$this->booking->id}/cancel")->assertForbidden()->assertJsonPath('message', $refusal);
+        $this->patchJson("/api/v1/staff/bookings/{$this->booking->id}/status", ['status' => 'cancelled'])->assertForbidden()->assertJsonPath('message', $refusal);
+        $this->postJson("/api/v1/staff/bookings/{$this->booking->id}/check-in")->assertForbidden()->assertJsonPath('message', $refusal);
+        $this->postJson('/api/v1/staff/guest-bookings', $this->walkIn)->assertForbidden()->assertJsonPath('message', $refusal);
+
+        expect($this->booking->fresh()->status)->toBe('confirmed')
+            ->and($this->booking->participants()->where('status', 'checked_in')->exists())->toBeFalse()
+            ->and(Booking::query()->count())->toBe(1);
+    });
+
+    test('managers and the front desk still can', function (?string $job): void {
+        ($this->desk)($job);
+
+        $this->postJson("/api/v1/staff/bookings/{$this->booking->id}/check-in")->assertOk();
+        $this->patchJson("/api/v1/staff/bookings/{$this->booking->id}/status", ['status' => 'confirmed'])->assertOk();
+        $this->postJson("/api/v1/staff/guest-bookings/{$this->booking->id}/cancel")->assertOk();
+        $this->postJson('/api/v1/staff/guest-bookings', $this->walkIn)->assertCreated();
+
+        expect($this->booking->fresh()->status)->toBe('cancelled');
+    })->with(['manager' => ['manager'], 'front desk' => ['frontdesk'], 'no job set' => [null]]);
+
+    test('a front desk cannot touch another venue\'s booking', function (): void {
+        $venue = Tenant::factory()->create(['status' => 'active']);
+        $court = Court::factory()->create(['tenant_id' => $venue->id]);
+        $other = Booking::factory()->create(['tenant_id' => $venue->id, 'court_id' => $court->id, 'status' => 'confirmed']);
+
+        $this->postJson("/api/v1/staff/guest-bookings/{$other->id}/cancel")->assertForbidden();
+
+        expect($other->fresh()->status)->toBe('confirmed');
+    });
+});

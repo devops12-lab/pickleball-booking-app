@@ -143,7 +143,13 @@ class AutoPlanner
             // Each skill group fills its own courts from its own line.
             foreach ($groups->isEmpty() ? [null] : $groups as $group) {
                 if ($group === null || ($group->auto_match && $group->competitionStage() === CompetitionStage::Qualifying)) {
-                    $created = $created->concat($this->planLine($locked, $mode, $group));
+                    $planned = $this->planLine($locked, $mode, $group);
+                    $created = $created->concat($planned);
+
+                    // Nobody left to match can mean this line's games are done.
+                    if ($planned->isEmpty() && $mode === AutomationMode::FullAuto) {
+                        app(AutoBracket::class)->finishGames($locked, $group, nothingPlanned: true);
+                    }
                 }
             }
 

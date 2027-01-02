@@ -64,6 +64,7 @@ class FeedView
 
             return [
                 'id' => (string) $post->id,
+                'public_path' => $post->publicPath(),
                 'author' => $isAd ? ['type' => 'platform', 'slug' => null, ...self::official()] : self::author($post),
                 'category' => $isAd ? 'advertisement' : (string) $post->category,
                 'title' => $post->title,
@@ -81,6 +82,7 @@ class FeedView
                 ],
                 'court' => $post->court === null ? null : [
                     'id' => (string) $post->court->id,
+                    'public_path' => $post->court->publicPath(),
                     'name' => (string) $post->court->name,
                 ],
                 'event' => $events[$post->event_type.':'.$post->event_id] ?? null,
@@ -190,6 +192,7 @@ class FeedView
         return [
             'type' => $isTournament ? 'tournament' : 'open_play',
             'id' => (string) $event->id,
+            'public_path' => $isTournament ? null : $event->publicPath(),
             'slug' => $isTournament ? (string) $event->slug : (string) $event->id,
             'title' => (string) ($isTournament ? $event->name : $event->title),
             'starts_at' => $event->starts_at?->toIso8601String(),

@@ -19,7 +19,7 @@ final class EventRef
     {
         return $type === 'tournament'
             ? (new Tournament)->resolveRouteBinding($id)
-            : (ctype_digit($id) ? OpenPlaySession::query()->find((int) $id) : null);
+            : OpenPlaySession::findByAddress($id);
     }
 
     public static function name(OpenPlaySession|Tournament $event): string
@@ -32,7 +32,7 @@ final class EventRef
     {
         return $event instanceof Tournament
             ? '/tournaments/'.($event->slug ?: $event->id)
-            : "/sessions/{$event->id}";
+            : $event->publicPath();
     }
 
     /** Where notices about the event are filed. */

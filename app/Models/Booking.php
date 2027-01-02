@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Traits\BelongsToTenant;
+use App\Models\Traits\HasPublicAddress;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -11,7 +12,7 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
 
 class Booking extends Model
 {
-    use BelongsToTenant, HasFactory;
+    use BelongsToTenant, HasFactory, HasPublicAddress;
 
     protected $fillable = [
         'tenant_id',
@@ -85,5 +86,20 @@ class Booking extends Model
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    public static function publicSection(): string
+    {
+        return '/bookings';
+    }
+
+    public static function publicAddressColumn(): string
+    {
+        return 'public_id';
+    }
+
+    public function newPublicAddress(): string
+    {
+        return self::randomAddress('bkg');
     }
 }

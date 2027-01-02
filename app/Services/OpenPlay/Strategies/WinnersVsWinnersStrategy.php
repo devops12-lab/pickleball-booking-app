@@ -6,6 +6,7 @@ use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Services\OpenPlay\FixedPairs;
 use App\Support\OpenPlay\Matchup;
 use Illuminate\Support\Collection;
 
@@ -37,6 +38,14 @@ class WinnersVsWinnersStrategy extends FairQueueStrategy
 
         $teamSize = $playMode === 'singles' ? 1 : 2;
         $waitingIds = $rankedQueue->pluck('id')->map(fn ($id): int => (int) $id)->all();
+        $pairs = FixedPairs::applies($session) ? FixedPairs::inLine($session, $rankedQueue) : null;
+        $canPlayTogether = function (array $team) use ($teamSize, $waitingIds, $pairs): bool {
+            sort($team);
+
+            return count($team) === $teamSize
+                && array_diff($team, $waitingIds) === []
+                && ($pairs === null || in_array($team, $pairs, true));
+        };
 
         // Separate eligible waiting winners and losers from recent matches
         $winnerTeams = [];
@@ -46,10 +55,10 @@ class WinnersVsWinnersStrategy extends FairQueueStrategy
             $winners = array_map('intval', ($match->winner_side === 0 ? $match->team_a : $match->team_b) ?? []);
             $losers = array_map('intval', ($match->winner_side === 0 ? $match->team_b : $match->team_a) ?? []);
 
-            if (count($winners) === $teamSize && count(array_intersect($winners, $waitingIds)) === $teamSize) {
+            if ($canPlayTogether($winners)) {
                 $winnerTeams[] = $winners;
             }
-            if (count($losers) === $teamSize && count(array_intersect($losers, $waitingIds)) === $teamSize) {
+            if ($canPlayTogether($losers)) {
                 $loserTeams[] = $losers;
             }
         }

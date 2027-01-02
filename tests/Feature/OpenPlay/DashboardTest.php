@@ -8,6 +8,7 @@ use App\Services\OpenPlay\FairnessCalculator;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\QueueManager;
 use App\Support\OpenPlay\DashboardView;
+use App\Support\OpenPlay\PublicBoardView;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 
 uses(RefreshDatabase::class);
@@ -49,6 +50,17 @@ test('dashboard session summary includes status and participant count', function
 
     expect($data['session']['status'])->toBe('in_progress')
         ->and($data['session']['participant_count'])->toBe(4);
+});
+
+test('only players with a spot are counted, not the waitlist', function (): void {
+    $session = OpenPlaySession::factory()->inProgress()->create(['max_participants' => 4]);
+    OpenPlayParticipant::factory()->count(4)->waiting()->create(['open_play_session_id' => $session->id]);
+    foreach (['waitlisted', 'requested', 'declined', 'cancelled', 'no_show'] as $status) {
+        OpenPlayParticipant::factory()->create(['open_play_session_id' => $session->id, 'status' => $status]);
+    }
+
+    expect(makeDashboardView()->build($session->fresh())['session']['participant_count'])->toBe(4)
+        ->and(app(PublicBoardView::class)->build($session->fresh())['session']['participant_count'])->toBe(4);
 });
 
 test('dashboard queue shows waiting participants ranked by fairness score', function (): void {

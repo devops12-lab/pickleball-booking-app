@@ -11,8 +11,8 @@ use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
-use App\Models\OpenPlayTeam;
 use App\Services\OpenPlay\CourtAllocator;
+use App\Services\OpenPlay\FixedPairs;
 use App\Services\OpenPlay\LeaderboardService;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\QualificationService;
@@ -20,6 +20,7 @@ use App\Services\OpenPlay\QueueManager;
 use App\Services\OpenPlay\SkillGroups;
 use App\Support\Compat\MatchEngine;
 use App\Support\Compat\QueueView;
+use Illuminate\Support\Collection;
 
 /**
  * Assembles the consolidated dashboard payload for the session management UI.
@@ -57,14 +58,15 @@ class DashboardView
             'courts',
             'court',
         ]);
+        $allocations = $this->courtAllocator->getCourtStatus($session);
 
         return [
             'session' => $this->sessionSummary($session),
-            'courts' => $this->courtStatus($session),
-            'up_next' => $this->upNextMatches($session),
+            'courts' => $this->courtStatus($session, $allocations),
+            'up_next' => $this->upNextMatches($session, $allocations),
             'recommendations' => $this->recommendations($session),
             'qualifying' => app(QualificationService::class)->qualifyingStatus($session),
-            'queue' => $this->queueState($session),
+            'queue' => $this->queueState($session, $allocations),
             'standings' => $this->standings($session),
             'recent_matches' => $this->recentMatches($session),
             'result_reviews' => $this->resultReviews($session),
@@ -101,15 +103,10 @@ class DashboardView
     /** @return list<list<string>> */
     private function partnerPairs(OpenPlaySession $session): array
     {
-        return $session->teams()
-            ->where('is_playoff_team', false)
-            ->with('members')
-            ->orderBy('id')
-            ->get()
-            ->map(fn (OpenPlayTeam $team): array => $team->members->map(fn ($member): string => (string) $member->open_play_participant_id)->values()->all())
-            ->filter(fn (array $pair): bool => count($pair) === 2)
-            ->values()
-            ->all();
+        return array_map(
+            fn (array $pair): array => array_map('strval', $pair),
+            FixedPairs::among($session, $session->participants()->whereIn('status', OpenPlayParticipant::SEATED)->pluck('id')->map(fn ($id): int => (int) $id)),
+        );
     }
 
     /**
@@ -141,7 +138,7 @@ class DashboardView
             'starts_at' => $session->starts_at?->toIso8601String(),
             'ends_at' => $session->ends_at?->toIso8601String(),
             'participant_count' => $session->participants
-                ->whereNotIn('status', [...OpenPlayParticipant::NOT_IN, 'no_show'])
+                ->whereIn('status', OpenPlayParticipant::SEATED)
                 ->count(),
             'max_participants' => $session->max_participants,
             'queue_version' => (int) $session->queue_version,
@@ -149,11 +146,11 @@ class DashboardView
     }
 
     /**
+     * @param  Collection<int, OpenPlayCourtAllocation>  $allocations
      * @return list<array<string, mixed>>
      */
-    private function courtStatus(OpenPlaySession $session): array
+    private function courtStatus(OpenPlaySession $session, Collection $allocations): array
     {
-        $allocations = $this->courtAllocator->getCourtStatus($session);
         $allocations->loadMissing(['scorerUser:id,name', 'currentMatch.scorerUser:id,name']);
 
         $groupOfCourt = $session->courts->mapWithKeys(fn ($court): array => [(int) $court->id => $court->pivot->open_play_group_id]);
@@ -220,9 +217,10 @@ class DashboardView
     }
 
     /**
+     * @param  Collection<int, OpenPlayCourtAllocation>  $allocations
      * @return list<array<string, mixed>>
      */
-    private function upNextMatches(OpenPlaySession $session): array
+    private function upNextMatches(OpenPlaySession $session, Collection $allocations): array
     {
         $stage = $session->competitionStage();
 
@@ -231,7 +229,7 @@ class DashboardView
         }
 
         // A match that already sits on a court is the present match, not an upcoming one.
-        $onCourtMatchIds = $this->courtAllocator->getCourtStatus($session)
+        $onCourtMatchIds = $allocations
             ->pluck('current_match_id')
             ->filter()
             ->map(fn ($id): int => (int) $id)
@@ -285,9 +283,10 @@ class DashboardView
     }
 
     /**
+     * @param  Collection<int, OpenPlayCourtAllocation>  $allocations
      * @return array<string, mixed>
      */
-    private function queueState(OpenPlaySession $session): array
+    private function queueState(OpenPlaySession $session, Collection $allocations): array
     {
         $ranked = $this->queueManager->rankQueue($session);
         // The queue is read fresh, so hand it the people already loaded with the session.
@@ -375,7 +374,7 @@ class DashboardView
             'total_waiting' => $ranked->count(),
             'avg_wait_minutes' => round($waitMinutes->avg() ?: 0, 1),
             'longest_wait_minutes' => (int) ($waitMinutes->max() ?: 0),
-            'estimated_wait_minutes' => $hasGroups ? null : WaitEstimate::for($session)->minutes($ranked->count(), $this->openCourtIds($session)),
+            'estimated_wait_minutes' => $hasGroups ? null : WaitEstimate::for($session)->minutes($ranked->count(), $this->openCourtIds($allocations)),
             'participants' => $entries,
         ];
     }
@@ -403,10 +402,13 @@ class DashboardView
             : MatchEngine::format($gameMatch);
     }
 
-    /** @return list<int> */
-    private function openCourtIds(OpenPlaySession $session): array
+    /**
+     * @param  Collection<int, OpenPlayCourtAllocation>  $allocations
+     * @return list<int>
+     */
+    private function openCourtIds(Collection $allocations): array
     {
-        return $this->courtAllocator->getCourtStatus($session)
+        return $allocations
             ->reject(fn (OpenPlayCourtAllocation $allocation): bool => $allocation->hold_status !== null || $allocation->status->isHeld())
             ->map(fn (OpenPlayCourtAllocation $allocation): int => (int) $allocation->court_id)
             ->values()

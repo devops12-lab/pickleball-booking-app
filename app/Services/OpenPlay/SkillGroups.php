@@ -472,7 +472,7 @@ class SkillGroups
             'open_play_ungrouped',
             'Player needs a group',
             "{$name} doesn't fit any group in {$session->title}. Choose where they play.",
-            "/sessions/{$session->id}",
+            $session->publicPath(),
         );
     }
 
@@ -645,7 +645,7 @@ class SkillGroups
             'open_play_group_changed',
             'You have a new group',
             "The host of {$session->title} moved you to {$group?->name}".(filled($courts) ? ". You now play on {$courts}." : '.'),
-            "/sessions/{$session->id}",
+            $session->publicPath(),
         );
     }
 

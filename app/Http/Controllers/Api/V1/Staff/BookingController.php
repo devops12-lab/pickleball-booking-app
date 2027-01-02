@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\Staff;
 
+use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesClub;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Bookings\UpdateBookingStatusRequest;
 use App\Http\Resources\BookingResource;
@@ -16,7 +17,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class BookingController extends Controller
 {
-    use ApiResponse;
+    use ApiResponse, AuthorizesClub;
 
     public function __construct(
         protected TenantContextService $tenantContext
@@ -67,6 +68,10 @@ class BookingController extends Controller
     {
         if ($booking->tenant_id !== $this->tenantContext->getTenantId()) {
             return $this->errorResponse('Unauthorized booking access.', code: Response::HTTP_FORBIDDEN);
+        }
+
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($this->tenantContext->getTenant())) {
+            return $denied;
         }
 
         $validated = $request->validated();

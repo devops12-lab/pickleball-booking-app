@@ -150,7 +150,7 @@ class EndpointDiscoveryService
             'internal' => $this->isInternal($route),
             'destructive' => $httpMethod === 'DELETE' || Str::contains((string) $route->getActionMethod(), ['destroy', 'revoke', 'delete', 'cancel']),
             'authentication' => $auth,
-            'roles' => $this->middlewareArguments($middleware, ['role']),
+            'roles' => $this->middlewareArguments($middleware, ['role', 'role.sysadmin']),
             'permissions' => $this->middlewareArguments($middleware, ['permission', 'staff.permission']),
             'requires_active_account' => in_array('account.active', $middleware, true),
             'tenant' => $tenantAware ? ['required' => $tenantScoped] : null,
@@ -398,7 +398,7 @@ class EndpointDiscoveryService
             $add(403, 'You do not have administrative or staff access to this facility tenant.');
         }
 
-        $roles = $this->middlewareArguments($middleware, ['role']);
+        $roles = $this->middlewareArguments($middleware, ['role', 'role.sysadmin']);
 
         if ($roles !== []) {
             $add(403, 'Unauthorized: You do not possess the required role ['.implode(', ', $roles).'] for this API endpoint.');

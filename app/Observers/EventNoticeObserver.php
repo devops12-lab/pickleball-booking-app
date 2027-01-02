@@ -8,6 +8,7 @@ use App\Models\OpenPlayQualificationSnapshot;
 use App\Models\OpenPlaySession;
 use App\Models\Tournament;
 use App\Services\Events\EventNotifier;
+use App\Services\OrganizerCourtBookings;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -46,6 +47,10 @@ class EventNoticeObserver
 
         $status = (string) ($model->getAttributes()['status'] ?? '');
 
+        if ($status === 'cancelled' && $model instanceof OpenPlaySession && $model->getRawOriginal('status') === 'pending_approval') {
+            app(OrganizerCourtBookings::class)->tellWithdrawn($model);
+        }
+
         if ($model->wasChanged('status')) {
             match ($status) {
                 'cancelled' => $this->notifier->cancelled($model),
@@ -60,6 +65,13 @@ class EventNoticeObserver
             && $model->starts_at?->isFuture()) {
             // Once everything is saved: a place outside CourtFlex is stored after the event.
             DB::afterCommit(fn () => $this->notifier->changed($model->fresh() ?? $model));
+        }
+    }
+
+    public function deleted(OpenPlaySession|Tournament|OpenPlayMatch|OpenPlayQualificationSnapshot $model): void
+    {
+        if ($model instanceof OpenPlaySession && $model->getRawOriginal('status') === 'pending_approval') {
+            app(OrganizerCourtBookings::class)->tellWithdrawn($model);
         }
     }
 

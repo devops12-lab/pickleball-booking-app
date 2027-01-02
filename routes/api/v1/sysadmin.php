@@ -23,7 +23,7 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
     Route::post('/forgot-password', [SysadminAuthController::class, 'forgotPassword'])->middleware('throttle:forgot-password')->name('password.forgot');
     Route::post('/reset-password', [SysadminAuthController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.reset');
 
-    Route::middleware(['auth:sanctum', 'account.active', 'role:sysadmin', 'throttle:api'])->group(function (): void {
+    Route::middleware(['auth:sanctum', 'account.active', 'role.sysadmin:sysadmin', 'throttle:api'])->group(function (): void {
         Route::get('/me', [SysadminAuthController::class, 'me'])->name('me');
         Route::post('/change-password', [SysadminAuthController::class, 'changePassword'])->middleware('throttle:sensitive')->name('password.change');
         Route::post('/logout', [SysadminAuthController::class, 'logout'])->name('logout');
@@ -38,7 +38,7 @@ Route::prefix('auth')->name('auth.')->group(function (): void {
 | Separate from business Admin (/api/v1/admin/*). Covers System Health,
 | Centralized Logs, Masked Runtime/Env Config, Ops Actions, and DB Backups.
 */
-Route::middleware(['auth:sanctum', 'account.active', 'role:sysadmin', 'throttle:api'])->group(function (): void {
+Route::middleware(['auth:sanctum', 'account.active', 'role.sysadmin:sysadmin', 'throttle:api'])->group(function (): void {
     Route::get('/dashboard', [SystemHealthController::class, 'dashboard'])->name('dashboard');
     Route::get('/health', [SystemHealthController::class, 'index'])->name('health');
 

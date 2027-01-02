@@ -543,6 +543,7 @@ class PlayerBookingController extends Controller
         }
 
         $now = CarbonImmutable::now($timezone);
+        $busy = $rowStarts === [] ? null : $this->availability->busyTimes($courts, $rowStarts[0], end($rowStarts)->addHour());
 
         return $this->successResponse(data: [
             'venue' => [
@@ -566,14 +567,14 @@ class PlayerBookingController extends Controller
             ],
             'date' => $date,
             'rows' => array_map(fn (CarbonImmutable $start) => $start->format('H:i'), $rowStarts),
-            'courts' => $courts->map(function (Court $court) use ($rowStarts, $weekday, $now, $timezone, $date): array {
+            'courts' => $courts->map(function (Court $court) use ($rowStarts, $weekday, $now, $timezone, $date, $busy): array {
                 $hours = collect(Contract::hours($court))->firstWhere('weekday', $weekday);
                 // A 24-hour court closes at midnight, so compare instants, not clock strings.
                 $window = $hours && ! $hours['is_closed'] && $hours['opens_at'] && $hours['closes_at']
                     ? Contract::hoursWindow($date, $hours['opens_at'], $hours['closes_at'], $timezone)
                     : null;
 
-                $cells = array_map(function (CarbonImmutable $start) use ($court, $window, $now, $timezone): ?array {
+                $cells = array_map(function (CarbonImmutable $start) use ($court, $window, $now, $timezone, $busy): ?array {
                     $end = $start->addHour();
 
                     if ($window === null || $start->lessThan($window[0]) || $end->greaterThan($window[1])) {
@@ -586,6 +587,7 @@ class PlayerBookingController extends Controller
                         $end->toDateTimeString(),
                         null,
                         $timezone,
+                        busy: $busy,
                     );
 
                     $state = 'available';
@@ -593,11 +595,7 @@ class PlayerBookingController extends Controller
                     if ($start->lessThanOrEqualTo($now)) {
                         $state = 'past';
                     } elseif (! $available) {
-                        $state = $this->availability->isBlocked(
-                            $court,
-                            $start->setTimezone('UTC'),
-                            $end->setTimezone('UTC'),
-                        ) ? 'closed' : 'booked';
+                        $state = $busy?->isBlocked($court->id, $start, $end) ? 'closed' : 'booked';
                     }
 
                     $price = Contract::priceForSlot($court, $start, 60);

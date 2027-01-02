@@ -12,6 +12,7 @@ use App\Http\Requests\OpenPlay\UpdateOpenPlaySessionRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\Club;
 use App\Models\Court;
+use App\Models\GameMatch;
 use App\Models\MatchResultSubmission;
 use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayFeePayment;
@@ -28,9 +29,12 @@ use App\Services\BookingAvailabilityService;
 use App\Services\Events\CompletionChecks;
 use App\Services\Events\SessionDiscovery;
 use App\Services\EventVenueService;
+use App\Services\OpenPlay\AutoBracket;
 use App\Services\OpenPlay\AutoPlanner;
 use App\Services\OpenPlay\CoHosts;
 use App\Services\OpenPlay\CourtAllocator;
+use App\Services\OpenPlay\FixedPairs;
+use App\Services\OpenPlay\HostingRules;
 use App\Services\OpenPlay\LeaderboardService;
 use App\Services\OpenPlay\MatchLifecycleManager;
 use App\Services\OpenPlay\MatchmakingEngine;
@@ -52,6 +56,7 @@ use App\Services\UmpireAssignmentManager;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
 use App\Support\Compat\PlayerBookingView;
+use App\Support\Compat\SessionListMemo;
 use App\Support\Events\EventCard;
 use App\Support\Events\EventFilters;
 use App\Support\EventVisibility;
@@ -61,7 +66,9 @@ use App\Support\OpenPlay\JoinRules;
 use App\Support\OpenPlay\Matchup;
 use App\Support\OpenPlay\PublicBoardView;
 use App\Support\OpenPlay\ResultConflictException;
+use App\Support\OpenPlay\RetriesTransactions;
 use App\Support\OpenPlay\ScheduleView;
+use App\Support\PublicPlayer;
 use App\Support\UmpireDirectory;
 use App\Support\UmpireOverlapException;
 use Illuminate\Database\Eloquent\Collection;
@@ -89,6 +96,7 @@ use Throwable;
 class OpenPlaySessionController extends Controller
 {
     use ApiResponse;
+    use RetriesTransactions;
 
     /** The most a list without pages returns. */
     private const int UNPAGED_LIMIT = 500;
@@ -112,6 +120,7 @@ class OpenPlaySessionController extends Controller
         private readonly BookingAvailabilityService $availability,
         private readonly UmpireAssignmentManager $umpires,
         private readonly OrganizerCourtBookings $courtBookings,
+        private readonly HostingRules $hosting,
         private readonly EventVenueService $eventVenues,
         private readonly SkillGroups $skillGroups,
         private readonly CoHosts $coHosts,
@@ -129,13 +138,23 @@ class OpenPlaySessionController extends Controller
             return $this->errorResponse($this->courtBookings->missingMessage($session), code: Response::HTTP_CONFLICT);
         }
 
+        if ($session->getRawOriginal('status') === 'pending_approval') {
+            return $this->errorResponse('This session is waiting for the venue to approve it.', code: Response::HTTP_CONFLICT);
+        }
+
         try {
             $this->sessionManager->start($session, $request->user()->id);
             $queued = $this->participantManager->activateCheckedInParticipants($session->fresh());
 
             $freshSession = $session->fresh();
             $playoffCfg = is_array($freshSession->playoff_config) ? $freshSession->playoff_config : [];
+            $autoBracket = app(AutoBracket::class);
+            $this->skillGroups->settle($freshSession);
+            $bracketNotes = $autoBracket->startStraight($freshSession, $request->user()->id);
+            $freshSession = $freshSession->fresh();
             $autoImmediatePlayoffs = ! empty($playoffCfg['enabled'])
+                && ($playoffCfg['entry'] ?? null) === null
+                && AutoBracket::hasSettledPairs($freshSession)
                 && ($playoffCfg['auto_generate'] ?? true)
                 && $freshSession->min_qualifying_games === null
                 && $freshSession->max_qualifying_games === null;
@@ -156,6 +175,7 @@ class OpenPlaySessionController extends Controller
                 }
             } else {
                 $planned = $this->autoPlanner->plan($freshSession);
+                $playoffGenerated = $freshSession->matches()->where('stage', 'playoff')->exists();
             }
 
             $message = 'Session started.';
@@ -167,9 +187,13 @@ class OpenPlaySessionController extends Controller
             }
 
             if ($playoffGenerated) {
-                $message .= ' Playoff bracket auto-generated with '.$planned->count().' match(es).';
+                $message .= ' The bracket is ready.';
             } elseif ($planned->isNotEmpty()) {
                 $message .= ' '.$planned->count().' match(es) planned.';
+            }
+
+            if ($bracketNotes !== []) {
+                $message .= ' '.implode(' ', $bracketNotes);
             }
 
             return $this->successResponse(
@@ -410,6 +434,12 @@ class OpenPlaySessionController extends Controller
 
         if ($schedules->isNotEmpty()) {
             return 'The next matches on the schedule are waiting for their players or a court.';
+        }
+
+        $alone = FixedPairs::withoutPartner($session)->count();
+
+        if ($alone >= 2) {
+            return "{$alone} players need a partner. Pair them so they can play.";
         }
 
         if ($session->groups()->exists()) {
@@ -956,8 +986,8 @@ class OpenPlaySessionController extends Controller
 
         if ($mode === 'live_scorer' && $scorerUser !== null && (int) $scorerUser->id !== (int) $request->user()->id) {
             $courtLink = $match->court_id !== null
-                ? "/open-play/{$session->id}/courts/{$match->court_id}/score"
-                : "/sessions/{$session->id}";
+                ? $session->courtScorePath($match->court)
+                : $session->publicPath();
 
             NotificationService::notify(
                 (int) $scorerUser->id,
@@ -968,7 +998,7 @@ class OpenPlaySessionController extends Controller
                     ? "{$request->user()->name} assigned you to score a match in {$session->title}. Tap to open Live Scorer."
                     : "{$request->user()->name} assigned you as referee/scorer for a match in {$session->title}. Tap to open the court scorer.",
                 $liveGameMatchId !== null
-                    ? "/matches/{$liveGameMatchId}?session={$session->id}"
+                    ? $session->matchPath(GameMatch::query()->findOrFail($liveGameMatchId))
                     : $courtLink,
             );
         }
@@ -1028,7 +1058,7 @@ class OpenPlaySessionController extends Controller
                 'open_play_match_id' => $match !== null ? (string) $match->id : null,
                 'match_status' => $match?->status?->value,
                 'game_match_id' => $gameMatchId,
-                'live_url' => $gameMatchId !== null ? "/matches/{$gameMatchId}?session={$session->id}" : null,
+                'live_url' => $match?->gameMatch !== null ? $session->matchPath($match->gameMatch) : null,
             ],
         );
     }
@@ -1471,8 +1501,10 @@ class OpenPlaySessionController extends Controller
         $page = $filters->isPaged ? $query->paginate($filters->perPage, page: $filters->page) : null;
         $sessions = $page?->getCollection() ?? $query->limit(self::UNPAGED_LIMIT)->get();
 
+        $memo = new SessionListMemo;
+
         return $this->successResponse(
-            data: $sessions->map(fn (OpenPlaySession $session): array => EventCard::session($session, $viewerId, $filters))->values()->all(),
+            data: $sessions->map(fn (OpenPlaySession $session): array => EventCard::session($session, $viewerId, $filters, $memo))->values()->all(),
             meta: $page === null ? null : EventCard::pageMeta($page),
         );
     }
@@ -1504,7 +1536,7 @@ class OpenPlaySessionController extends Controller
 
     public function store(StoreOpenPlaySessionRequest $request): JsonResponse
     {
-        return DB::transaction(fn (): JsonResponse => $this->createSession($request));
+        return $this->transaction(fn (): JsonResponse => $this->createSession($request));
     }
 
     private function createSession(StoreOpenPlaySessionRequest $request): JsonResponse
@@ -1643,7 +1675,8 @@ class OpenPlaySessionController extends Controller
     {
         Gate::authorize('update', $session);
 
-        if ($session->status->isTerminal()) {
+        // One the venue turned down can be sent again with another time or court.
+        if ($session->status->isTerminal() && $session->getRawOriginal('status') !== 'rejected') {
             return $this->errorResponse(
                 message: 'This session has already finished, so it cannot be changed.',
                 code: Response::HTTP_CONFLICT,
@@ -1785,7 +1818,7 @@ class OpenPlaySessionController extends Controller
     {
         $user = $request->user();
 
-        if (! Contract::ownsOpenPlay($session, (int) $user->id)) {
+        if (! Contract::setsUpOpenPlay($session, (int) $user->id)) {
             return $this->errorResponse(
                 message: "Only the session's organizers can delete it.",
                 code: Response::HTTP_FORBIDDEN,
@@ -1848,7 +1881,7 @@ class OpenPlaySessionController extends Controller
     {
         $user = $request->user();
 
-        if (! Contract::ownsOpenPlay($session, (int) $user->id)) {
+        if (! Contract::setsUpOpenPlay($session, (int) $user->id)) {
             return $this->errorResponse(
                 message: "Only the session's organizers can cancel it.",
                 code: Response::HTTP_FORBIDDEN,
@@ -2116,14 +2149,26 @@ class OpenPlaySessionController extends Controller
         $viewer = $this->resolveViewer($request);
         $viewerId = $viewer?->id;
 
-        $session->load(['teams.members.participant.user']);
+        $session->load(['teams.members.participant.user.playerProfile']);
 
         if (! Contract::canViewOpenPlay($session, $viewerId, $this->shareToken($request))) {
             return $this->errorResponse(message: 'Session not found.', code: Response::HTTP_NOT_FOUND);
         }
 
+        $seated = $session->participants()->whereIn('status', OpenPlayParticipant::SEATED)->pluck('id')->map(fn ($id): int => (int) $id);
+        $playing = array_map(fn (array $pair): string => implode('-', $pair), FixedPairs::among($session, $seated));
+        $isManager = $viewerId !== null && Contract::canManageOpenPlay($session, $viewerId);
+
         return $this->successResponse(
-            data: $session->teams->map(fn (OpenPlayTeam $team) => $this->teamPayload($team))->values()->all(),
+            data: $session->teams
+                // The bracket shows the teams made for it.
+                ->reject(fn (OpenPlayTeam $team): bool => (bool) $team->is_playoff_team)
+                ->map(fn (OpenPlayTeam $team): array => $this->teamPayload($team, $viewerId, $isManager) + [
+                    // False when a partner left, so the other one needs a new partner.
+                    'complete' => in_array($team->members->pluck('open_play_participant_id')->map(fn ($id): int => (int) $id)->sort()->implode('-'), $playing, true),
+                ])
+                ->values()
+                ->all(),
         );
     }
 
@@ -2135,7 +2180,7 @@ class OpenPlaySessionController extends Controller
     {
         Gate::authorize('manage', $session);
 
-        if ($session->team_mode !== 'fixed_partners') {
+        if (! FixedPairs::applies($session)) {
             return $this->fieldError('team_mode', "This session doesn't use fixed partner teams.");
         }
 
@@ -2148,63 +2193,117 @@ class OpenPlaySessionController extends Controller
 
         $participantIds = array_map('intval', $request->input('participant_ids'));
 
-        $participants = $session->participants()
-            ->whereIn('id', $participantIds)
-            ->whereIn('status', ['registered', 'checked_in'])
-            ->get();
+        $response = $this->transaction(function () use ($request, $session, $participantIds): JsonResponse {
+            // Two hosts pairing at once can't use the same player twice.
+            $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
 
-        if ($participants->count() !== 2 || count(array_unique($participantIds)) !== 2) {
-            return $this->fieldError('participant_ids', 'Both players need to be registered for this session first.');
-        }
-
-        $alreadyTeamed = OpenPlayTeamMember::query()
-            ->whereIn('open_play_participant_id', $participantIds)
-            ->whereHas('team', fn ($q) => $q->where('open_play_session_id', $session->id))
-            ->exists();
-
-        if ($alreadyTeamed) {
-            return $this->fieldError('participant_ids', 'One of the players is already on a team for this session.');
-        }
-
-        $teamCount = $session->teams()->count();
-
-        if ($session->max_participants !== null && ($teamCount + 1) * 2 > (int) $session->max_participants) {
-            return $this->errorResponse(
-                message: "This session doesn't have room for another team.",
-                code: Response::HTTP_CONFLICT,
-            );
-        }
-
-        $name = trim((string) $request->input('name', '')) ?: 'Team '.($teamCount + 1);
-
-        if ($session->teams()->where('name', $name)->exists()) {
-            return $this->fieldError('name', 'A team with that name already exists.');
-        }
-
-        $team = DB::transaction(function () use ($session, $request, $name, $participantIds): OpenPlayTeam {
-            $team = OpenPlayTeam::query()->create([
-                'open_play_session_id' => $session->id,
-                'name' => $name,
-                'seed' => $request->input('seed'),
-            ]);
-
-            foreach ($participantIds as $participantId) {
-                OpenPlayTeamMember::query()->create([
-                    'open_play_team_id' => $team->id,
-                    'open_play_participant_id' => $participantId,
-                ]);
+            if ($locked->status->isTerminal()) {
+                return $this->errorResponse('This session has already finished.', code: Response::HTTP_CONFLICT);
             }
 
-            return $team;
+            $participants = $locked->participants()
+                ->whereIn('id', $participantIds)
+                ->whereIn('status', ['registered', 'checked_in'])
+                ->get();
+
+            if ($participants->count() !== 2 || count(array_unique($participantIds)) !== 2) {
+                return $this->fieldError('participant_ids', 'Both players need to be registered for this session first.');
+            }
+
+            if (array_diff($participantIds, FixedPairs::withoutPartner($locked)->pluck('id')->all()) !== []) {
+                return $this->fieldError('participant_ids', 'One of the players is already on a team for this session.');
+            }
+
+            if (! SkillGroups::allowsMixing($locked) && $locked->groups()->exists()
+                && $participants->pluck('open_play_group_id')->unique()->count() > 1) {
+                return $this->fieldError('participant_ids', 'These players are in different groups, so they would never play together. Move one of them first.');
+            }
+
+            $seated = $locked->participants()->whereIn('status', ['registered', 'checked_in'])->pluck('id')->map(fn ($id): int => (int) $id);
+
+            if ($locked->max_participants !== null
+                && (count(FixedPairs::among($locked, $seated)) + 1) * 2 > (int) $locked->max_participants) {
+                return $this->errorResponse(
+                    message: "This session doesn't have room for another team.",
+                    code: Response::HTTP_CONFLICT,
+                );
+            }
+
+            $name = trim((string) $request->input('name', '')) ?: null;
+
+            if ($name !== null && $locked->teams()->where('name', $name)->exists()) {
+                return $this->fieldError('name', 'A team with that name already exists.');
+            }
+
+            $team = FixedPairs::make($locked, $participantIds[0], $participantIds[1], $name, $request->filled('seed') ? $request->integer('seed') : null);
+            $locked->increment('queue_version');
+            $this->auditLog->log('open_play.team.created', $team, (int) $locked->tenant_id, $request->user(), null, ['name' => $team->name]);
+
+            return $this->successResponse(
+                data: $this->teamPayload($team->fresh(['members.participant.user.playerProfile']), $request->user()->id, true),
+                message: 'Team created.',
+                code: Response::HTTP_CREATED,
+            );
         });
 
-        $this->auditLog->log('open_play.team.created', $team, (int) $session->tenant_id, $request->user(), null, ['name' => $team->name]);
+        if ($response->isSuccessful()) {
+            $this->playNewPairs($session->fresh(), $request->user()->id);
+        }
 
-        return $this->successResponse(
-            data: $this->teamPayload($team->fresh(['members.participant.user'])),
-            message: 'Team created.',
-            code: Response::HTTP_CREATED,
-        );
+        return $response;
+    }
+
+    /**
+     * Give everyone without a partner one, in one go. Pairs already made stay as they are.
+     */
+    public function pairRest(Request $request, OpenPlaySession $session): JsonResponse
+    {
+        Gate::authorize('manage', $session);
+
+        if (! FixedPairs::applies($session)) {
+            return $this->fieldError('team_mode', "This session doesn't use fixed partner teams.");
+        }
+
+        $response = $this->transaction(function () use ($request, $session): JsonResponse {
+            $locked = OpenPlaySession::query()->lockForUpdate()->findOrFail($session->id);
+
+            if ($locked->status->isTerminal()) {
+                return $this->errorResponse('This session has already finished.', code: Response::HTTP_CONFLICT);
+            }
+
+            $made = FixedPairs::pairRest($locked);
+
+            if ($made->isNotEmpty()) {
+                $locked->increment('queue_version');
+                $this->auditLog->log('open_play.teams.paired', $locked, (int) $locked->tenant_id, $request->user(), null, ['teams' => $made->pluck('name')->all()]);
+            }
+
+            return $this->successResponse(
+                data: ['made' => $made->count(), 'left' => FixedPairs::withoutPartner($locked)->count()],
+                message: $made->isEmpty() ? 'Nobody could be paired.' : 'Players paired.',
+            );
+        });
+
+        if ($response->isSuccessful()) {
+            $this->playNewPairs($session->fresh(), $request->user()->id);
+        }
+
+        return $response;
+    }
+
+    /** A pair made during play gets a match, or completes the bracket that waited for it. */
+    private function playNewPairs(OpenPlaySession $session, int $actorId): void
+    {
+        if (! $session->status->acceptsMatchmaking()) {
+            return;
+        }
+
+        try {
+            app(AutoBracket::class)->startStraight($session, $actorId);
+            $this->autoPlanner->plan($session->fresh());
+        } catch (Throwable $e) {
+            Log::warning('New pairs could not be matched yet', ['session_id' => $session->id, 'error' => $e->getMessage()]);
+        }
     }
 
     /**
@@ -2287,19 +2386,26 @@ class OpenPlaySessionController extends Controller
             ->exists();
     }
 
-    private function teamPayload(OpenPlayTeam $team): array
+    private function teamPayload(OpenPlayTeam $team, ?int $viewerId, bool $isManager): array
     {
         return [
             'id' => (string) $team->id,
             'name' => (string) $team->name,
             'seed' => $team->seed,
             'status' => (string) $team->status,
-            'members' => $team->members->map(fn (OpenPlayTeamMember $member) => [
-                'participant_id' => (string) $member->open_play_participant_id,
-                'user_id' => $member->participant?->user_id !== null ? (string) $member->participant->user_id : null,
-                'name' => (string) ($member->participant?->user?->name ?? 'Player'),
-                'status' => (string) ($member->participant?->status ?? 'unknown'),
-            ])->values()->all(),
+            'members' => $team->members->map(function (OpenPlayTeamMember $member) use ($viewerId, $isManager): array {
+                $participant = $member->participant;
+                $userId = $participant?->user_id;
+                $card = PublicPlayer::card($participant?->user, $isManager || ($userId !== null && (int) $userId === $viewerId));
+
+                return [
+                    'participant_id' => (string) $member->open_play_participant_id,
+                    'user_id' => $userId !== null ? (string) $userId : null,
+                    'name' => $card['name'],
+                    'player' => ['id' => $participant?->playerKey() ?? ''] + $card,
+                    'status' => (string) ($participant?->status ?? 'cancelled'),
+                ];
+            })->values()->all(),
         ];
     }
 
@@ -2423,11 +2529,14 @@ class OpenPlaySessionController extends Controller
                 )];
             }
         } else {
-            if (! $request->user()->canStartClub()) {
-                return ['error' => $this->errorResponse(
-                    message: 'Only organizer accounts can host sessions under their own name.',
-                    code: Response::HTTP_FORBIDDEN,
-                )];
+            $isTheirs = $existing?->organizer_type === 'personal' && (int) $existing->host_id === $viewerId;
+
+            if (! $isTheirs && ($refusal = $this->hosting->personalRefusal($request->user())) !== null) {
+                return ['error' => $this->errorResponse(message: $refusal, code: Response::HTTP_FORBIDDEN)];
+            }
+
+            if ($this->hosting->isPlayerHost($type, $request->user()) && ($refusal = $this->playerHostRefusal($request, $isExternal)) !== null) {
+                return ['error' => $refusal];
             }
         }
 
@@ -2471,7 +2580,9 @@ class OpenPlaySessionController extends Controller
             return ['error' => $this->fieldError('ends_at', 'Sessions run between 1 and 6 hours.')];
         }
 
-        if ($existing === null && $starts->isPast()) {
+        $wasRejected = $existing?->getRawOriginal('status') === 'rejected';
+
+        if (($existing === null || $wasRejected) && $starts->isPast()) {
             return ['error' => $this->fieldError('starts_at', 'That time has already passed.')];
         }
 
@@ -2479,7 +2590,10 @@ class OpenPlaySessionController extends Controller
             if ($request->filled('registration_deadline')) {
                 $deadline = Carbon::parse((string) $request->input('registration_deadline'))->setTimezone($timezone);
             } elseif ($existing?->registration_deadline !== null) {
-                $deadline = $existing->registration_deadline->copy()->setTimezone($timezone);
+                // Sign-ups keep closing the same time before the start when only the start moves.
+                $deadline = $existing->registration_deadline->copy()
+                    ->addSeconds($existing->starts_at === null ? 0 : $starts->getTimestamp() - $existing->starts_at->getTimestamp())
+                    ->setTimezone($timezone);
             } else {
                 $deadline = $starts->copy();
             }
@@ -2493,6 +2607,11 @@ class OpenPlaySessionController extends Controller
 
         $fee = (string) $request->input('fee', (string) ($existing?->fee ?? '0'));
         $memberFee = (string) $request->input('member_fee', (string) ($existing?->member_fee ?? '0'));
+
+        // A lower price is for members too, unless the host gives them their own.
+        if (! $request->has('member_fee') && (float) $memberFee > (float) $fee) {
+            $memberFee = $fee;
+        }
 
         if ((float) $memberFee > (float) $fee) {
             return ['error' => $this->fieldError('member_fee', "Members can't pay more than everyone else.")];
@@ -2535,7 +2654,7 @@ class OpenPlaySessionController extends Controller
 
         $hostId = (int) ($existing?->host_id ?? $viewerId);
         $keepsItsSlot = $courts === null
-            || ($existing !== null && $this->keepsItsSlot($existing, $courts->modelKeys(), $starts, $ends));
+            || ($existing !== null && ! $wasRejected && $this->keepsItsSlot($existing, $courts->modelKeys(), $starts, $ends));
 
         if ($existing !== null && ($busy = $this->courtInPlay(
             $existing,
@@ -2564,11 +2683,27 @@ class OpenPlaySessionController extends Controller
             }
         }
 
-        // An outside host's session keeps the courts it has until it moves to
-        // another court or time.
-        $mustSettle = ! $isExternal
-            && OrganizerCourtBookings::isOutsideHost($type)
-            && (! $keepsItsSlot || ! OrganizerCourtBookings::isOutsideHost($existing?->organizer_type));
+        // A session keeps the courts it has until it moves to another court or time.
+        $isOutside = OrganizerCourtBookings::isOutsideHost($type);
+        $isMoved = ! $isExternal
+            && (! $keepsItsSlot || $isOutside !== OrganizerCourtBookings::isOutsideHost($existing?->organizer_type));
+        $role = $this->hosting->roleAt($viewerId, $venue?->id);
+        $mustSettle = $isMoved && $isOutside && $role !== 'owner';
+
+        // Someone else's session would go back to waiting, or change under its players.
+        if ($isMoved && $existing !== null && ! $isOutside && in_array($role, ['frontdesk', 'scorer'], true)
+            && ($existing->status->isActive() || (int) $existing->host_id !== $viewerId)) {
+            return ['error' => $this->errorResponse(
+                message: 'Only the owner or a manager can change the time or courts of this session.',
+                code: Response::HTTP_FORBIDDEN,
+            )];
+        }
+
+        if ($mustSettle && ! $isDraft && $this->hosting->isPlayerHost($type, $request->user())
+            && $this->courtBookings->refusal($hostId, $courts, $starts, $ends, 'this session') !== null
+            && $this->hosting->hasTooManyWaiting($request->user(), $existing?->id)) {
+            return ['error' => $this->errorResponse($this->tooManyWaitingMessage(), code: Response::HTTP_CONFLICT)];
+        }
 
         // People are playing, so a running session can't go back to waiting.
         if ($mustSettle && $existing !== null && $existing->status->isActive()
@@ -2586,14 +2721,20 @@ class OpenPlaySessionController extends Controller
             ? (string) $existing->getRawOriginal('status')
             : (string) $request->input('status', 'published');
 
-        if ($existing === null && ! $isExternal && $type !== 'venue' && $status === 'published'
+        if ($existing === null && ! $isExternal && $type !== 'venue' && $role !== 'owner' && $status === 'published'
             && ($settings['require_open_play_approval'] ?? false)) {
             $status = 'pending_approval';
         }
 
         return [
             'type' => $type,
-            'must_settle' => $mustSettle,
+            'courts_by' => match (true) {
+                ! $isMoved => 'kept',
+                $mustSettle => 'outside host',
+                // A manager can move a running session; nobody waits while people play.
+                $role === 'owner' || $existing?->status->isActive() => 'owner',
+                default => 'staff',
+            },
             'external' => $external,
             'organizer_id' => $organizerId,
             'venue' => $venue,
@@ -2607,7 +2748,7 @@ class OpenPlaySessionController extends Controller
             'capacity' => $capacity,
             'fee' => $fee,
             'member_fee' => $type === 'community' ? $memberFee : $fee,
-            'members_only' => $type === 'community' && $request->boolean('members_only'),
+            'members_only' => $type === 'community' && $request->boolean('members_only', (bool) $existing?->members_only),
             'status' => $status,
         ];
     }
@@ -2630,12 +2771,33 @@ class OpenPlaySessionController extends Controller
 
         $this->eventVenues->detach($session);
 
-        if ($resolved['must_settle']) {
-            $this->courtBookings->settle($session, $resolved['courts']);
-        } elseif (! OrganizerCourtBookings::isOutsideHost($resolved['type'])) {
-            $this->courtBookings->unlink($session);
-            $this->courtBookings->clearRequest($session);
+        match ($resolved['courts_by']) {
+            'outside host' => $this->courtBookings->settle($session, $resolved['courts']),
+            'staff' => $this->courtBookings->settleForStaff($session),
+            'owner' => $this->courtBookings->settleByOwner($session),
+            default => null,
+        };
+
+        // The courts are booked, but this venue also approves every outside session.
+        if ($session->getRawOriginal('status') === 'pending_approval' && $session->court_request_status === null) {
+            $this->courtBookings->tellVenue($session);
         }
+    }
+
+    /** What an ordinary player account can't do as a host. */
+    private function playerHostRefusal(Request $request, bool $isExternal): ?JsonResponse
+    {
+        return match (true) {
+            $isExternal => $this->fieldError('venue_mode', 'Choose a CourtFlex venue. Playing somewhere else needs an organizer account.'),
+            $request->boolean('is_ranked') => $this->fieldError('is_ranked', 'Sessions hosted by players are casual. Ranked sessions need an organizer account.'),
+            $request->boolean('dupr_enabled') => $this->fieldError('dupr_enabled', 'Sending results to DUPR needs an organizer account.'),
+            default => null,
+        };
+    }
+
+    private function tooManyWaitingMessage(): string
+    {
+        return 'You have '.HostingRules::MAX_WAITING.' sessions waiting for a venue. Wait for an answer or cancel one before you send another.';
     }
 
     /**
@@ -2713,11 +2875,17 @@ class OpenPlaySessionController extends Controller
             }
 
             $settings = Contract::settings($session->tenant?->venueProfile);
-            $isOutside = ! $session->isExternal() && OrganizerCourtBookings::isOutsideHost($session->organizer_type);
+            $mustAsk = $session->status === SessionStatus::Draft && ! $session->isExternal()
+                && $this->hosting->needsApproval($actorId, (int) $session->tenant_id);
+            $isOutside = OrganizerCourtBookings::isOutsideHost($session->organizer_type);
 
             // No booking holds the courts, so the venue has to agree first.
-            if ($session->status === SessionStatus::Draft && $isOutside
-                && ! $this->courtBookings->holdsByBooking($session)) {
+            if ($mustAsk && ! ($isOutside && $this->courtBookings->holdsByBooking($session))) {
+                if ($this->hosting->isPlayerHost($session->organizer_type, $session->host)
+                    && $this->hosting->hasTooManyWaiting($session->host, $session->id)) {
+                    return $this->errorResponse($this->tooManyWaitingMessage(), code: Response::HTTP_CONFLICT);
+                }
+
                 $this->courtBookings->ask($session);
 
                 return $this->successResponse(
@@ -2726,10 +2894,9 @@ class OpenPlaySessionController extends Controller
                 );
             }
 
-            if ($session->status === SessionStatus::Draft
-                && $isOutside
-                && ($settings['require_open_play_approval'] ?? false)) {
+            if ($mustAsk && ($settings['require_open_play_approval'] ?? false)) {
                 $session->update(['status' => 'pending_approval']);
+                $this->courtBookings->tellVenue($session);
 
                 return $this->successResponse(
                     data: ['status' => 'pending_approval'],

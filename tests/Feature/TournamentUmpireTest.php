@@ -13,6 +13,7 @@ use App\Models\UmpireAssignment;
 use App\Models\User;
 use Database\Seeders\RolesAndPermissionsSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 
 uses(RefreshDatabase::class);
 
@@ -148,4 +149,53 @@ test('a finished tournament takes no new umpires', function (): void {
     $this->patchJson($this->umpireUrl, ['umpire_id' => $this->umpire->id])->assertConflict();
 
     expect(UmpireAssignment::query()->count())->toBe(0);
+});
+
+test('the umpire search names each role, and leaves out accounts that are not set up', function (): void {
+    $worker = function (string $name, string $role, string $status = 'active'): void {
+        TenantUser::query()->create([
+            'tenant_id' => $this->court->tenant_id,
+            'user_id' => User::factory()->create(['name' => $name, 'account_status' => 'active'])->id,
+            'role_id' => Role::query()->where('name', $role)->firstOrFail()->id,
+            'status' => $status,
+        ]);
+    };
+    $worker('Zed Admin', 'admin');
+    $worker('Zed Former', 'staff', 'inactive');
+    $worker('Zed Owner', 'owner');
+    $worker('Zed Staff', 'staff');
+    User::factory()->create(['name' => 'Zed Approved', 'account_status' => 'active'])->forceFill(['organizer_status' => 'approved'])->save();
+    User::factory()->create(['name' => 'Zed Pending', 'account_status' => 'active'])->forceFill(['signup_intent' => User::SIGNUP_INTENT_OWNER])->save();
+    User::factory()->create(['name' => 'Zed Suspended', 'account_status' => 'suspended']);
+    $this->actingAs($this->organizer, 'sanctum');
+
+    $found = $this->getJson("{$this->url}/umpires/candidates?search=Zed")->assertOk()->json('data');
+
+    expect(array_column($found, 'role_label', 'name'))->toBe([
+        'Zed Admin' => 'Admin',
+        'Zed Approved' => 'Organizer',
+        'Zed Former' => 'Player',
+        'Zed Owner' => 'Owner',
+        'Zed Staff' => 'Staff',
+    ]);
+});
+
+test('the umpire search asks the database no more for twenty people than for five', function (): void {
+    $this->actingAs($this->organizer, 'sanctum');
+    $count = function (): int {
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $this->getJson("{$this->url}/umpires/candidates")->assertOk();
+        DB::disableQueryLog();
+
+        return count(DB::getQueryLog());
+    };
+
+    $count();
+    $few = $count();
+    foreach (range(1, 15) as $number) {
+        tournamentPlayer("Extra {$number}");
+    }
+
+    expect($count())->toBeLessThanOrEqual($few);
 });

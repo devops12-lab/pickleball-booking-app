@@ -25,6 +25,7 @@ use App\Models\User;
 use App\Models\VenueProfile;
 use App\Services\FileUploadService;
 use App\Services\OpenPlay\DuprService;
+use App\Services\OpenPlay\HostingRules;
 use App\Support\EventMoneyAccess;
 use App\Support\EventPlace;
 use App\Support\EventVisibility;
@@ -37,6 +38,7 @@ use App\Support\OpenPlay\StartChecks;
 use App\Support\PublicPlayer;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
@@ -47,6 +49,12 @@ use Illuminate\Support\Str;
  */
 class Contract
 {
+    /** What a session's summary reads. */
+    private const array SESSION_RELATIONS = [
+        'court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'externalVenue',
+        'organizerClub', 'participants.user.playerProfile', 'feePayments.refunds', 'cohosts.playerProfile',
+    ];
+
     public const CURRENCY = 'PHP';
 
     /** @var list<string> */
@@ -466,6 +474,12 @@ class Contract
         ];
     }
 
+    /** Whether a visitor can open the venue's page: approved, set up, and paid up. */
+    public static function isPublicVenue(Tenant $tenant): bool
+    {
+        return $tenant->venueProfile !== null && ! self::club($tenant)['read_only'];
+    }
+
     /**
      * The photo players see for a venue on cards and the booking page: the
      * venue's own cover, or the first photo in any court's gallery while the
@@ -611,10 +625,16 @@ class Contract
     public static function hostPaymentChannels(?string $hostType, ?int $hostId, ?Tenant $tenant): array
     {
         if (in_array($hostType, ['community', 'personal'], true)) {
+            // Player accounts take cash in person; online details need an organizer account.
             return $hostId === null
                 ? []
                 : OrganizerPaymentMethod::query()
                     ->where('user_id', $hostId)
+                    ->when($hostType === 'personal', fn (Builder $query) => $query->whereHas('user', fn (Builder $user) => $user
+                        ->where('organizer_status', 'approved')
+                        ->orWhereHas('tenantUsers', fn (Builder $member) => $member
+                            ->where('status', 'active')
+                            ->whereHas('role', fn (Builder $role) => $role->where('name', 'organizer')))))
                     ->where('is_active', true)
                     ->orderBy('sort_order')
                     ->orderBy('id')
@@ -1136,11 +1156,11 @@ class Contract
     /**
      * @return array<string, mixed>
      */
-    public static function organizerRef(string $type, int $id, ?Tenant $tenant = null, ?Club $club = null): array
+    public static function organizerRef(string $type, int $id, ?Tenant $tenant = null, ?Club $club = null, ?User $host = null): array
     {
         // An organizer without a club runs sessions under their own account.
         if ($type === 'personal') {
-            $user = User::query()->find($id);
+            $user = $host !== null && (int) $host->id === $id ? $host : User::query()->find($id);
 
             return [
                 'type' => 'personal',
@@ -1171,9 +1191,9 @@ class Contract
     }
 
     /** Who can run a session: check-in, the queue, courts and scores. */
-    public static function canManageOpenPlay(OpenPlaySession $session, ?int $viewerId): bool
+    public static function canManageOpenPlay(OpenPlaySession $session, ?int $viewerId, ?SessionListMemo $memo = null): bool
     {
-        return self::ownsOpenPlay($session, $viewerId) || self::isCoHost($session, $viewerId);
+        return self::ownsOpenPlay($session, $viewerId, $memo) || self::isCoHost($session, $viewerId);
     }
 
     public static function isCoHost(OpenPlaySession $session, ?int $viewerId): bool
@@ -1191,7 +1211,7 @@ class Contract
      * Who the session belongs to: its setup, money, co-hosts and cancelling. Co-hosts
      * run it without any of these.
      */
-    public static function ownsOpenPlay(OpenPlaySession $session, ?int $viewerId): bool
+    public static function ownsOpenPlay(OpenPlaySession $session, ?int $viewerId, ?SessionListMemo $memo = null): bool
     {
         if ($viewerId === null) {
             return false;
@@ -1201,37 +1221,73 @@ class Contract
             return true;
         }
 
+        $memo ??= new SessionListMemo;
+
         if ($session->organizer_type === 'community') {
-            return DB::table('club_members')
+            return $memo->once("runs-club:{$session->organizer_id}:{$viewerId}", fn (): bool => DB::table('club_members')
                 ->where('club_id', $session->organizer_id)
                 ->where('user_id', $viewerId)
                 ->whereIn('role', ['owner', 'admin', 'manager', 'organizer'])
                 ->where('status', 'active')
-                ->exists();
+                ->exists());
         }
 
         if ($session->organizer_type === 'personal') {
             return false;
         }
 
-        return DB::table('tenant_users')
+        return $memo->once("runs-venue:{$session->tenant_id}:{$viewerId}", fn (): bool => DB::table('tenant_users')
             ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
             ->where('tenant_users.tenant_id', $session->tenant_id)
             ->where('tenant_users.user_id', $viewerId)
             ->where('tenant_users.status', 'active')
             ->whereIn('roles.name', ['owner', 'staff'])
-            ->exists();
+            ->exists());
+    }
+
+    /**
+     * Who may change, cancel or delete the session. The front desk and scorers run their
+     * venue's sessions, but set up only the ones they host.
+     */
+    public static function setsUpOpenPlay(OpenPlaySession $session, ?int $viewerId, ?SessionListMemo $memo = null): bool
+    {
+        if (! self::ownsOpenPlay($session, $viewerId, $memo)) {
+            return false;
+        }
+
+        if ((int) $session->host_id === $viewerId || in_array($session->organizer_type, ['community', 'personal'], true)) {
+            return true;
+        }
+
+        $memo ??= new SessionListMemo;
+
+        return $memo->once("sets-up-venue:{$session->tenant_id}:{$viewerId}", fn (): bool => EventMoneyAccess::hasVenueRole((int) $session->tenant_id, (int) $viewerId, ['manager']));
+    }
+
+    /**
+     * Several sessions at once, reading what they share together.
+     *
+     * @param  Collection<int, OpenPlaySession>  $sessions
+     * @return list<array<string, mixed>>
+     */
+    public static function openPlaySessions(Collection $sessions, ?int $viewerId, ?SessionListMemo $memo = null): array
+    {
+        $sessions->loadMissing(self::SESSION_RELATIONS);
+        $memo ??= new SessionListMemo;
+
+        return $sessions->map(fn (OpenPlaySession $session): array => self::openPlaySession($session, $viewerId, $memo))
+            ->values()
+            ->all();
     }
 
     /**
      * @return array<string, mixed>
      */
-    public static function openPlaySession(OpenPlaySession $session, ?int $viewerId): array
+    public static function openPlaySession(OpenPlaySession $session, ?int $viewerId, ?SessionListMemo $memo = null): array
     {
-        $session->loadMissing([
-            'court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'externalVenue',
-            'organizerClub', 'participants.user.playerProfile', 'feePayments.refunds', 'cohosts.playerProfile',
-        ]);
+        $session->loadMissing(self::SESSION_RELATIONS);
+        $memo ??= new SessionListMemo;
+        $hostId = $session->host_id === null ? null : (int) $session->host_id;
 
         $tenant = $session->tenant;
         $profile = $tenant?->venueProfile;
@@ -1256,7 +1312,8 @@ class Contract
 
         return [
             'id' => (string) $session->id,
-            'organizer' => self::organizerRef($type, (int) ($session->organizer_id ?? $session->tenant_id), $tenant, $session->organizerClub),
+            'public_path' => $session->publicPath(),
+            'organizer' => self::organizerRef($type, (int) ($session->organizer_id ?? $session->tenant_id), $tenant, $session->organizerClub, $session->host),
             'venue' => EventPlace::of($session),
             // Null when no venue has to agree to the courts.
             'court_request' => $session->court_request_status === null ? null : [
@@ -1265,10 +1322,14 @@ class Contract
             ],
             'host' => self::person($session->host)
                 ?? ['id' => (string) ($session->host_id ?? 0), 'name' => 'Host'],
-            'payment_channels' => self::channelsFor($viewerId, self::hostPaymentChannels(
-                $session->organizer_type,
-                $session->host_id === null ? null : (int) $session->host_id,
-                $tenant,
+            // Players without an organizer account take fees in cash only.
+            'cash_only' => $memo->once(
+                "cash-only:{$session->organizer_type}:{$hostId}",
+                fn (): bool => app(HostingRules::class)->isPlayerHost($session->organizer_type, $session->host),
+            ),
+            'payment_channels' => self::channelsFor($viewerId, $memo->once(
+                "channels:{$session->organizer_type}:{$hostId}:{$tenant?->id}",
+                fn (): array => self::hostPaymentChannels($session->organizer_type, $hostId, $tenant),
             )),
             'title' => (string) $session->title,
             'description' => (string) ($session->description ?? ''),
@@ -1306,9 +1367,12 @@ class Contract
                 'cancel_until' => $session->starts_at->toImmutable()->subHours($hours)->toIso8601String(),
                 ...RegistrationView::own($session, $mine),
             ],
-            'can_manage' => self::canManageOpenPlay($session, $viewerId),
+            'can_manage' => self::canManageOpenPlay($session, $viewerId, $memo),
+            // Asked only while it waits, so lists stay quick.
+            'can_approve' => $session->getRawOriginal('status') === 'pending_approval'
+                && app(HostingRules::class)->canApprove($session, $viewerId),
             // A co-host runs the session but can't change its setup, cancel it or copy it.
-            'can_edit' => self::ownsOpenPlay($session, $viewerId),
+            'can_edit' => self::setsUpOpenPlay($session, $viewerId, $memo),
             'play_mode' => $session->play_mode ?: 'doubles',
             'team_mode' => $session->team_mode ?: 'ad_hoc',
             // Where the session sits in the v2 lifecycle (draft → published →
@@ -1391,6 +1455,45 @@ class Contract
     }
 
     /**
+     * How the session is played, for the short explanation everyone reads.
+     *
+     * @return array<string, mixed>
+     */
+    private static function openPlayGame(OpenPlaySession $session): array
+    {
+        $rules = GameRules::for($session);
+        $session->loadMissing('groups.courts');
+        $hasGroups = $session->groups->isNotEmpty();
+        // Skill groups each have their own bracket.
+        $config = $hasGroups
+            ? $session->groups->pluck('playoff_config')->first(fn ($config): bool => ! empty($config['enabled']))
+            : $session->playoff_config;
+
+        return [
+            'match_format' => (string) ($session->match_format ?: 'fair_queue'),
+            'target_score' => $rules['target'],
+            'win_by' => $rules['win_by'],
+            'time_limit_minutes' => $rules['time_limit_minutes'] ?? null,
+            'max_wins' => (int) ($session->queue_config['max_consecutive_wins'] ?? 3),
+            'by_level' => $hasGroups,
+            'levels' => $session->groups->map(fn ($group): array => [
+                'name' => $group->name,
+                'courts' => $session->courts->whereIn('id', $group->courtIds())->pluck('name')->values()->all(),
+            ])->values()->all(),
+            'bracket' => empty($config['enabled']) ? null : [
+                // Null sends everyone.
+                'players' => ($config['qualify_mode'] ?? null) === 'all_checked_in' || empty($config['qualify_count'])
+                    ? null
+                    : (int) $config['qualify_count'],
+                'straight' => ($config['entry'] ?? null) === 'straight',
+                'games' => $hasGroups
+                    ? $session->groups->first(fn ($group): bool => ! empty($group->playoff_config['enabled']))?->games_per_player
+                    : $session->max_qualifying_games,
+            ],
+        ];
+    }
+
+    /**
      * @return array<string, mixed>
      */
     public static function openPlayDetail(OpenPlaySession $session, ?int $viewerId): array
@@ -1459,14 +1562,14 @@ class Contract
         $myScorerAssignments = [];
         if ($viewerId !== null) {
             $allocations = OpenPlayCourtAllocation::query()
-                ->with(['court', 'currentMatch'])
+                ->with(['court', 'currentMatch.gameMatch'])
                 ->where('open_play_session_id', $session->id)
                 ->where('scoring_mode', 'live_scorer')
                 ->where('scorer_user_id', $viewerId)
                 ->get();
 
             $activeMatches = OpenPlayMatch::query()
-                ->with('court')
+                ->with(['court', 'gameMatch'])
                 ->where('open_play_session_id', $session->id)
                 ->where('scoring_mode', 'live_scorer')
                 ->where('scorer_user_id', $viewerId)
@@ -1489,9 +1592,11 @@ class Contract
                     'open_play_match_id' => $m !== null ? (string) $m->id : null,
                     'match_status' => $m?->status?->value,
                     'game_match_id' => $gameMatchId,
-                    'live_url' => $gameMatchId !== null
-                        ? "/matches/{$gameMatchId}?session={$session->id}"
-                        : "/open-play/{$session->id}/courts/{$cid}/score",
+                    'live_url' => match (true) {
+                        $m?->gameMatch !== null => $session->matchPath($m->gameMatch),
+                        $alloc->court !== null => $session->courtScorePath($alloc->court),
+                        default => $session->publicPath(),
+                    },
                 ];
             }
 
@@ -1505,11 +1610,11 @@ class Contract
                         'open_play_match_id' => (string) $m->id,
                         'match_status' => $m->status->value,
                         'game_match_id' => $gameMatchId,
-                        'live_url' => $gameMatchId !== null
-                            ? "/matches/{$gameMatchId}?session={$session->id}"
-                            : ($m->court_id !== null
-                                ? "/open-play/{$session->id}/courts/{$m->court_id}/score"
-                                : "/sessions/{$session->id}"),
+                        'live_url' => match (true) {
+                            $m->gameMatch !== null => $session->matchPath($m->gameMatch),
+                            $m->court !== null => $session->courtScorePath($m->court),
+                            default => $session->publicPath(),
+                        },
                     ];
                 }
             }
@@ -1535,6 +1640,7 @@ class Contract
             'series' => self::openPlaySeries($session, $viewerId),
             // What the edit form starts from.
             'setup' => $base['can_edit'] ? self::openPlaySetup($session) : null,
+            'game' => self::openPlayGame($session),
             'has_schedule' => $session->schedules()->whereNull('ended_at')->exists(),
         ];
     }

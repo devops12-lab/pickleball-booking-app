@@ -254,7 +254,12 @@ class QueueManager
                 fn (OpenPlayParticipant $p): bool => (int) ($p->consecutive_games ?? 0) < $maxConsecutive
             )->values();
 
-            if ($fresh->count() >= $needed) {
+            // Fixed partners need two whole pairs, not just four players.
+            $isEnough = FixedPairs::applies($session)
+                ? count(FixedPairs::inLine($session, $fresh)) >= 2
+                : $fresh->count() >= $needed;
+
+            if ($isEnough) {
                 $ranked = $fresh;
             }
         }

@@ -6,6 +6,7 @@ use App\Models\CourtOperatingHour;
 use App\Models\Facility;
 use App\Models\OpenPlayFeePayment;
 use App\Models\OpenPlayParticipant;
+use App\Models\OpenPlaySession;
 use App\Models\PlayerProfile;
 use App\Models\Tenant;
 use App\Models\TenantPaymentMethod;
@@ -420,7 +421,7 @@ test('a receipt payment lands in the host inbox, not just the entries list', fun
         ->firstOrFail();
 
     expect($alert->category)->toBe('clubs')
-        ->and($alert->link)->toBe("/open-play/{$session['id']}")
+        ->and($alert->link)->toBe(OpenPlaySession::findByAddress($session['id'])->publicPath())
         ->and($alert->title)->toContain('Friday Night Dinks')
         ->and($alert->body)->toContain('Playing Pete')
         ->and($alert->body)->toContain('GCash')

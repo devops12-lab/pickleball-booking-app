@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1\Compat;
 
 use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesClub;
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Staff\UpdateStaffCredentialsRequest;
 use App\Http\Traits\ApiResponse;
 use App\Models\Role;
 use App\Models\Tenant;
@@ -42,7 +43,7 @@ class StaffController extends Controller
 
         // Only venue staff (manager, frontdesk, scorer) belong in the staff list.
         $members = $club->tenantUsers()
-            ->with(['user', 'role'])
+            ->with(['user.playerProfile', 'user.tenantUsers', 'role'])
             ->whereHas('role', fn ($query) => $query->where('name', 'staff'))
             ->orderBy('id')
             ->get();
@@ -92,6 +93,9 @@ class StaffController extends Controller
         $staffSubRole = $data['staff_role'] ?? 'frontdesk';
 
         $member = DB::transaction(function () use ($club, $data, $staffRoleModel, $staffSubRole): TenantUser {
+            // Inside the transaction, so two owners' tabs can't both take the last seat.
+            $this->entitlements->checkOrFail($club, 'staff');
+
             $user = User::create([
                 'name' => $data['name'],
                 'email' => $data['email'],
@@ -175,6 +179,57 @@ class StaffController extends Controller
         );
     }
 
+    /** A new sign-in email, a new password, or both, for an account made for this job. */
+    public function updateCredentials(UpdateStaffCredentialsRequest $request, Tenant $club, TenantUser $membership): JsonResponse
+    {
+        if ($denied = $this->denyUnlessOwner($club)) {
+            return $denied;
+        }
+
+        if (! $this->belongsToClub($club, $membership->tenant_id) || $membership->role?->name !== 'staff') {
+            return $this->errorResponse('Staff member not found in this club.', code: Response::HTTP_NOT_FOUND);
+        }
+
+        if (! $membership->isStaffOnlyAccount()) {
+            return $this->errorResponse(TenantUser::SHARED_ACCOUNT_MESSAGE, code: Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
+
+        $data = $request->validated();
+        $user = $membership->user;
+        $changed = [];
+
+        if (isset($data['email']) && $data['email'] !== $user->email) {
+            $user->email = $data['email'];
+            $changed[] = 'email';
+        }
+
+        if (isset($data['password'])) {
+            $user->password = Hash::make($data['password']);
+            $changed[] = 'password';
+        }
+
+        if ($changed !== []) {
+            DB::transaction(function () use ($user, $club, $changed): void {
+                $user->save();
+                $user->tokens()->delete();
+
+                AdminView::writeAudit(
+                    action: 'staff.credentials_changed',
+                    summary: "Changed {$user->name}'s sign-in ".implode(' and ', $changed),
+                    type: 'user',
+                    id: (int) $user->id,
+                    name: (string) $user->name,
+                    tenantId: $club->id,
+                );
+            });
+        }
+
+        return $this->successResponse(
+            data: $this->shape($membership->load(['user', 'role'])),
+            message: $changed === [] ? 'No changes detected.' : 'Sign-in details updated.'
+        );
+    }
+
     public function destroy(Request $request, Tenant $club, TenantUser $membership): JsonResponse
     {
         if ($denied = $this->denyUnlessOwner($club)) {
@@ -216,6 +271,7 @@ class StaffController extends Controller
             'status' => $member->status === 'invited' ? 'invited' : 'active',
             'invited_by' => null,
             'joined_at' => $member->created_at?->toIso8601String(),
+            'can_update_sign_in' => $member->isStaffOnlyAccount(),
             'is_you' => request()->user()?->id === $member->user_id,
         ];
     }
@@ -225,7 +281,7 @@ class StaffController extends Controller
         return match ($key) {
             'manager' => 'Manager',
             'frontdesk' => 'Frontdesk',
-            'scorer' => 'Scorer',
+            'scorer' => 'Umpire / Scorer',
             default => Str::headline($key),
         };
     }

@@ -37,7 +37,7 @@ class UmpireNotifier
             'scorer_assigned',
             "You're the umpire for {$court}",
             "{$host} assigned you to {$court} in {$this->eventName($event)}. You keep this court until the event ends or the host changes it.",
-            $this->courtLink($event, (int) $assignment->court_id),
+            $this->courtLink($event, $assignment->court),
         );
     }
 
@@ -116,9 +116,9 @@ class UmpireNotifier
             $match,
             $court,
             $match->session,
-            $match->match_id === null
-                ? $this->courtLink($match->session, (int) $court->id)
-                : "/matches/{$match->match_id}?session={$match->open_play_session_id}",
+            $match->gameMatch === null
+                ? $this->courtLink($match->session, $court)
+                : $match->session->matchPath($match->gameMatch),
         );
     }
 
@@ -150,7 +150,7 @@ class UmpireNotifier
             $slot,
             $court,
             $tournament,
-            "/matches/{$game->id}",
+            $game->publicPath(),
         );
     }
 
@@ -197,16 +197,16 @@ class UmpireNotifier
             'A score you recorded was reported',
             UmpireMatchLabel::number($match)." in {$this->eventName($match->session)} was recorded as "
                 .($match->score ?? 'a win').'. The host will check it and may ask you about it.',
-            $match->match_id === null ? '/umpire' : "/matches/{$match->match_id}?session={$match->open_play_session_id}",
+            $match->gameMatch === null ? '/umpire' : $match->session->matchPath($match->gameMatch),
         );
     }
 
     /**
      * Where an umpire waits for, or opens, the match on their court.
      */
-    public function courtLink(OpenPlaySession|Tournament $event, int $courtId): string
+    public function courtLink(OpenPlaySession|Tournament $event, ?Court $court): string
     {
-        return $event instanceof Tournament ? '/umpire' : "/open-play/{$event->id}/courts/{$courtId}/score";
+        return $event instanceof Tournament || $court === null ? '/umpire' : $event->courtScorePath($court);
     }
 
     private function announce(

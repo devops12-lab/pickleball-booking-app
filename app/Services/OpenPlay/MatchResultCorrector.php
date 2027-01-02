@@ -185,7 +185,7 @@ class MatchResultCorrector
                     : 'The host of %s checked the score you sent and kept the recorded result.',
                 $match?->session?->title ?? 'your session',
             ),
-            "/sessions/{$match?->open_play_session_id}",
+            OpenPlaySession::publicPathFor($match?->open_play_session_id),
         );
     }
 
@@ -244,6 +244,7 @@ class MatchResultCorrector
     {
         $winners = $match->winner_side === 0 ? $match->team_a : $match->team_b;
         $title = $match->session?->title ?? 'your session';
+        $link = OpenPlaySession::publicPathFor($match->open_play_session_id);
 
         OpenPlayParticipant::query()
             ->whereIn('id', $match->allPlayerIds())
@@ -258,7 +259,7 @@ class MatchResultCorrector
                 in_array((int) $participant->id, array_map('intval', $winners ?? []), true)
                     ? "The host of {$title} corrected a result. Your team is now the winner."
                     : "The host of {$title} corrected a result. The other team is now the winner.",
-                "/sessions/{$match->open_play_session_id}",
+                $link,
             ));
     }
 }

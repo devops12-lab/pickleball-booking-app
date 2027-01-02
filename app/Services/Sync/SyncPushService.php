@@ -1741,7 +1741,7 @@ class SyncPushService
         // Co-hosts can start and finish a session, not rename or cancel it.
         $changesSetup = isset($payload['title']) || isset($payload['description']) || in_array($payload['status'] ?? null, ['cancelled', 'canceled'], true);
         $authorized = $changesSetup
-            ? Contract::ownsOpenPlay($session, (int) $user->id)
+            ? Contract::setsUpOpenPlay($session, (int) $user->id)
             : Contract::canManageOpenPlay($session, (int) $user->id);
 
         if (! $authorized) {

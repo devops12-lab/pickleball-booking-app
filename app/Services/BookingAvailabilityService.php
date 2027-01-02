@@ -14,6 +14,7 @@ use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Query\Builder as QueryBuilder;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 
 /**
  * Determines whether a court is available for booking in a given time window.
@@ -33,11 +34,19 @@ class BookingAvailabilityService
     /** Stored session statuses that don't keep a court. */
     private const array SESSIONS_WITHOUT_COURT = ['draft', 'pending_approval', 'completed', 'cancelled', 'rejected'];
 
+    /** Stored tournament statuses that don't keep a court. */
+    private const array TOURNAMENTS_WITHOUT_COURT = ['completed', 'cancelled'];
+
+    /** Stored booking statuses that keep a court. */
+    private const array BOOKINGS_WITH_COURT = ['pending', 'confirmed'];
+
     /**
      * Check if a court is available between $startsAt and $endsAt.
      *
      * An organizer passes $ownerId so their own confirmed booking of the court
-     * doesn't stand in the way of the event they booked it for.
+     * doesn't stand in the way of the event they booked it for. A page that
+     * shows many times passes $busy, read once with busyTimes(); it counts every
+     * booking and event, so it doesn't go with the exclusions or $ownerId.
      */
     public function isAvailable(
         Court $court,
@@ -47,6 +56,7 @@ class BookingAvailabilityService
         string $timezone = 'UTC',
         ?int $excludeSessionId = null,
         ?int $ownerId = null,
+        ?CourtBusyTimes $busy = null,
     ): bool {
         // Opening hours are stored as the club's wall-clock time ("06:00"), while
         // bookings and closures are stored in UTC. Read the hours in the club's zone,
@@ -75,6 +85,10 @@ class BookingAvailabilityService
         $utcStart = $start->copy()->utc();
         $utcEnd = $end->copy()->utc();
 
+        if ($busy !== null) {
+            return ! $busy->isBlocked($court->id, $utcStart, $utcEnd) && ! $busy->isTaken($court->id, $utcStart, $utcEnd);
+        }
+
         // 3. Check blocked schedules
         if ($this->isBlocked($court, $utcStart, $utcEnd)) {
             return false;
@@ -87,6 +101,102 @@ class BookingAvailabilityService
 
         // 5. Check conflicting active bookings
         return ! $this->hasConflictingBooking($court, $utcStart, $utcEnd, $excludeBookingId, $ownerId);
+    }
+
+    /**
+     * Everything that takes these courts between two moments, by the same rules
+     * as the checks below, in a fixed number of queries.
+     *
+     * @param  Collection<int, Court>  $courts
+     */
+    public function busyTimes(Collection $courts, CarbonInterface $from, CarbonInterface $to): CourtBusyTimes
+    {
+        $courtIds = $courts->modelKeys();
+        $start = $from->copy()->utc();
+        $end = $to->copy()->utc();
+        $blocked = [];
+        $taken = [];
+
+        foreach (CourtBlockedSchedule::query()->whereIn('court_id', $courtIds)->where('starts_at', '<', $end)->where('ends_at', '>', $start)->get(['court_id', 'starts_at', 'ends_at']) as $closure) {
+            $blocked[$closure->court_id][] = [$closure->starts_at, $closure->ends_at];
+        }
+
+        foreach (Booking::query()->whereIn('court_id', $courtIds)->whereIn('status', self::BOOKINGS_WITH_COURT)->where('starts_at', '<', $end)->where('ends_at', '>', $start)->get(['court_id', 'starts_at', 'ends_at']) as $booking) {
+            $taken[$booking->court_id][] = [$booking->starts_at, $booking->ends_at];
+        }
+
+        $sessions = OpenPlaySession::query()
+            ->whereNotIn('status', self::SESSIONS_WITHOUT_COURT)
+            ->where('starts_at', '<', $end)
+            ->where('ends_at', '>', $start)
+            ->where(fn ($query) => $query
+                ->whereIn('court_id', $courtIds)
+                ->orWhereHas('courts', fn ($sessionCourts) => $sessionCourts->whereKey($courtIds)))
+            ->with('courts:courts.id')
+            ->get(['id', 'court_id', 'starts_at', 'ends_at']);
+        $links = $this->bookingLinksFor(EventCourtBooking::OPEN_PLAY, $sessions->modelKeys());
+
+        foreach ($sessions as $session) {
+            $played = $links->get($session->id);
+
+            foreach ($courts as $court) {
+                $listed = (int) $session->court_id === (int) $court->id || $session->courts->contains($court->id);
+
+                if ($listed && ($played === null || $this->stillHolds($played, $court))) {
+                    $taken[$court->id][] = [$session->starts_at, $session->ends_at];
+                }
+            }
+        }
+
+        $venueIds = $courts->pluck('tenant_id')->unique()->values()->all();
+        $tournaments = Tournament::query()
+            ->whereNotIn('status', self::TOURNAMENTS_WITHOUT_COURT)
+            ->where(fn ($query) => $query->whereIn('venue_id', $venueIds)->orWhereIn('tenant_id', $venueIds))
+            ->where('starts_at', '<', $end)
+            ->where('ends_at', '>', $start)
+            ->get(['id', 'venue_id', 'tenant_id', 'host_type', 'court_request_status', 'court_ids', 'starts_at', 'ends_at']);
+        $links = $this->bookingLinksFor(EventCourtBooking::TOURNAMENT, $tournaments->modelKeys());
+
+        foreach ($tournaments as $tournament) {
+            $holds = in_array($tournament->host_type, [null, 'venue'], true) || $tournament->court_request_status === 'approved';
+            $listed = array_map('intval', $tournament->court_ids ?? []);
+
+            foreach ($courts as $court) {
+                $atVenue = in_array((int) $court->tenant_id, [(int) $tournament->venue_id, (int) $tournament->tenant_id], true);
+
+                if ($atVenue && in_array((int) $court->id, $listed, true)
+                    && ($holds || $this->stillHolds($links->get($tournament->id), $court))) {
+                    $taken[$court->id][] = [$tournament->starts_at, $tournament->ends_at];
+                }
+            }
+        }
+
+        return new CourtBusyTimes($blocked, $taken);
+    }
+
+    /**
+     * @param  list<int>  $eventIds
+     * @return Collection<int, Collection<int, EventCourtBooking>>
+     */
+    private function bookingLinksFor(string $eventType, array $eventIds): Collection
+    {
+        if ($eventIds === []) {
+            return collect();
+        }
+
+        return EventCourtBooking::query()
+            ->where('event_type', $eventType)
+            ->whereIn('event_id', $eventIds)
+            ->get(['event_id', 'court_id', 'ended_at'])
+            ->groupBy('event_id');
+    }
+
+    /**
+     * @param  Collection<int, EventCourtBooking>|null  $links
+     */
+    private function stillHolds(?Collection $links, Court $court): bool
+    {
+        return $links?->contains(fn (EventCourtBooking $link): bool => (int) $link->court_id === (int) $court->id && $link->ended_at === null) ?? false;
     }
 
     /**
@@ -127,7 +237,7 @@ class BookingAvailabilityService
         // Older rows store the court ids as strings and newer ones as numbers,
         // so compare them here instead of in the database.
         return Tournament::query()
-            ->whereNotIn('status', ['completed', 'cancelled'])
+            ->whereNotIn('status', self::TOURNAMENTS_WITHOUT_COURT)
             ->when($excludeTournamentId !== null, fn ($query) => $query->whereKeyNot($excludeTournamentId))
             ->where(fn ($query) => $query
                 ->whereNull('host_type')
@@ -233,9 +343,9 @@ class BookingAvailabilityService
      */
     private function dayWindow(Court $court, string $date, int $dayOfWeek, string $zone): ?array
     {
-        $operatingHour = CourtOperatingHour::where('court_id', $court->id)
-            ->where('day_of_week', $dayOfWeek)
-            ->first();
+        $operatingHour = $court->relationLoaded('operatingHours')
+            ? $court->operatingHours->firstWhere('day_of_week', $dayOfWeek)
+            : CourtOperatingHour::where('court_id', $court->id)->where('day_of_week', $dayOfWeek)->first();
 
         if (! $operatingHour) {
             return Contract::hoursWindow($date, '00:00', '24:00', $zone);
@@ -274,7 +384,7 @@ class BookingAvailabilityService
         ?int $ownerId = null,
     ): bool {
         return Booking::where('court_id', $court->id)
-            ->whereIn('status', ['pending', 'confirmed'])
+            ->whereIn('status', self::BOOKINGS_WITH_COURT)
             ->when($excludeBookingId !== null, fn ($q) => $q->where('id', '!=', $excludeBookingId))
             ->when($ownerId !== null, fn ($q) => $q->where(fn ($others) => $others
                 ->whereNull('user_id')

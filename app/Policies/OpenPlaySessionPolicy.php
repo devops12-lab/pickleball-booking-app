@@ -7,9 +7,9 @@ use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
 use App\Models\User;
+use App\Services\OpenPlay\HostingRules;
 use App\Support\Compat\Contract;
 use App\Support\EventVisibility;
-use Illuminate\Support\Facades\DB;
 
 class OpenPlaySessionPolicy
 {
@@ -72,7 +72,7 @@ class OpenPlaySessionPolicy
      */
     public function update(User $user, OpenPlaySession $session): bool
     {
-        return Contract::ownsOpenPlay($session, (int) $user->id);
+        return Contract::setsUpOpenPlay($session, (int) $user->id);
     }
 
     /**
@@ -89,7 +89,7 @@ class OpenPlaySessionPolicy
      */
     public function cancel(User $user, OpenPlaySession $session): bool
     {
-        return Contract::ownsOpenPlay($session, (int) $user->id);
+        return Contract::setsUpOpenPlay($session, (int) $user->id);
     }
 
     /**
@@ -133,7 +133,7 @@ class OpenPlaySessionPolicy
      */
     public function delete(User $user, OpenPlaySession $session): bool
     {
-        if (! Contract::ownsOpenPlay($session, (int) $user->id)) {
+        if (! Contract::setsUpOpenPlay($session, (int) $user->id)) {
             return false;
         }
 
@@ -145,16 +145,6 @@ class OpenPlaySessionPolicy
      */
     public function approve(User $user, OpenPlaySession $session): bool
     {
-        return DB::table('tenant_users')
-            ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
-            ->where('tenant_users.tenant_id', $session->tenant_id)
-            ->where('tenant_users.user_id', $user->id)
-            ->where('tenant_users.status', 'active')
-            ->where(fn ($query) => $query
-                ->where('roles.name', 'owner')
-                ->orWhere(fn ($staff) => $staff
-                    ->where('roles.name', 'staff')
-                    ->where('tenant_users.staff_role', 'manager')))
-            ->exists();
+        return app(HostingRules::class)->canApprove($session, (int) $user->id);
     }
 }

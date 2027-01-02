@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Api\V1\Staff;
 
+use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesClub;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Bookings\StoreGuestBookingRequest;
 use App\Http\Resources\BookingResource;
@@ -18,7 +19,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 class GuestBookingController extends Controller
 {
-    use ApiResponse;
+    use ApiResponse, AuthorizesClub;
 
     public function __construct(
         private TenantContextService $tenantContext,
@@ -48,6 +49,10 @@ class GuestBookingController extends Controller
 
     public function store(StoreGuestBookingRequest $request): JsonResponse
     {
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($this->tenantContext->getTenant())) {
+            return $denied;
+        }
+
         $validated = $request->validated();
         $tenantId = $this->tenantContext->getTenantId();
 
@@ -136,6 +141,10 @@ class GuestBookingController extends Controller
     {
         if ($booking->tenant_id !== $this->tenantContext->getTenantId()) {
             return $this->errorResponse('Unauthorized booking access.', code: Response::HTTP_FORBIDDEN);
+        }
+
+        if ($denied = $this->denyUnlessFrontdeskOrAbove($this->tenantContext->getTenant())) {
+            return $denied;
         }
 
         if (in_array($booking->status, ['cancelled', 'completed'], true)) {

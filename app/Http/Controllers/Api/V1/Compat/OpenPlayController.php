@@ -18,6 +18,7 @@ use App\Models\User;
 use App\Services\AuditLogService;
 use App\Services\BookingAvailabilityService;
 use App\Services\OpenPlay\AutoPlanner;
+use App\Services\OpenPlay\HostingRules;
 use App\Services\OpenPlay\QueueManager;
 use App\Services\OpenPlay\Registrations;
 use App\Services\OpenPlay\SessionFees;
@@ -25,6 +26,7 @@ use App\Services\OrganizerCourtBookings;
 use App\Services\UmpireAssignmentManager;
 use App\Support\Compat\Contract;
 use App\Support\Compat\PlayerBookingView;
+use App\Support\Compat\SessionListMemo;
 use App\Support\EventMoneyAccess;
 use App\Support\EventVisibility;
 use App\Support\IdempotencyKey;
@@ -77,7 +79,7 @@ class OpenPlayController extends Controller
         $search = mb_strtolower(trim((string) $request->query('search', '')));
 
         $query = OpenPlaySession::query()
-            ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile'])
+            ->with(['court', 'courts', 'host', 'tenant.venueProfile', 'tenant.subscription', 'organizerClub', 'participants.user.playerProfile', 'cohosts'])
             ->where('status', '!=', 'cancelled');
         EventVisibility::limitSessions($query, $viewer);
 
@@ -92,18 +94,18 @@ class OpenPlayController extends Controller
             });
         }
 
+        $memo = new SessionListMemo;
         $sessions = $query->latest('starts_at')->limit(500)->get()
-            ->filter(function (OpenPlaySession $session) use ($viewer, $scope): bool {
+            ->filter(function (OpenPlaySession $session) use ($viewer, $scope, $memo): bool {
                 $status = Contract::openPlayStatus($session);
                 $joined = $viewer !== null && $session->participants
                     ->contains(fn ($p) => (int) $p->user_id === $viewer && $p->status !== 'cancelled');
-                $hosted = $viewer !== null
-                    && ((int) $session->host_id === $viewer || Contract::canManageOpenPlay($session, $viewer));
+                $hosted = fn (): bool => Contract::canManageOpenPlay($session, $viewer, $memo);
 
                 return match ($scope) {
                     'joined' => $joined && $status !== 'completed' && $status !== 'rejected',
-                    'hosted' => $hosted && $status !== 'completed',
-                    'past' => $status === 'completed' && ($joined || $hosted),
+                    'hosted' => $status !== 'completed' && $hosted(),
+                    'past' => $status === 'completed' && ($joined || $hosted()),
                     default => in_array($status, ['published', 'live'], true),
                 };
             })
@@ -118,7 +120,7 @@ class OpenPlayController extends Controller
             ->values();
 
         return $this->successResponse(
-            data: $sessions->map(fn (OpenPlaySession $session) => Contract::openPlaySession($session, $viewer))->all()
+            data: Contract::openPlaySessions($sessions, $viewer, $memo)
         );
     }
 
@@ -192,7 +194,7 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::ownsOpenPlay($session, $viewer)) {
+        if (! Contract::setsUpOpenPlay($session, $viewer)) {
             return $this->errorResponse(
                 message: "Only the club's admins can change this session.",
                 code: Response::HTTP_FORBIDDEN,
@@ -547,7 +549,7 @@ class OpenPlayController extends Controller
             ->values();
 
         return $this->successResponse(
-            data: $sessions->map(fn (OpenPlaySession $session) => Contract::openPlaySession($session, $viewer))->all()
+            data: Contract::openPlaySessions($sessions, $viewer)
         );
     }
 
@@ -564,7 +566,7 @@ class OpenPlayController extends Controller
     {
         $viewer = (int) $request->user()->id;
 
-        if (! Contract::ownsOpenPlay($session, $viewer)) {
+        if (! Contract::setsUpOpenPlay($session, $viewer)) {
             return $this->errorResponse(
                 message: "Only the session's organizers can delete it.",
                 code: Response::HTTP_FORBIDDEN,
@@ -729,7 +731,7 @@ class OpenPlayController extends Controller
                         return $row;
                     });
                 } catch (RuntimeException $e) {
-                    return $this->errorResponse(message: $e->getMessage(), code: Response::HTTP_CONFLICT);
+                    return $this->exceptionResponse($e, Response::HTTP_CONFLICT);
                 }
 
                 $this->auditLog->log('open_play.registration.created', $row, (int) $session->tenant_id, $request->user());
@@ -777,7 +779,7 @@ class OpenPlayController extends Controller
                 break;
 
             case 'cancel':
-                if (! Contract::ownsOpenPlay($session, $viewer)) {
+                if (! Contract::setsUpOpenPlay($session, $viewer)) {
                     return $this->errorResponse(
                         message: "Only the session's organizers can cancel it.",
                         code: Response::HTTP_FORBIDDEN,
@@ -808,9 +810,25 @@ class OpenPlayController extends Controller
                     );
                 }
 
+                if (! app(HostingRules::class)->canApprove($session, $viewer)) {
+                    return $this->errorResponse(
+                        message: 'The venue owner has to answer this request, because it came from the venue\'s own staff.',
+                        code: Response::HTTP_FORBIDDEN,
+                    );
+                }
+
                 if ($status !== 'pending_approval') {
                     return $this->errorResponse(
                         message: "This session isn't waiting for approval.",
+                        code: Response::HTTP_CONFLICT,
+                    );
+                }
+
+                if ($session->starts_at->isPast()) {
+                    $this->courtBookings->expire($session);
+
+                    return $this->errorResponse(
+                        message: 'The start time has passed, so this request is closed.',
                         code: Response::HTTP_CONFLICT,
                     );
                 }
@@ -820,11 +838,7 @@ class OpenPlayController extends Controller
                         return $this->fieldError('reason', 'Tell the host why, so they can choose another time.');
                     }
 
-                    if ($session->court_request_status !== null) {
-                        $this->courtBookings->decline($session, $reason);
-                    } else {
-                        $session->update(['status' => 'rejected', 'status_reason' => $reason]);
-                    }
+                    $this->courtBookings->decline($session, $reason);
                 } else {
                     if ($this->courtBookings->lostItsBooking($session)) {
                         return $this->errorResponse(
@@ -842,6 +856,15 @@ class OpenPlayController extends Controller
                         );
                     }
                 }
+
+                $this->auditLog->log(
+                    $action === 'approve' ? 'open_play.session.approved' : 'open_play.session.rejected',
+                    $session,
+                    (int) $session->tenant_id,
+                    $request->user(),
+                    null,
+                    $action === 'approve' ? [] : ['reason' => $reason],
+                );
 
                 break;
 
@@ -1016,6 +1039,11 @@ class OpenPlayController extends Controller
 
         if ($error = $this->paymentError($request, $owed, "This player doesn't owe anything.")) {
             return $error;
+        }
+
+        if ($request->input('method') !== 'cash'
+            && app(HostingRules::class)->isPlayerHost($session->organizer_type, $session->host)) {
+            return $this->fieldError('method', 'Sessions hosted by players take cash only.');
         }
 
         $payment = OpenPlayFeePayment::create([

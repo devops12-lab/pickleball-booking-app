@@ -125,7 +125,7 @@ class FeedService
                 'feed.tagged',
                 'You were mentioned in a CourtFlex post',
                 FeedView::OFFICIAL_NAME." tagged you in {$what}.",
-                '/feed/'.$post->id,
+                $post->publicPath(),
             );
             $told++;
         }
@@ -288,7 +288,7 @@ class FeedService
 
     private function tellPeople(FeedPost $post, FeedComment $comment, User $by, ?FeedComment $replyTo): void
     {
-        $link = '/feed/'.$post->id;
+        $link = $post->publicPath();
         $preview = Str::limit($comment->body, 100);
         $repliedTo = $replyTo === null ? null : (int) $replyTo->user_id;
         // Administrators answer as CourtFlex, never under their own name.

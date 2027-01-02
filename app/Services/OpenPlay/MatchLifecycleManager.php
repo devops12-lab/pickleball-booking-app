@@ -123,7 +123,7 @@ class MatchLifecycleManager
 
         // Notify assigned external Live Scorer with direct live scorer link
         if ($gameMatch !== null && (int) $gameMatch->scorer_id !== (int) $actor->id) {
-            $liveLink = "/matches/{$gameMatch->id}?session={$match->open_play_session_id}";
+            $liveLink = $match->session->matchPath($gameMatch);
             $courtName = $match->court?->name ?? 'your assigned court';
 
             // The notice about the court always opens the match that is on it now.
@@ -262,7 +262,7 @@ class MatchLifecycleManager
                     $session?->title ?? 'your session',
                     $match->score ?? 'another winner',
                 ),
-                "/sessions/{$match->open_play_session_id}/run",
+                OpenPlaySession::publicPathFor($match->open_play_session_id).'/run',
             );
 
             if ($match->scorer_user_id !== null && ! in_array((int) $match->scorer_user_id, [(int) $submittedBy, (int) $session?->host_id], true)) {

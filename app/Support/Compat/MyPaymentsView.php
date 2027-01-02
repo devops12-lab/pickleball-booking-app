@@ -37,7 +37,7 @@ class MyPaymentsView
                 (string) $payment->payment_method,
                 $payment->transaction_reference,
                 $payment->created_at,
-                "/bookings/{$payment->booking_id}",
+                $payment->booking?->publicPath() ?? "/bookings/{$payment->booking_id}",
             ));
 
         $sessions = OpenPlayFeePayment::query()
@@ -52,7 +52,7 @@ class MyPaymentsView
                 (string) $payment->method,
                 $payment->reference_number,
                 $payment->received_at,
-                "/sessions/{$payment->open_play_session_id}",
+                $payment->session?->publicPath() ?? "/sessions/{$payment->open_play_session_id}",
             ));
 
         $tournaments = TournamentFeePayment::query()
@@ -113,7 +113,7 @@ class MyPaymentsView
             'currency' => Contract::CURRENCY,
             'method' => $method,
             'reference_number' => $reference,
-            'status' => match ((string) ($payment->getAttribute('status') ?? 'confirmed')) {
+            'status' => match ((string) ($payment->getAttributes()['status'] ?? 'confirmed')) {
                 'pending' => 'pending',
                 'rejected', 'failed' => 'rejected',
                 default => 'paid',

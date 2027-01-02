@@ -54,14 +54,7 @@ class QualificationService
             && ($group !== null || GroupPlayoffs::canRunSessionWide($session));
         $targetGames = $group?->games_per_player ?? $session->max_qualifying_games ?? $session->min_qualifying_games;
 
-        $activeParticipants = $session->participants()
-            ->whereNotIn('participant_state', [
-                ParticipantState::Withdrawn->value,
-                ParticipantState::CheckedOut->value,
-            ])
-            ->whereNotIn('status', OpenPlayParticipant::NOT_IN)
-            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
-            ->get();
+        $activeParticipants = $this->arrived($session, $group);
 
         $qualifyMode = $this->resolveQualifyMode($playoffConfig);
         $qualifyCount = $this->resolveQualifyCount($session, $playoffConfig, $activeParticipants->count());
@@ -124,6 +117,33 @@ class QualificationService
         ];
     }
 
+    /**
+     * Who counts toward finishing the games. Once play starts, someone who never came
+     * doesn't hold up the playoffs.
+     *
+     * @return Collection<int, OpenPlayParticipant>
+     */
+    public function arrived(OpenPlaySession $session, ?OpenPlayGroup $group = null): Collection
+    {
+        return $session->participants()
+            ->whereNotIn('participant_state', [
+                ParticipantState::Withdrawn->value,
+                ParticipantState::CheckedOut->value,
+            ])
+            ->whereNotIn('status', OpenPlayParticipant::NOT_IN)
+            ->when($group !== null, fn ($query) => $query->where('open_play_group_id', $group->id))
+            ->get()
+            ->reject(fn (OpenPlayParticipant $p): bool => self::neverCame($session, $p))
+            ->values();
+    }
+
+    private static function neverCame(OpenPlaySession $session, OpenPlayParticipant $participant): bool
+    {
+        return $session->status->isActive()
+            && (int) $participant->games_played === 0
+            && in_array($participant->participant_state, [ParticipantState::Registered, ParticipantState::Waitlisted], true);
+    }
+
     public function latestSnapshot(OpenPlaySession $session, ?OpenPlayGroup $group = null): ?OpenPlayQualificationSnapshot
     {
         return $session->qualificationSnapshots()->where('open_play_group_id', $group?->id)->latest('id')->first();
@@ -180,9 +200,7 @@ class QualificationService
         $rows = $session->participants
             ->filter(fn (OpenPlayParticipant $p): bool => ! in_array($p->status, OpenPlayParticipant::NOT_IN, true) && $p->participant_state !== ParticipantState::Withdrawn)
             // Once play starts, someone who hasn't arrived or is on the waitlist can't qualify.
-            ->reject(fn (OpenPlayParticipant $p): bool => $session->status->isActive()
-                && (int) $p->games_played === 0
-                && in_array($p->participant_state, [ParticipantState::Registered, ParticipantState::Waitlisted], true))
+            ->reject(fn (OpenPlayParticipant $p): bool => self::neverCame($session, $p))
             ->map(function (OpenPlayParticipant $participant) use ($tallies): array {
                 $id = (int) $participant->id;
                 $stats = $tallies[$id] ?? [
@@ -232,6 +250,10 @@ class QualificationService
             return $a['participant_id'] <=> $b['participant_id'];
         })->values();
 
+        if (GroupPlayoffs::hasFixedTeams($session)) {
+            $sorted = $this->partnersTogether($session, $sorted);
+        }
+
         $qualifyCount = $this->resolveQualifyCount($session, $playoffConfig, $sorted->count());
 
         return $sorted->map(function (array $row, int $index) use ($qualifyCount): array {
@@ -241,6 +263,25 @@ class QualificationService
 
             return $row;
         });
+    }
+
+    /**
+     * Partners take neighbouring places, where the better one ranks, so the cut for the
+     * playoffs never falls between them. Players without a partner come last.
+     *
+     * @param  Collection<int, array<string, mixed>>  $rows  Best first.
+     * @return Collection<int, array<string, mixed>>
+     */
+    private function partnersTogether(OpenPlaySession $session, Collection $rows): Collection
+    {
+        $byId = $rows->keyBy('participant_id');
+        $place = $byId->keys()->flip();
+        $pairs = collect(FixedPairs::among($session, $byId->keys()))
+            ->map(fn (array $pair): array => $place[$pair[0]] < $place[$pair[1]] ? $pair : array_reverse($pair))
+            ->sortBy(fn (array $pair): int => $place[$pair[0]]);
+        $paired = $pairs->flatten()->all();
+
+        return collect([...$paired, ...$byId->keys()->diff($paired)])->map(fn (int $id): array => $byId[$id])->values();
     }
 
     /**

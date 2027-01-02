@@ -44,10 +44,7 @@ class OpenPlayController extends Controller
             ->paginate($perPage);
 
         return $this->successResponse(
-            data: collect($sessions->items())
-                ->map(fn (OpenPlaySession $session): array => Contract::openPlaySession($session, null))
-                ->values()
-                ->all(),
+            data: Contract::openPlaySessions($sessions->getCollection(), null),
             meta: [
                 'current_page' => $sessions->currentPage(),
                 'last_page' => $sessions->lastPage(),

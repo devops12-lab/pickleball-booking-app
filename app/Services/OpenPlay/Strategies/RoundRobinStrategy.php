@@ -7,6 +7,7 @@ use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Services\OpenPlay\FixedPairs;
 use App\Support\OpenPlay\Matchup;
 use Illuminate\Support\Collection;
 
@@ -166,17 +167,7 @@ class RoundRobinStrategy implements MatchmakingStrategy
             return $order->map(fn (int $id): array => [$id])->all();
         }
 
-        return $session->teams()
-            ->where('is_playoff_team', false)
-            ->with('members')
-            ->get()
-            ->map(fn ($team): array => $team->members
-                ->map(fn ($member): int => (int) $member->open_play_participant_id)
-                ->filter(fn (int $id): bool => $order->contains($id))
-                ->sort()
-                ->values()
-                ->all())
-            ->filter(fn (array $team): bool => count($team) === 2)
+        return collect(FixedPairs::among($session, $order))
             ->sortBy(fn (array $team): int => $order->search($team[0]) + $order->search($team[1]))
             ->values()
             ->all();

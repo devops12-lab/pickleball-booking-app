@@ -92,7 +92,7 @@ it('lets an invited player find, open and join a private session', function (): 
     $this->postJson("/api/v1/events/open_play/{$session->id}/invites", ['user_ids' => [$friend->id]])->assertCreated();
 
     $notice = AppNotification::query()->where('user_id', $friend->id)->sole();
-    expect($notice->link)->toBe("/sessions/{$session->id}")
+    expect($notice->link)->toBe($session->publicPath())
         ->and($notice->about)->toBe(['event_type' => 'open_play', 'event_id' => (string) $session->id]);
 
     $this->actingAs($friend, 'sanctum');
@@ -161,7 +161,7 @@ it('saves who can find the session while setting it up', function (): void {
     $this->actingAs($host, 'sanctum')->patchJson("/api/v1/open-play/{$session->id}/share", ['visibility' => 'unlisted'])
         ->assertOk()
         ->assertJsonPath('data.access', 'unlisted')
-        ->assertJsonPath('data.page_url', fn (string $url): bool => str_contains($url, "/sessions/{$session->id}?token="));
+        ->assertJsonPath('data.page_url', fn (string $url): bool => str_contains($url, "/sessions/{$session->fresh()->slug}?token="));
 });
 
 it('applies the same rules to tournaments', function (): void {

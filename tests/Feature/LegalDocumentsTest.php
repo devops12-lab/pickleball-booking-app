@@ -218,3 +218,31 @@ test('acceptance history is visible to platform admins per version', function ()
         ->and($rows[0]['user']['id'])->toBe((string) $user->id)
         ->and($rows[0]['context'])->toBe('registration');
 });
+
+test('an unknown document type is refused with the field to fix', function (): void {
+    $admin = platformAdmin();
+
+    $this->actingAs($admin)->getJson('/api/v1/admin/legal?type=nope')
+        ->assertUnprocessable()->assertJsonPath('errors.type.0', 'Choose a document type.');
+
+    $this->actingAs($admin)->postJson('/api/v1/admin/legal', [
+        'title' => 'Privacy Policy',
+        'content' => '<p>A long enough body of text for a real policy draft.</p>',
+    ])->assertUnprocessable()->assertJsonStructure(['errors' => ['type']]);
+
+    expect(LegalDocument::query()->count())->toBe(0);
+});
+
+test('publishing with a badly written date keeps the document a draft', function (): void {
+    $admin = platformAdmin();
+    $draftId = $this->actingAs($admin)->postJson('/api/v1/admin/legal', [
+        'type' => 'privacy_policy',
+        'title' => 'Privacy Policy',
+        'content' => '<p>A long enough body of text for a real policy draft.</p>',
+    ])->assertCreated()->json('data.id');
+
+    $this->actingAs($admin)->postJson("/api/v1/admin/legal/{$draftId}/publish", ['effective_at' => '01/02/2027'])
+        ->assertUnprocessable()->assertJsonPath('errors.effective_at.0', 'Use YYYY-MM-DD.');
+
+    expect(LegalDocument::query()->find($draftId)->status)->toBe('draft');
+});

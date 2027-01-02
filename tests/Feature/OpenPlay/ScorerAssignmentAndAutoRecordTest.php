@@ -188,7 +188,7 @@ it('assigns registered user as live scorer and auto-records open play match when
         ->latest('created_at')
         ->first();
     expect($preStartNotif)->not->toBeNull();
-    expect($preStartNotif->link)->toBe("/open-play/{$this->session->id}/courts/{$this->court2->id}/score");
+    expect($preStartNotif->link)->toBe($this->session->courtScorePath($this->court2));
 
     // Court live-match endpoint returns null game_match_id before match starts
     $this->actingAs($this->referee, 'sanctum')
@@ -220,10 +220,10 @@ it('assigns registered user as live scorer and auto-records open play match when
         ->getJson("/api/v1/open-play/{$this->session->id}/courts/{$this->court2->id}/live-match")
         ->assertOk()
         ->assertJsonPath('data.game_match_id', (string) $gameMatchId)
-        ->assertJsonPath('data.live_url', "/matches/{$gameMatchId}?session={$this->session->id}");
+        ->assertJsonPath('data.live_url', $this->session->matchPath(GameMatch::query()->findOrFail($gameMatchId)));
 
     // Earlier pre-start notification link is also upgraded directly to the live GameMatch link
-    expect($preStartNotif->fresh()->link)->toBe("/matches/{$gameMatchId}?session={$this->session->id}");
+    expect($preStartNotif->fresh()->link)->toBe($this->session->matchPath(GameMatch::query()->findOrFail($gameMatchId)));
 
     $gameMatch = GameMatch::findOrFail((int) $gameMatchId);
     expect((int) $gameMatch->scorer_id)->toBe((int) $this->referee->id);

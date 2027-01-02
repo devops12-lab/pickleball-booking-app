@@ -2,8 +2,6 @@
 
 namespace App\Services\OpenPlay;
 
-use App\Enums\AutomationMode;
-use App\Enums\CompetitionStage;
 use App\Enums\MatchLifecycleStatus;
 use App\Enums\ParticipantState;
 use App\Events\OpenPlay\CourtStatusChanged;
@@ -200,34 +198,7 @@ class PostMatchProcessor
                     [$nextGenerated, $planningError] = $this->planNextMatches($match);
                 }
             } else {
-                $this->finishGroupQualifying($match, $actorId, $errors);
-
-                // Check if qualifying stage has completed and should transition to playoffs
-                $sessionFresh = $match->session?->fresh();
-                $transitionedToPlayoffs = false;
-
-                if ($sessionFresh !== null && $sessionFresh->competitionStage() === CompetitionStage::Qualifying) {
-                    $qStatus = $this->qualificationService()->qualifyingStatus($sessionFresh);
-                    if ($qStatus['playoffs_enabled'] && $qStatus['is_qualifying_complete']) {
-                        $transitionedToPlayoffs = true;
-                        $playoffCfg = is_array($sessionFresh->playoff_config) ? $sessionFresh->playoff_config : [];
-                        if ($sessionFresh->automationMode() === AutomationMode::FullAuto && ! empty($playoffCfg['auto_generate'])) {
-                            try {
-                                $this->qualificationService()->freezeStandings($sessionFresh, $actorId);
-                                $this->playoffBracketEngine()->generateBracket($sessionFresh->fresh(), $actorId);
-                            } catch (\Throwable $e) {
-                                $errors[] = "The result is saved, but the playoffs couldn't be created automatically. Create them from the playoff tab.";
-                                Log::warning('PostMatchProcessor: Auto playoff generation failed', [
-                                    'session_id' => $sessionFresh->id,
-                                    'error' => $e->getMessage(),
-                                ]);
-                            }
-                        } else {
-                            $sessionFresh->competition_stage = CompetitionStage::PlayoffPending->value;
-                            $sessionFresh->save();
-                        }
-                    }
-                }
+                $transitionedToPlayoffs = $this->finishQualifying($match, $actorId, $errors);
 
                 // Step 7: Auto-plan next matches for every free court when still in qualifying
                 if (! $transitionedToPlayoffs && $planNext) {
@@ -295,41 +266,34 @@ class PostMatchProcessor
     }
 
     /**
-     * Take one skill group on to its playoffs once its own games are done.
+     * Take the match's skill group, or the whole session, on to its playoffs once the
+     * regular games are done.
      *
      * @param  list<string>  $errors
+     * @return bool Whether the whole session moved on, so it needs no more regular games.
      */
-    private function finishGroupQualifying(OpenPlayMatch $match, int $actorId, array &$errors): void
+    private function finishQualifying(OpenPlayMatch $match, int $actorId, array &$errors): bool
     {
-        $group = $match->open_play_group_id === null ? null : OpenPlayGroup::query()->find($match->open_play_group_id);
         $session = $match->session?->fresh();
 
-        if ($group === null || $session === null || $group->competitionStage() !== CompetitionStage::Qualifying) {
-            return;
+        if ($session === null) {
+            return false;
         }
 
-        $status = $this->qualificationService()->qualifyingStatus($session, $group);
+        $group = $match->open_play_group_id === null ? null : OpenPlayGroup::query()->find($match->open_play_group_id);
+        $autoBracket = app(AutoBracket::class);
 
-        if (! $status['playoffs_enabled'] || ! $status['is_qualifying_complete']) {
-            return;
-        }
-
-        if ($session->automationMode() !== AutomationMode::FullAuto || empty($group->playoff_config['auto_generate'])) {
-            $group->update(['competition_stage' => CompetitionStage::PlayoffPending->value]);
-
-            return;
-        }
-
-        try {
-            $this->playoffBracketEngine()->generateBracket($session, $actorId, group: $group);
-        } catch (\Throwable $e) {
+        if ($group !== null && $autoBracket->finishGames($session, $group, $actorId) === false) {
             $errors[] = "The result is saved, but the {$group->name} playoffs couldn't be created automatically. Create them from the playoff tab.";
-            Log::warning('PostMatchProcessor: Auto group playoff generation failed', [
-                'session_id' => $session->id,
-                'group_id' => $group->id,
-                'error' => $e->getMessage(),
-            ]);
         }
+
+        $moved = $autoBracket->finishGames($session, null, $actorId);
+
+        if ($moved === false) {
+            $errors[] = "The result is saved, but the playoffs couldn't be created automatically. Create them from the playoff tab.";
+        }
+
+        return $moved !== null;
     }
 
     /**

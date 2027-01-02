@@ -425,20 +425,7 @@ class RoundSchedules
      */
     private function teams(OpenPlaySession $session, Collection $players): array
     {
-        return $session->teams()
-            ->where('is_playoff_team', false)
-            ->with('members')
-            ->orderBy('id')
-            ->get()
-            ->map(fn ($team): array => $team->members
-                ->map(fn ($member): int => (int) $member->open_play_participant_id)
-                ->filter(fn (int $id): bool => $players->contains($id))
-                ->sort()
-                ->values()
-                ->all())
-            ->filter(fn (array $team): bool => count($team) === 2)
-            ->values()
-            ->all();
+        return FixedPairs::among($session, $players);
     }
 
     /**

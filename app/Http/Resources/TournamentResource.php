@@ -27,7 +27,7 @@ class TournamentResource extends JsonResource
             'entry_fee' => number_format((float) $this->entry_fee, 2, '.', ''),
             'max_teams' => $this->max_teams,
             'status' => $this->status,
-            'tenant' => new TenantResource($this->whenLoaded('tenant')),
+            'tenant' => new VenueSummaryResource($this->whenLoaded('tenant')),
             'organizer' => new UserResource($this->whenLoaded('organizer')),
             'categories' => $this->whenLoaded('categories'),
             'participants_count' => $this->whenCounted('participants'),

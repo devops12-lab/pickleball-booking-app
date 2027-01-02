@@ -498,7 +498,7 @@ class AdminView
             'staff' => 'Staff',
             'manager' => 'Manager',
             'frontdesk' => 'Frontdesk',
-            'scorer' => 'Scorer',
+            'scorer' => 'Umpire / Scorer',
             'player' => 'Player',
             default => Str::headline(str_replace(['_', '-'], ' ', $role)),
         };

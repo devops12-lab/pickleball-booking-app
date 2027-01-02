@@ -2,9 +2,12 @@
 
 use App\Models\Club;
 use App\Models\ClubMember;
+use App\Models\ErrorLog;
 use App\Models\PlayerProfile;
 use App\Models\Role;
+use App\Models\SubscriptionPlan;
 use App\Models\Tenant;
+use App\Models\TenantSubscription;
 use App\Models\TenantUser;
 use App\Models\User;
 use App\Support\Compat\MePayload;
@@ -24,6 +27,23 @@ beforeEach(function (): void {
         'slug' => 'metro-courts',
         'business_email' => 'metro@courtflex.test',
         'status' => 'active',
+    ]);
+
+    // Adding staff needs a plan with room for them.
+    TenantSubscription::create([
+        'tenant_id' => $this->tenant->id,
+        'subscription_plan_id' => SubscriptionPlan::create([
+            'name' => 'Metro Plan',
+            'slug' => 'metro-plan',
+            'price' => 1499,
+            'billing_interval' => 'monthly',
+            'max_courts' => 4,
+            'max_staff' => 10,
+            'features' => ['court_booking'],
+            'is_active' => true,
+        ])->id,
+        'status' => 'active',
+        'starts_at' => now()->subMonth(),
     ]);
 
     $ownerRole = Role::where('name', 'owner')->firstOrFail();
@@ -395,4 +415,19 @@ test('staff sub-roles enforce detailed responsibilities across manager, frontdes
 
     // Walk-in booking desk mutation blocked for scorer
     $this->actingAs($scorer)->postJson("/api/v1/clubs/{$clubId}/bookings/walk-in", [])->assertForbidden();
+});
+
+test('sysadmin records answer the same whether or not they exist to anyone else', function (): void {
+    $log = ErrorLog::query()->create([
+        'fingerprint' => str_repeat('a', 64), 'level' => 'error', 'source' => 'backend', 'message' => 'Test', 'occurred_at' => now(),
+    ]);
+
+    foreach (['player', 'owner', 'staff', 'organizer', 'admin'] as $role) {
+        foreach (["error-logs/{$log->id}", 'error-logs/999999', 'database-backups/999999', 'database-backups/operations/999999'] as $path) {
+            $this->actingAs($this->actors[$role])->getJson("/api/v1/sysadmin/{$path}")->assertForbidden();
+        }
+    }
+
+    $this->actingAs($this->sysadmin)->getJson('/api/v1/sysadmin/error-logs/999999')->assertNotFound();
+    $this->actingAs($this->sysadmin)->getJson("/api/v1/sysadmin/error-logs/{$log->id}")->assertOk();
 });

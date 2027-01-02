@@ -6,6 +6,7 @@ use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayMatch;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Services\OpenPlay\FixedPairs;
 use App\Support\OpenPlay\Matchup;
 use Illuminate\Support\Collection;
 
@@ -38,6 +39,7 @@ class WinnersStayStrategy extends FairQueueStrategy
             ->get();
 
         $waitingIds = $rankedQueue->pluck('id')->map(fn ($id): int => (int) $id)->all();
+        $pairs = FixedPairs::applies($session) ? FixedPairs::inLine($session, $rankedQueue) : null;
 
         foreach ($recentMatches as $match) {
             if ($matchups->count() >= $availableCourts) {
@@ -52,13 +54,14 @@ class WinnersStayStrategy extends FairQueueStrategy
                 count($winnerIds) !== $teamSize
                 || count(array_intersect($winnerIds, $waitingIds)) !== count($winnerIds)
                 || count(array_intersect($winnerIds, $usedPlayerIds)) > 0
+                || ($pairs !== null && ! $this->isPair($winnerIds, $pairs))
             ) {
                 continue;
             }
 
             // Check if winners have exceeded consecutive limit
             $consecutiveWins = $this->countConsecutiveWins($session, $winnerIds);
-            if ($consecutiveWins >= $maxConsecutive) {
+            if ($maxConsecutive > 0 && $consecutiveWins > 0 && $consecutiveWins % $maxConsecutive === 0) {
                 // Winners rotate out — use standard fair queue for this court
                 continue;
             }
@@ -72,7 +75,13 @@ class WinnersStayStrategy extends FairQueueStrategy
                 continue;
             }
 
-            $challengers = $available->take($teamSize)->pluck('id')->map(fn ($id) => (int) $id)->all();
+            $challengers = $pairs === null
+                ? $available->take($teamSize)->pluck('id')->map(fn ($id) => (int) $id)->all()
+                : collect($pairs)->first(fn (array $pair): bool => array_intersect($pair, [...$usedPlayerIds, ...$winnerIds]) === []);
+
+            if ($challengers === null) {
+                continue;
+            }
 
             $matchups->push(new Matchup(
                 teamA: $winnerIds,
@@ -99,6 +108,20 @@ class WinnersStayStrategy extends FairQueueStrategy
     }
 
     /**
+     * @param  list<int>  $team
+     * @param  list<list<int>>  $pairs
+     */
+    private function isPair(array $team, array $pairs): bool
+    {
+        sort($team);
+
+        return in_array($team, $pairs, true);
+    }
+
+    /**
+     * How many of their own latest matches this team won in a row. Matches on other
+     * courts don't end the streak.
+     *
      * @param  list<int>  $winnerIds
      */
     private function countConsecutiveWins(OpenPlaySession $session, array $winnerIds): int
@@ -108,7 +131,7 @@ class WinnersStayStrategy extends FairQueueStrategy
             ->where('status', 'completed')
             ->whereNotNull('winner_side')
             ->orderByDesc('ended_at')
-            ->limit(10)
+            ->limit(100)
             ->get();
 
         $count = 0;
@@ -116,6 +139,10 @@ class WinnersStayStrategy extends FairQueueStrategy
         foreach ($matches as $match) {
             $team = $match->winner_side === 0 ? $match->team_a : $match->team_b;
             $matchWinners = array_map('intval', $team ?? []);
+
+            if (array_intersect($winnerIds, array_map('intval', [...($match->team_a ?? []), ...($match->team_b ?? [])])) === []) {
+                continue;
+            }
 
             // Check if the same set of winners won this match
             if (count(array_intersect($winnerIds, $matchWinners)) === count($winnerIds)) {

@@ -34,6 +34,8 @@ final class GroupPlayoffs
             $prefix.'.third_place_match' => ['nullable', 'boolean'],
             $prefix.'.grand_final_reset' => ['nullable', 'boolean'],
             $prefix.'.auto_generate' => ['nullable', 'boolean'],
+            // Whether games come first, or everyone goes straight into the bracket.
+            $prefix.'.entry' => ['nullable', 'string', 'in:stats,straight'],
             $prefix.'.tiebreakers' => ['nullable', 'array', 'max:5'],
             $prefix.'.tiebreakers.*' => ['string', 'distinct', Rule::in(self::TIEBREAKERS)],
         ];
@@ -53,6 +55,7 @@ final class GroupPlayoffs
             'qualify_count' => isset($input['qualify_count']) ? (int) $input['qualify_count'] : null,
             'format' => $input['format'] ?? null,
             'pairing_strategy' => $input['pairing_strategy'] ?? null,
+            'entry' => $input['entry'] ?? null,
             'tiebreakers' => array_values($input['tiebreakers'] ?? []),
         ]);
 

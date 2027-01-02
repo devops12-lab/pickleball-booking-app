@@ -6,6 +6,7 @@ use App\Http\Middleware\EnsureCompatAccountActive;
 use App\Http\Middleware\EnsureFreshApiSessionResponses;
 use App\Http\Middleware\EnsureOfflineHold;
 use App\Http\Middleware\EnsureRole;
+use App\Http\Middleware\EnsureSysadmin;
 use App\Http\Middleware\EnsureTenantAccess;
 use App\Http\Middleware\IdentifyTenant;
 use App\Http\Middleware\RecordLastActive;
@@ -23,6 +24,7 @@ use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Middleware\SubstituteBindings;
 use Illuminate\Session\TokenMismatchException;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpKernel\Exception\AccessDeniedHttpException;
@@ -87,8 +89,12 @@ return Application::configure(basePath: dirname(__DIR__))
                 : ($request->is('sysadmin*') ? route('sysadmin.panel.login') : '/login'),
         );
 
+        // Refuse everyone but a sysadmin before looking up the record they asked for.
+        $middleware->prependToPriorityList(before: SubstituteBindings::class, prepend: EnsureSysadmin::class);
+
         $middleware->alias([
             'role' => EnsureRole::class,
+            'role.sysadmin' => EnsureSysadmin::class,
             'account.active' => EnsureAccountActive::class,
             'compat.active' => EnsureCompatAccountActive::class,
             'offline.hold' => EnsureOfflineHold::class,

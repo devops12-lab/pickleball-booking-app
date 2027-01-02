@@ -503,7 +503,7 @@ class Registrations
                 'open_play_request',
                 "Someone wants to join {$session->title}",
                 ($row->user?->name ?? 'A player').' asked for a spot. Approve or decline it.',
-                "/open-play/{$session->id}",
+                $session->publicPath(),
             );
         }
 
@@ -812,7 +812,7 @@ class Registrations
             $type,
             $row->isGuest() ? "{$title} (your guest {$row->guest_name})" : $title,
             $body,
-            "/sessions/{$row->open_play_session_id}",
+            OpenPlaySession::publicPathFor($row->open_play_session_id),
         );
     }
 

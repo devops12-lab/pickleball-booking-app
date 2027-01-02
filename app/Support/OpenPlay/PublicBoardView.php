@@ -107,7 +107,7 @@ class PublicBoardView
             'starts_at' => $session->starts_at?->toIso8601String(),
             'ends_at' => $session->ends_at?->toIso8601String(),
             'participant_count' => $session->participants
-                ->whereNotIn('status', ['cancelled', 'no_show'])
+                ->whereIn('status', OpenPlayParticipant::SEATED)
                 ->count(),
             'is_live' => $session->status->isActive(),
         ];

@@ -191,9 +191,14 @@ final readonly class EventFilters
             return null;
         }
 
-        $dLat = deg2rad($latitude - $this->latitude);
-        $dLng = deg2rad($longitude - $this->longitude);
-        $a = sin($dLat / 2) ** 2 + cos(deg2rad($this->latitude)) * cos(deg2rad($latitude)) * sin($dLng / 2) ** 2;
+        return self::kilometres($this->latitude, $this->longitude, $latitude, $longitude);
+    }
+
+    public static function kilometres(float $fromLatitude, float $fromLongitude, float $latitude, float $longitude): float
+    {
+        $dLat = deg2rad($latitude - $fromLatitude);
+        $dLng = deg2rad($longitude - $fromLongitude);
+        $a = sin($dLat / 2) ** 2 + cos(deg2rad($fromLatitude)) * cos(deg2rad($latitude)) * sin($dLng / 2) ** 2;
 
         return round(6371.0 * 2 * atan2(sqrt($a), sqrt(1 - $a)), 1);
     }

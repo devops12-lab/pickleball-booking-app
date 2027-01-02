@@ -215,4 +215,16 @@ class AdminLegalController extends Controller
 
         return $row;
     }
+
+    /**
+     * @param  array<string, list<string>>  $errors
+     */
+    private function validationError(array $errors): JsonResponse
+    {
+        return $this->errorResponse(
+            message: 'The given data was invalid.',
+            errors: $errors,
+            code: Response::HTTP_UNPROCESSABLE_ENTITY,
+        );
+    }
 }

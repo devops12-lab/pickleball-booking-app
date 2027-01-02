@@ -134,7 +134,7 @@ Route::middleware('throttle:public-api')->group(function (): void {
     Route::get('/advertisements', [AdvertisementController::class, 'index'])->name('compat.advertisements');
     // The community feed: visitors read the posts made for everyone.
     Route::get('/feed', [FeedController::class, 'index'])->name('compat.feed.index');
-    Route::get('/feed/{post}', [FeedController::class, 'show'])->whereNumber('post')->name('compat.feed.show');
+    Route::get('/feed/{post}', [FeedController::class, 'show'])->where('post', '[0-9]+|pst-[a-z0-9]+')->name('compat.feed.show');
     Route::get('/tournaments', [TournamentController::class, 'index'])->name('compat.tournaments.index');
     // Open play browsing moved to the v2 controller (routes/api/v1/open-play.php):
     // GET /open-play and GET /open-play/{session} are served there now. Joining
@@ -334,6 +334,18 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::post('/organizers/{type}/{id}/plans', [MembershipController::class, 'storePlan'])->name('compat.membership.plans.store');
         Route::patch('/organizers/{type}/{id}/plans/{plan}', [MembershipController::class, 'updatePlan'])->name('compat.membership.plans.update');
 
+        Route::post('/open-play/{session}/court-fee', [OpenPlayController::class, 'courtFee'])->name('compat.open_play.court_fee');
+
+        Route::post('/matches/{match}/verify', [MatchController::class, 'verify'])->name('compat.matches.verify');
+        Route::post('/matches/{match}/scorer', [MatchController::class, 'changeScorer'])->name('compat.matches.scorer');
+        Route::post('/matches/{match}/void', [MatchController::class, 'void'])->name('compat.matches.void');
+    });
+
+    // ----------------------------------------------------------------
+    // Running an open play session. Players host and co-host too; each action
+    // checks that the person runs this session or handles its money.
+    // ----------------------------------------------------------------
+    Route::middleware('role:player,organizer,owner,staff')->group(function (): void {
         Route::post('/open-play/{session}/queue/{command}', [OpenPlayQueueController::class, 'command'])->middleware('offline.hold')->name('compat.open_play.queue.command');
         // Session create/update/delete moved to the v2 controller
         // (routes/api/v1/open-play.php): POST /open-play, PATCH/DELETE /open-play/{session}.
@@ -343,11 +355,6 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::post('/open-play/{session}/participants/{participant}/payment/{decision}', [OpenPlayController::class, 'participantPaymentDecision'])->name('compat.open_play.participant_payment_decision');
         Route::post('/open-play/{session}/participants/{participant}/refund', [OpenPlayController::class, 'participantRefund'])->name('compat.open_play.participant_refund');
         Route::post('/open-play/{session}/participants/{participant}/{action}', [OpenPlayController::class, 'participantAction'])->name('compat.open_play.participant_action');
-        Route::post('/open-play/{session}/court-fee', [OpenPlayController::class, 'courtFee'])->name('compat.open_play.court_fee');
-
-        Route::post('/matches/{match}/verify', [MatchController::class, 'verify'])->name('compat.matches.verify');
-        Route::post('/matches/{match}/scorer', [MatchController::class, 'changeScorer'])->name('compat.matches.scorer');
-        Route::post('/matches/{match}/void', [MatchController::class, 'void'])->name('compat.matches.void');
     });
 
     // ----------------------------------------------------------------
@@ -414,6 +421,7 @@ Route::middleware(['auth:sanctum', 'compat.active', 'throttle:api'])->group(func
         Route::get('/staff', [StaffController::class, 'index'])->name('compat.staff.index');
         Route::post('/staff', [StaffController::class, 'store'])->name('compat.staff.store');
         Route::patch('/staff/{membership}', [StaffController::class, 'update'])->name('compat.staff.update');
+        Route::put('/staff/{membership}/credentials', [StaffController::class, 'updateCredentials'])->middleware('throttle:sensitive')->name('compat.staff.credentials');
         Route::delete('/staff/{membership}', [StaffController::class, 'destroy'])->name('compat.staff.destroy');
 
         Route::get('/players', [PlayerDirectoryController::class, 'index'])->name('compat.players.index');

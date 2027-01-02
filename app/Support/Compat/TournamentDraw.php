@@ -508,7 +508,7 @@ class TournamentDraw
                     'tournament_match_ready',
                     "{$tournament->name}: your next match",
                     $pairing,
-                    "/matches/{$game->id}",
+                    $game->publicPath(),
                     about: array_filter([
                         'event_type' => 'tournament',
                         'event_id' => (string) $tournament->id,

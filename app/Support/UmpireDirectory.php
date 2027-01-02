@@ -2,6 +2,7 @@
 
 namespace App\Support;
 
+use App\Models\TenantUser;
 use App\Models\User;
 use Illuminate\Support\Collection;
 
@@ -54,29 +55,36 @@ class UmpireDirectory
             return false;
         }
 
-        if ($user->playerProfile !== null) {
-            return true;
-        }
+        // Everyone active takes part in some way, except an owner whose venue sign-up
+        // isn't finished: that account has no role yet.
+        return $user->playerProfile !== null
+            || ! $user->isPendingOwnerSignup()
+            || $user->organizer_status === 'approved'
+            || self::memberships($user)->isNotEmpty();
+    }
 
-        foreach (['player', 'owner', 'club_owner', 'staff', 'club_staff', 'organizer', 'admin', 'sysadmin'] as $role) {
-            if ($user->hasRole($role)) {
-                return true;
-            }
-        }
-
-        return $user->tenantUsers->where('status', 'active')->isNotEmpty();
+    /**
+     * Read from the loaded list, so naming sixty people doesn't ask the database sixty times.
+     *
+     * @return Collection<int, TenantUser>
+     */
+    private static function memberships(User $user): Collection
+    {
+        return $user->tenantUsers->where('status', 'active');
     }
 
     public static function roleLabel(User $user): string
     {
-        if ($user->hasRole('sysadmin') || $user->hasRole('admin')) {
+        $memberships = self::memberships($user);
+        $roles = $user->isActive() ? $memberships->map(fn (TenantUser $membership): ?string => $membership->role?->name) : collect();
+
+        if ($roles->contains('sysadmin') || $roles->contains('admin')) {
             return 'Admin';
         }
-        if ($user->hasRole('organizer')) {
+        if ($roles->contains('organizer') || ($user->isActive() && $user->organizer_status === 'approved')) {
             return 'Organizer';
         }
-        $tenantRoles = $user->tenantUsers
-            ->where('status', 'active')
+        $tenantRoles = $memberships
             ->map(fn ($m) => strtolower((string) ($m->role?->name ?? $m->staff_role ?? '')));
         if ($tenantRoles->contains('club_owner') || $tenantRoles->contains('owner')) {
             return 'Owner';

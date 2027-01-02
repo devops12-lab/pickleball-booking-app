@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Traits\HasPublicAddress;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
@@ -20,7 +21,7 @@ use Illuminate\Database\Eloquent\SoftDeletes;
  */
 class FeedPost extends Model
 {
-    use HasFactory, SoftDeletes;
+    use HasFactory, HasPublicAddress, SoftDeletes;
 
     /** @var list<string> */
     public const CATEGORIES = [
@@ -158,5 +159,20 @@ class FeedPost extends Model
     public function advertisement(): HasOne
     {
         return $this->hasOne(Advertisement::class, 'feed_post_id');
+    }
+
+    public static function publicSection(): string
+    {
+        return '/feed';
+    }
+
+    public static function publicAddressColumn(): string
+    {
+        return 'public_id';
+    }
+
+    public function newPublicAddress(): string
+    {
+        return self::randomAddress('pst');
     }
 }

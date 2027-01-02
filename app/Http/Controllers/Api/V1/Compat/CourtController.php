@@ -363,6 +363,7 @@ class CourtController extends Controller
         $day = $validated['date'];
         [$opensAt, $closesAt] = Contract::hoursWindow($day, $hours['opens_at'], $hours['closes_at'], $timezone);
 
+        $busy = $this->availabilityService->busyTimes($court->newCollection([$court]), $opensAt, $closesAt);
         $slots = [];
 
         for ($start = $opensAt; $start->addMinutes($minutes)->lessThanOrEqualTo($closesAt); $start = $start->addMinutes($minutes)) {
@@ -376,7 +377,8 @@ class CourtController extends Controller
                     $start->toDateTimeString(),
                     $end->toDateTimeString(),
                     null,
-                    $timezone
+                    $timezone,
+                    busy: $busy,
                 ),
                 'price' => Contract::money(Contract::priceForSlot($court, $start, $minutes)),
                 'currency' => Contract::CURRENCY,

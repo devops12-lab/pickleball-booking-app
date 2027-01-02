@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\V1\EventDiscussionController;
 use App\Http\Controllers\Api\V1\EventInviteController;
 use App\Http\Controllers\Api\V1\EventReportController;
 use App\Http\Controllers\Api\V1\OpenPlayCourtController;
+use App\Http\Controllers\Api\V1\OpenPlayCourtSearchController;
 use App\Http\Controllers\Api\V1\OpenPlayGroupController;
 use App\Http\Controllers\Api\V1\OpenPlayPlayoffController;
 use App\Http\Controllers\Api\V1\OpenPlayRegistrationController;
@@ -23,6 +24,11 @@ use Illuminate\Support\Facades\Route;
 | The existing compat routes remain unchanged for backward compatibility.
 |
 */
+
+// Free courts to host on. Registered first, or "court-search" would be read as a session.
+Route::middleware(['auth:sanctum', 'account.active', 'throttle:resource-creation'])
+    ->get('/open-play/court-search', OpenPlayCourtSearchController::class)
+    ->name('open_play.court_search');
 
 // Public, login-free endpoints
 Route::middleware(['throttle:live-board'])->group(function (): void {
@@ -94,7 +100,9 @@ Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(fun
 
     // Fixed-partner teams (v2)
     Route::scopeBindings()->group(function (): void {
-        Route::post('/open-play/{session}/teams', [OpenPlaySessionController::class, 'storeTeam'])
+        Route::post('/open-play/{session}/teams/pair-rest', [OpenPlaySessionController::class, 'pairRest'])->middleware('offline.hold')
+            ->name('open_play.teams.pair_rest');
+        Route::post('/open-play/{session}/teams', [OpenPlaySessionController::class, 'storeTeam'])->middleware('offline.hold')
             ->name('open_play.teams.store');
         Route::delete('/open-play/{session}/teams/{team}', [OpenPlaySessionController::class, 'destroyTeam'])
             ->name('open_play.teams.destroy');
@@ -161,6 +169,10 @@ Route::middleware(['auth:sanctum', 'account.active', 'throttle:api'])->group(fun
         ->name('open_play.qualifying.freeze');
     Route::post('/open-play/{session}/playoffs/teams', [OpenPlayPlayoffController::class, 'generatePlayoffTeams'])
         ->name('open_play.playoffs.teams');
+    Route::put('/open-play/{session}/playoffs/teams', [OpenPlayPlayoffController::class, 'choosePlayoffTeams'])
+        ->name('open_play.playoffs.teams.choose');
+    Route::post('/open-play/{session}/playoffs/teams/swap', [OpenPlayPlayoffController::class, 'swapPlayoffPlayers'])
+        ->name('open_play.playoffs.teams.swap');
     Route::post('/open-play/{session}/playoffs/bracket', [OpenPlayPlayoffController::class, 'generatePlayoffBracket'])
         ->name('open_play.playoffs.bracket');
     Route::get('/open-play/{session}/playoffs/bracket', [OpenPlayPlayoffController::class, 'bracket'])

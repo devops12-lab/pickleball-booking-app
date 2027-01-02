@@ -9,11 +9,13 @@ use App\Models\OpenPlaySession;
 use App\Models\Payment;
 use App\Models\Tenant;
 use App\Models\Tournament;
+use App\Services\OpenPlay\HostingRules;
 use App\Support\Compat\Contract;
 use App\Support\Compat\NotificationService;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -23,9 +25,9 @@ use Illuminate\Support\Facades\DB;
  * - Without one, the event waits for the venue. Until it agrees nothing is
  *   reserved, and the event can't take players or start.
  *
- * Hosts that are venues use their own courts, and events at outside places use
- * courts of their own, so neither comes through here. No booking or charge is
- * ever made for the organizer.
+ * Events at outside places use courts of their own. A venue's staff ask its owner
+ * before their session goes live; the owner's own sessions never wait. No booking
+ * or charge is ever made for the organizer.
  */
 class OrganizerCourtBookings
 {
@@ -189,6 +191,33 @@ class OrganizerCourtBookings
         $this->ask($event);
     }
 
+    /** Staff chose the venue's courts, so its owner has to agree. */
+    public function settleForStaff(OpenPlaySession $session): void
+    {
+        $this->unlink($session);
+
+        // A draft asks when it's published.
+        if ($session->getRawOriginal('status') !== 'draft') {
+            $this->ask($session);
+        }
+    }
+
+    /** The venue's owner chose the courts, so there is nothing left to agree to. */
+    public function settleByOwner(OpenPlaySession $session): void
+    {
+        $wasWaiting = $session->hasOpenCourtRequest();
+        $this->unlink($session);
+        $session->update([
+            'court_request_status' => null,
+            'court_request_reason' => null,
+            ...($wasWaiting ? ['status' => 'published', 'status_reason' => null] : []),
+        ]);
+
+        if ($wasWaiting && (int) $session->host_id !== (int) Auth::id()) {
+            $this->tellDecision($session, null);
+        }
+    }
+
     /** Whether the organizer's own bookings hold the event's courts, linking any made since. */
     public function holdsByBooking(OpenPlaySession|Tournament $event): bool
     {
@@ -209,7 +238,7 @@ class OrganizerCourtBookings
         $event->update([
             'court_request_status' => 'pending',
             'court_request_reason' => null,
-            ...($event instanceof OpenPlaySession ? ['status' => 'pending_approval'] : []),
+            ...($event instanceof OpenPlaySession ? ['status' => 'pending_approval', 'status_reason' => null] : []),
         ]);
         $this->tellVenue($event);
     }
@@ -244,7 +273,7 @@ class OrganizerCourtBookings
                 ...($isSession ? ['status' => 'published', 'status_reason' => null] : []),
             ]);
 
-            if ($wasAsked) {
+            if ($wasAsked || $isSession) {
                 $this->tellDecision($event, null);
             }
 
@@ -255,24 +284,33 @@ class OrganizerCourtBookings
     public function decline(OpenPlaySession|Tournament $event, string $reason): void
     {
         $event->update([
-            'court_request_status' => 'declined',
-            'court_request_reason' => $reason,
+            // Booked courts were never asked for; only the session was turned down.
+            ...($event->court_request_status === null ? [] : ['court_request_status' => 'declined', 'court_request_reason' => $reason]),
             ...($event instanceof OpenPlaySession ? ['status' => 'rejected', 'status_reason' => $reason] : []),
         ]);
         $this->tellDecision($event, $reason);
     }
 
+    /** Nobody answered before the session was due to start, so the request closes. */
+    public function expire(OpenPlaySession $session): void
+    {
+        $this->decline($session, "The venue didn't answer before the start time.");
+    }
+
     /** The event holds its courts another way now, so nobody has to agree. */
     public function clearRequest(OpenPlaySession|Tournament $event): void
     {
-        $wasWaiting = $event->court_request_status === 'pending';
+        // One the venue turned down is open again too, once it has other courts.
+        $wasWaiting = $event instanceof OpenPlaySession
+            && in_array($event->getRawOriginal('status'), ['pending_approval', 'rejected'], true);
         $event->update([
             'court_request_status' => null,
             'court_request_reason' => null,
             // The venue may still want to approve every outside session itself.
-            ...($wasWaiting && $event instanceof OpenPlaySession && ($event->isExternal() || ! $this->approvesEverySession($event))
-                ? ['status' => 'published']
-                : []),
+            ...($wasWaiting ? [
+                'status' => $event->isExternal() || ! $this->approvesEverySession($event) ? 'published' : 'pending_approval',
+                'status_reason' => null,
+            ] : []),
         ]);
     }
 
@@ -475,8 +513,8 @@ class OrganizerCourtBookings
             || ($event->ends_at !== null && $event->ends_at->isPast());
     }
 
-    /** The owner and managers decide, so they are the ones told. */
-    private function tellVenue(OpenPlaySession|Tournament $event): void
+    /** Whoever can decide is told, except the person who sent it. */
+    public function tellVenue(OpenPlaySession|Tournament $event): void
     {
         $venue = Tenant::query()->find($event->tenant_id);
 
@@ -494,26 +532,105 @@ class OrganizerCourtBookings
         // Asking again for another time is news; saving twice isn't.
         $request = EventCourtBooking::typeOf($event).":{$event->id}:".sha1("{$event->starts_at}{$event->ends_at}{$courts}");
 
-        $people = DB::table('tenant_users')
+        $isBooked = ! $isTournament && $event->court_request_status === null;
+
+        foreach ($this->deciders($event) as $person) {
+            if ($person->user_id === (int) Auth::id()) {
+                continue;
+            }
+
+            NotificationService::notifyOnce(
+                "court-request:{$request}",
+                $person->user_id,
+                $isTournament ? 'tournaments' : 'clubs',
+                'court_request',
+                $isBooked ? "{$name} needs your approval" : "{$name} asks for your courts",
+                $isBooked
+                    ? "{$courts}, {$when}. The host already booked these courts."
+                    : "{$courts}, {$when}. The courts stay open to other bookings until you approve.",
+                "/{$person->account}/v/{$venue->slug}/{$path}",
+            );
+        }
+    }
+
+    /** The host cancelled or deleted a session that was still waiting. */
+    public function tellWithdrawn(OpenPlaySession $session): void
+    {
+        $slug = $session->tenant?->slug;
+
+        foreach ($slug === null ? [] : $this->deciders($session) as $person) {
+            if ($person->user_id === (int) Auth::id()) {
+                continue;
+            }
+
+            NotificationService::notifyOnce(
+                "court-request-withdrawn:{$session->id}",
+                $person->user_id,
+                'clubs',
+                'court_request_withdrawn',
+                "{$session->title}: request withdrawn",
+                'The host cancelled it, so there is nothing to approve.',
+                "/{$person->account}/v/{$slug}/open-play",
+            );
+        }
+    }
+
+    /** A day before the start, once, to whoever still has to answer. */
+    public function remindVenue(OpenPlaySession $session): int
+    {
+        $slug = $session->tenant?->slug;
+        $sent = 0;
+
+        foreach ($slug === null ? [] : $this->deciders($session) as $person) {
+            $sent += NotificationService::notifyOnce(
+                "court-request-reminder:{$session->id}:".$session->starts_at->getTimestamp(),
+                $person->user_id,
+                'clubs',
+                'court_request_reminder',
+                "{$session->title} is still waiting",
+                'It starts '.$session->starts_at->copy()->setTimezone($session->tenant?->venueProfile?->timezone ?: 'Asia/Manila')->format('D, M j · g:i A')
+                    .'. Approve it or turn it down so the host can plan.',
+                "/{$person->account}/v/{$slug}/open-play/{$session->id}",
+            )?->wasRecentlyCreated ? 1 : 0;
+        }
+
+        return $sent;
+    }
+
+    /**
+     * @return Collection<int, object{user_id: int, account: string, role: string}>
+     */
+    private function deciders(OpenPlaySession|Tournament $event): Collection
+    {
+        if ($event instanceof OpenPlaySession) {
+            return app(HostingRules::class)->approvers($event);
+        }
+
+        return DB::table('tenant_users')
             ->join('roles', 'roles.id', '=', 'tenant_users.role_id')
-            ->where('tenant_users.tenant_id', $venue->id)
+            ->where('tenant_users.tenant_id', $event->tenant_id)
             ->where('tenant_users.status', 'active')
             ->where(fn ($query) => $query
                 ->where('roles.name', 'owner')
                 ->orWhere(fn ($staff) => $staff->where('roles.name', 'staff')->where('tenant_users.staff_role', 'manager')))
-            ->get(['tenant_users.user_id', 'roles.name']);
+            ->get(['tenant_users.user_id', 'roles.name', 'tenant_users.staff_role'])
+            ->map(fn (object $row): object => (object) [
+                'user_id' => (int) $row->user_id,
+                'account' => (string) $row->name,
+                'role' => (string) ($row->staff_role ?? $row->name),
+            ]);
+    }
 
-        foreach ($people as $person) {
-            NotificationService::notifyOnce(
-                "court-request:{$request}",
-                (int) $person->user_id,
-                $isTournament ? 'tournaments' : 'clubs',
-                'court_request',
-                "{$name} asks for your courts",
-                "{$courts}, {$when}. The courts stay open to other bookings until you approve.",
-                "/{$person->name}/v/{$venue->slug}/{$path}",
-            );
-        }
+    /** Venue staff open their session in the venue's portal; everyone else in the player app. */
+    private function hostLink(OpenPlaySession $session): string
+    {
+        $role = self::isOutsideHost($session->organizer_type)
+            ? null
+            : app(HostingRules::class)->roleAt((int) $session->host_id, (int) $session->tenant_id);
+
+        return $role === null
+            ? $session->publicPath()
+            : '/'.($role === 'owner' ? 'owner' : 'staff')."/v/{$session->tenant?->slug}/open-play/{$session->id}";
     }
 
     private function tellDecision(OpenPlaySession|Tournament $event, ?string $reason): void
@@ -522,13 +639,14 @@ class OrganizerCourtBookings
         $name = (string) ($isTournament ? $event->name : $event->title);
 
         NotificationService::notifyOnce(
-            'court-decision:'.EventCourtBooking::typeOf($event).":{$event->id}:{$event->court_request_status}:".$event->starts_at->getTimestamp(),
+            'court-decision:'.EventCourtBooking::typeOf($event).":{$event->id}:".($reason === null ? 'approved' : 'declined').':'
+                .$event->starts_at->getTimestamp().':'.($event->updated_at?->getTimestamp() ?? 0),
             $this->organizerId($event),
             $isTournament ? 'tournaments' : 'clubs',
             'court_request_decided',
             $reason === null ? "{$name}: courts approved" : "{$name}: courts turned down",
             $reason === null ? 'The venue approved your courts. Players can register now.' : $reason,
-            $isTournament ? "/organizer/tournaments/{$event->slug}" : "/sessions/{$event->id}",
+            $isTournament ? "/organizer/tournaments/{$event->slug}" : $this->hostLink($event),
         );
     }
 
@@ -546,7 +664,7 @@ class OrganizerCourtBookings
             'event_booking_lost',
             "{$name} needs a court",
             "Your booking for {$court} was {$change}. Book it again for the same time, or change {$name}. Until then it can't take players or start.",
-            $isTournament ? "/organizer/tournaments/{$event->slug}" : "/sessions/{$event->id}",
+            $isTournament ? "/organizer/tournaments/{$event->slug}" : $event->publicPath(),
         );
     }
 }

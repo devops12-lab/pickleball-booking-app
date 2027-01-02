@@ -8,6 +8,7 @@ use App\Enums\RotationStrategy;
 use App\Enums\SessionStatus;
 use App\Models\Traits\BelongsToTenant;
 use App\Models\Traits\HasEventVenue;
+use App\Models\Traits\HasPublicAddress;
 use App\Support\OpenPlay\HasStateMachine;
 use Illuminate\Database\Eloquent\Casts\Attribute;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -18,7 +19,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class OpenPlaySession extends Model
 {
-    use BelongsToTenant, HasEventVenue, HasFactory, HasStateMachine;
+    use BelongsToTenant, HasEventVenue, HasFactory, HasPublicAddress, HasStateMachine;
 
     protected $fillable = [
         'tenant_id',
@@ -249,5 +250,32 @@ class OpenPlaySession extends Model
     public function courtAllocations(): HasMany
     {
         return $this->hasMany(OpenPlayCourtAllocation::class);
+    }
+
+    /** A match in this session, on the page that scores it. */
+    public function matchPath(GameMatch $match): string
+    {
+        return "{$match->publicPath()}?session={$this->publicAddress()}";
+    }
+
+    /** Where a scorer waits for the match on a court. */
+    public function courtScorePath(Court $court): string
+    {
+        return "/open-play/{$this->publicAddress()}{$court->publicPath()}/score";
+    }
+
+    public static function publicSection(): string
+    {
+        return '/sessions';
+    }
+
+    public static function publicAddressColumn(): string
+    {
+        return 'slug';
+    }
+
+    public function newPublicAddress(): string
+    {
+        return self::namedAddress((string) $this->title);
     }
 }

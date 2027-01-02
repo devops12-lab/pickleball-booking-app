@@ -304,6 +304,7 @@ class DiscoveryController extends Controller
 
         [$opensAt, $closesAt] = Contract::hoursWindow($date, $hours['opens_at'], $hours['closes_at'], $timezone);
         $now = CarbonImmutable::now($timezone);
+        $busy = $this->availability->busyTimes($court->newCollection([$court]), $opensAt, $closesAt);
 
         $slots = [];
 
@@ -321,6 +322,7 @@ class DiscoveryController extends Controller
                         $end->toDateTimeString(),
                         null,
                         $timezone,
+                        busy: $busy,
                     ),
                 'price' => Contract::money(Contract::priceForSlot($court, $start, $length)),
                 'currency' => Contract::CURRENCY,
@@ -365,6 +367,7 @@ class DiscoveryController extends Controller
 
         return [
             'id' => (string) $court->id,
+            'public_path' => $court->publicPath(),
             'name' => (string) $court->name,
             'indoor_outdoor' => $court->court_type === 'outdoor' ? 'outdoor' : 'indoor',
             'surface_type' => (string) ($court->surface_type ?? ''),

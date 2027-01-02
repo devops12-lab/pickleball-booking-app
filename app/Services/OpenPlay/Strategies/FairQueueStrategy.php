@@ -7,6 +7,7 @@ use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlayRotationHistory;
 use App\Models\OpenPlaySession;
+use App\Services\OpenPlay\FixedPairs;
 use App\Support\OpenPlay\CandidateScore;
 use App\Support\OpenPlay\Matchup;
 use Illuminate\Support\Collection;
@@ -25,6 +26,10 @@ class FairQueueStrategy implements MatchmakingStrategy
         int $availableCourts,
         ?OpenPlayGroup $group = null,
     ): Collection {
+        if (FixedPairs::applies($session)) {
+            return $this->pairedMatchups($session, $rankedQueue, $availableCourts);
+        }
+
         $matchups = collect();
         $usedPlayerIds = [];
         $playMode = $session->play_mode ?? 'doubles';
@@ -48,6 +53,42 @@ class FairQueueStrategy implements MatchmakingStrategy
                 $matchups->push($bestMatchup);
                 $usedPlayerIds = array_merge($usedPlayerIds, $bestMatchup->allPlayerIds());
             }
+        }
+
+        return $matchups;
+    }
+
+    /**
+     * Fixed partners: the pair that waits longest plays, against the pair among the
+     * next few it has met least.
+     *
+     * @param  Collection<int, OpenPlayParticipant>  $rankedQueue
+     * @return Collection<int, Matchup>
+     */
+    private function pairedMatchups(OpenPlaySession $session, Collection $rankedQueue, int $availableCourts): Collection
+    {
+        $pairs = FixedPairs::inLine($session, $rankedQueue);
+        $history = $this->getRotationHistory($session, array_merge([], ...$pairs));
+        $matchups = collect();
+
+        while (count($pairs) >= 2 && $matchups->count() < $availableCourts) {
+            $teamA = array_shift($pairs);
+            $met = array_map(
+                fn (array $pair): int => $this->getTimesPlayed($teamA[0], $pair[0], 'opponent', $history),
+                array_slice($pairs, 0, 3),
+            );
+            [$teamB] = array_splice($pairs, (int) array_search(min($met), $met, true), 1);
+
+            $matchups->push(new Matchup(
+                teamA: $teamA,
+                teamB: $teamB,
+                score: 1.0,
+                // Partners always repeat here, so only repeat opponents are worth a note.
+                warnings: array_values(array_filter(
+                    $this->buildWarnings($teamA, $teamB, $history),
+                    fn (array $warning): bool => $warning['type'] === 'opponent',
+                )),
+            ));
         }
 
         return $matchups;

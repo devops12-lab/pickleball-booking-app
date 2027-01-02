@@ -60,6 +60,7 @@ class PlayerHomeController extends Controller
             $next = [
                 'kind' => 'booking',
                 'booking_id' => (string) $booking->id,
+                'public_path' => $booking->publicPath(),
                 'title' => (string) ($booking->court?->name ?? 'Court'),
                 'venue_name' => (string) ($booking->tenant?->name ?? ''),
                 'starts_at' => $booking->starts_at->toIso8601String(),
@@ -73,6 +74,7 @@ class PlayerHomeController extends Controller
             $next = [
                 'kind' => 'open_play',
                 'session_id' => (string) $session->id,
+                'public_path' => $session->publicPath(),
                 'title' => (string) $session->title,
                 'venue_name' => EventPlace::name($session),
                 'starts_at' => $session->starts_at->toIso8601String(),

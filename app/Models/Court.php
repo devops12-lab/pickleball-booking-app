@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Models\Traits\BelongsToTenant;
+use App\Models\Traits\HasPublicAddress;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -10,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Court extends Model
 {
-    use BelongsToTenant, HasFactory;
+    use BelongsToTenant, HasFactory, HasPublicAddress;
 
     protected $fillable = [
         'facility_id',
@@ -69,5 +70,20 @@ class Court extends Model
     public function openPlaySessions(): HasMany
     {
         return $this->hasMany(OpenPlaySession::class);
+    }
+
+    public static function publicSection(): string
+    {
+        return '/courts';
+    }
+
+    public static function publicAddressColumn(): string
+    {
+        return 'slug';
+    }
+
+    public function newPublicAddress(): string
+    {
+        return self::namedAddress(trim($this->tenant?->name.' '.$this->name));
     }
 }

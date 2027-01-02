@@ -78,7 +78,7 @@ class EventNotifier
             "open-play-check-in:{$session->id}",
             'open_play_check_in',
             "Check-in is open for {$session->title}",
-            'Check in when you arrive so the host knows you can play.',
+            'Tell the host when you arrive so they can check you in.',
             only: OpenPlayParticipant::query()
                 ->where('open_play_session_id', $session->id)
                 ->where('status', 'registered')
@@ -135,7 +135,7 @@ class EventNotifier
                 'open_play_result',
                 in_array((int) $player->id, $winners, true) ? 'You won your match' : 'Your match is finished',
                 (filled($match->score) ? "{$match->score}, " : '').$session->title.'.',
-                "/sessions/{$session->id}",
+                $session->publicPath(),
                 $this->aboutMatch($match),
             );
         }
@@ -161,7 +161,7 @@ class EventNotifier
                 'open_play_qualified',
                 "You're in the playoffs",
                 "You qualified in {$session->title}".($group === null ? '' : " ({$group->name})").'. Stay close for your next match.',
-                "/sessions/{$session->id}",
+                $session->publicPath(),
                 EventRef::about($session),
             ));
     }
@@ -186,7 +186,7 @@ class EventNotifier
                 $type,
                 $title((string) $court->name),
                 "{$session->title}. {$end}",
-                "/sessions/{$session->id}",
+                $session->publicPath(),
                 $this->aboutMatch($match),
             );
         }

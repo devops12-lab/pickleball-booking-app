@@ -3,6 +3,7 @@
 namespace App\Models;
 
 // use Illuminate\Contracts\Auth\MustVerifyEmail;
+use App\Models\Traits\HasPublicAddress;
 use App\Support\PersonName;
 use Database\Factories\UserFactory;
 use Illuminate\Database\Eloquent\Casts\Attribute;
@@ -17,7 +18,7 @@ use Laravel\Sanctum\HasApiTokens;
 class User extends Authenticatable
 {
     /** @use HasFactory<UserFactory> */
-    use HasApiTokens, HasFactory, Notifiable;
+    use HasApiTokens, HasFactory, HasPublicAddress, Notifiable;
 
     public const AUTH_PROVIDER_PASSWORD = 'password';
 
@@ -495,5 +496,20 @@ class User extends Authenticatable
                 $query->where('name', $permissionName);
             })
             ->exists();
+    }
+
+    public static function publicSection(): string
+    {
+        return '/players';
+    }
+
+    public static function publicAddressColumn(): string
+    {
+        return 'public_id';
+    }
+
+    public function newPublicAddress(): string
+    {
+        return self::randomAddress('usr');
     }
 }

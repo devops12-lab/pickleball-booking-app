@@ -120,7 +120,7 @@ test('each match that takes the court sends its own notice', function (): void {
 
     expect($notice)
         ->title->toBe('Your next match is ready')
-        ->link->toBe("/open-play/{$this->session->id}/courts/{$this->court->id}/score")
+        ->link->toBe($this->session->courtScorePath($this->court))
         ->and($notice->body)->toContain('Match 005', $this->court->name, 'Friday Dinks', 'open play', ' vs ');
 });
 
@@ -282,7 +282,7 @@ test('the umpire page lists the current, upcoming and finished matches', functio
         ->assertJsonPath('data.active.0.event_name', 'Friday Dinks')
         ->assertJsonPath('data.active.0.current.label', 'Match 002')
         ->assertJsonPath('data.active.0.current.state', 'live')
-        ->assertJsonPath('data.active.0.current.scoring_url', "/matches/{$gameId}?session={$this->session->id}")
+        ->assertJsonPath('data.active.0.current.scoring_url', $this->session->matchPath(GameMatch::query()->findOrFail($gameId)))
         ->assertJsonPath('data.active.0.upcoming.0.label', 'Match 003')
         ->assertJsonPath('data.active.0.completed.0.label', 'Match 001')
         ->assertJsonPath('data.active.0.completed.0.state', 'final');

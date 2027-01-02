@@ -10,6 +10,7 @@ use App\Models\TournamentParticipant;
 use App\Models\User;
 use App\Support\Compat\CompetitionView;
 use App\Support\Compat\Contract;
+use App\Support\Compat\SessionListMemo;
 use App\Support\EventVisibility;
 use App\Support\PublicPlayer;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
@@ -23,9 +24,9 @@ final class EventCard
     /**
      * @return array<string, mixed>
      */
-    public static function session(OpenPlaySession $session, ?int $viewerId, EventFilters $filters): array
+    public static function session(OpenPlaySession $session, ?int $viewerId, EventFilters $filters, ?SessionListMemo $memo = null): array
     {
-        $card = Contract::openPlaySession($session, $viewerId);
+        $card = Contract::openPlaySession($session, $viewerId, $memo);
 
         return $card + [
             'groups' => $session->groups

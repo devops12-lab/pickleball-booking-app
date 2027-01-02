@@ -6,7 +6,7 @@ use App\Enums\CourtAllocationStatus;
 use App\Models\OpenPlayCourtAllocation;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
-use App\Models\OpenPlayTeamMember;
+use App\Services\OpenPlay\FixedPairs;
 use App\Services\OrganizerCourtBookings;
 use App\Support\Compat\Contract;
 
@@ -63,12 +63,10 @@ class StartChecks
             $add('eligibility', $unplaced === 1 ? "1 player has no group yet, so they won't be matched." : "{$unplaced} players have no group yet, so they won't be matched.");
         }
 
-        if ($session->team_mode === 'fixed_partners' && $perMatch === 4) {
-            $paired = OpenPlayTeamMember::query()->whereIn('open_play_participant_id', $seated->pluck('id'))->count();
-
-            if ($seated->count() > $paired) {
-                $add('format', $players($seated->count() - $paired).' without a partner. This session plays with fixed partners.');
-            }
+        if (($alone = FixedPairs::withoutPartner($session)->count()) > 0) {
+            $add('format', $alone === 1
+                ? '1 player needs a partner. They wait until you pair them.'
+                : "{$alone} players need a partner. They wait until you pair them.");
         }
 
         return $checks;

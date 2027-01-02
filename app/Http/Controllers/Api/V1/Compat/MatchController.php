@@ -523,7 +523,7 @@ class MatchController extends Controller
                 'result_disputed',
                 'A result was disputed',
                 "{$user->name} disputed it: \"{$reason}\" It doesn't count until it's settled.",
-                "/matches/{$match->id}",
+                $match->publicPath(),
             );
         }
 
@@ -631,7 +631,7 @@ class MatchController extends Controller
         MatchEngine::settleDue();
         /** @var User $user */
         $user = $request->user();
-        $playerId = $player === 'me' ? (int) $user->id : (int) $player;
+        $playerId = $player === 'me' ? (int) $user->id : (int) User::findByAddress($player)?->id;
         $stats = MatchEngine::stats($playerId, (int) $user->id);
 
         if ($stats === null) {

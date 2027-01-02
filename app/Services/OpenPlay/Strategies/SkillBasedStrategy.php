@@ -5,6 +5,7 @@ namespace App\Services\OpenPlay\Strategies;
 use App\Models\OpenPlayGroup;
 use App\Models\OpenPlayParticipant;
 use App\Models\OpenPlaySession;
+use App\Services\OpenPlay\FixedPairs;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Collection;
 
@@ -38,7 +39,7 @@ class SkillBasedStrategy extends FairQueueStrategy
         (new EloquentCollection($rankedQueue->all()))->loadMissing('user.playerProfile');
 
         // Group by skill level
-        $bands = $this->groupBySkillBand($rankedQueue);
+        $bands = $this->groupBySkillBand($rankedQueue, FixedPairs::applies($session) ? FixedPairs::inLine($session, $rankedQueue) : []);
 
         // Try to fill courts from each band, largest bands first
         $bands = $bands->sortByDesc(fn (Collection $group) => $group->count());
@@ -87,21 +88,30 @@ class SkillBasedStrategy extends FairQueueStrategy
     /**
      * Group participants into skill bands based on their profile skill level.
      *
+     * Fixed partners of two levels play in the stronger one's band.
+     *
      * @param  Collection<int, OpenPlayParticipant>  $participants
+     * @param  list<list<int>>  $pairs
      * @return Collection<string, Collection<int, OpenPlayParticipant>>
      */
-    private function groupBySkillBand(Collection $participants): Collection
+    private function groupBySkillBand(Collection $participants, array $pairs): Collection
     {
-        return $participants->groupBy(function (OpenPlayParticipant $p): string {
-            $level = $p->user?->playerProfile?->skill_level ?? 'unrated';
-
-            return match ($level) {
+        $bands = $participants->mapWithKeys(fn (OpenPlayParticipant $p): array => [
+            (int) $p->id => match ($p->user?->playerProfile?->skill_level) {
                 'beginner', 'novice' => 'beginner',
                 'intermediate' => 'intermediate',
                 'advanced' => 'advanced',
                 'pro' => 'pro',
                 default => 'unrated',
-            };
-        });
+            },
+        ])->all();
+        $order = ['unrated', ...array_keys(self::DEFAULT_BANDS)];
+
+        foreach ($pairs as [$one, $two]) {
+            $stronger = $order[max(array_search($bands[$one], $order, true), array_search($bands[$two], $order, true))];
+            $bands[$one] = $bands[$two] = $stronger;
+        }
+
+        return $participants->groupBy(fn (OpenPlayParticipant $p): string => $bands[(int) $p->id]);
     }
 }

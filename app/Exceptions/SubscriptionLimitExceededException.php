@@ -11,7 +11,11 @@ class SubscriptionLimitExceededException extends HttpException
         public readonly int $currentCount,
         public readonly ?int $limit
     ) {
-        $message = "Your subscription plan allows a maximum of {$limit} {$resourceType}(s). You currently have {$currentCount}.";
+        $message = match (true) {
+            $resourceType === 'staff' && ! $limit => 'Your plan doesn\'t include staff accounts right now. Choose or renew a plan first.',
+            $resourceType === 'staff' => "Your plan allows {$limit} staff accounts, and you have {$currentCount}. Change plan or remove someone first.",
+            default => "Your subscription plan allows a maximum of {$limit} {$resourceType}(s). You currently have {$currentCount}.",
+        };
 
         parent::__construct(403, $message);
     }

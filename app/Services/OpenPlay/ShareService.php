@@ -57,8 +57,8 @@ class ShareService
             'access' => EventVisibility::access($session),
             // The session's own page, where people join.
             'page_url' => match (EventVisibility::access($session)) {
-                'public' => $this->playerUrl("/sessions/{$session->id}"),
-                'unlisted' => $this->playerUrl("/sessions/{$session->id}?token={$session->share_token}"),
+                'public' => $this->playerUrl($session->publicPath()),
+                'unlisted' => $this->playerUrl("{$session->publicPath()}?token={$session->share_token}"),
                 default => null,
             },
             'slug' => $session->slug,

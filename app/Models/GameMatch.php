@@ -2,6 +2,7 @@
 
 namespace App\Models;
 
+use App\Models\Traits\HasPublicAddress;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -15,7 +16,7 @@ use Illuminate\Database\Eloquent\Relations\HasOne;
  */
 class GameMatch extends Model
 {
-    use HasFactory;
+    use HasFactory, HasPublicAddress;
 
     protected $table = 'matches';
 
@@ -137,5 +138,20 @@ class GameMatch extends Model
     public function resolver(): BelongsTo
     {
         return $this->belongsTo(User::class, 'resolution_by');
+    }
+
+    public static function publicSection(): string
+    {
+        return '/matches';
+    }
+
+    public static function publicAddressColumn(): string
+    {
+        return 'public_id';
+    }
+
+    public function newPublicAddress(): string
+    {
+        return self::randomAddress('mtc');
     }
 }

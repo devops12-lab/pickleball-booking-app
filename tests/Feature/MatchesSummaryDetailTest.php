@@ -52,7 +52,7 @@ test('an open play match says which session it came from', function (): void {
         ->json('data.0');
 
     expect($row['id'])->toBe((string) $match->id)
-        ->and($row['session'])->toBe(['id' => (string) $session->id, 'title' => $session->title])
+        ->and($row['session'])->toBe(['id' => (string) $session->id, 'public_path' => $session->publicPath(), 'title' => $session->title])
         ->and($row['tournament'])->toBeNull();
 });
 

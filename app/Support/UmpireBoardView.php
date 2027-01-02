@@ -91,7 +91,7 @@ class UmpireBoardView
             'event_id' => (string) $event->id,
             'event_name' => (string) ($isTournament ? $event->name : $event->title),
             'event_status' => $isTournament ? CompetitionView::status($event->status) : $event->status->value,
-            'event_link' => $isTournament ? "/tournaments/{$event->slug}" : "/sessions/{$event->id}",
+            'event_link' => $isTournament ? "/tournaments/{$event->slug}" : $event->publicPath(),
             'starts_at' => $event->starts_at?->toIso8601String(),
             'ends_at' => $event->ends_at?->toIso8601String(),
             'timezone' => $assignment->court?->tenant?->venueProfile?->timezone ?: 'Asia/Manila',
@@ -111,6 +111,7 @@ class UmpireBoardView
     private function sessionMatches(UmpireAssignment $assignment, OpenPlaySession $session): array
     {
         $onCourt = OpenPlayMatch::query()
+            ->with('gameMatch')
             ->where('open_play_session_id', $session->id)
             ->where('court_id', $assignment->court_id)
             ->withExists(['submissions as has_pending_review' => fn ($query) => $query
@@ -175,7 +176,7 @@ class UmpireBoardView
             'teams' => UmpireMatchLabel::teams($match),
             'score' => $match->score,
             'state' => $state,
-            'scoring_url' => $match->match_id === null ? null : "/matches/{$match->match_id}?session={$session->id}",
+            'scoring_url' => $match->gameMatch === null ? null : $session->matchPath($match->gameMatch),
         ];
     }
 
@@ -232,7 +233,7 @@ class UmpireBoardView
                 'in_progress' => 'live',
                 default => $isNext ? 'ready' : 'waiting',
             },
-            'scoring_url' => $slot->match_id === null ? null : "/matches/{$slot->match_id}",
+            'scoring_url' => $slot->game?->publicPath(),
         ];
     }
 

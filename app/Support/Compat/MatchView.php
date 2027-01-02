@@ -48,6 +48,7 @@ class MatchView
 
             $teams[(int) $player->side][] = [
                 'id' => (string) $player->user_id,
+                'public_path' => $player->user->publicPath(),
                 'name' => (string) $player->user->name,
             ] + Contract::avatarFields($player->user);
         }
@@ -59,6 +60,7 @@ class MatchView
 
         return [
             'id' => (string) $match->id,
+            'public_path' => $match->publicPath(),
             'match_type' => $match->match_type === 'singles' ? 'singles' : 'doubles',
             'category' => in_array($match->category, ['casual', 'competitive', 'tournament'], true)
                 ? $match->category
@@ -79,6 +81,7 @@ class MatchView
             ],
             'session' => $match->session === null ? null : [
                 'id' => (string) $match->session->id,
+                'public_path' => $match->session->publicPath(),
                 'title' => (string) $match->session->title,
             ],
             'tournament' => $match->tournament === null ? null : [

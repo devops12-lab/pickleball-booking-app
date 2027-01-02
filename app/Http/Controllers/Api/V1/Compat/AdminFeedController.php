@@ -151,7 +151,7 @@ class AdminFeedController extends Controller
         }
 
         if ($isHiding) {
-            $this->tellAuthor((int) $row->user_id, 'post', $input['reason'], '/feed/'.$row->id);
+            $this->tellAuthor((int) $row->user_id, 'post', $input['reason'], $row->publicPath());
         }
 
         return $this->successResponse(data: $this->subject('post', (int) $row->id, $row->refresh()), message: $isHiding ? 'Post hidden.' : 'Post restored.');
@@ -192,7 +192,7 @@ class AdminFeedController extends Controller
         }
 
         if ($isHiding) {
-            $this->tellAuthor((int) $row->user_id, 'comment', $input['reason'], '/feed/'.$row->feed_post_id);
+            $this->tellAuthor((int) $row->user_id, 'comment', $input['reason'], FeedPost::publicPathFor($row->feed_post_id));
         }
 
         return $this->successResponse(data: $this->subject('comment', (int) $row->id, $row->refresh()), message: $isHiding ? 'Comment hidden.' : 'Comment restored.');

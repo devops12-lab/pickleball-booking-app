@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\V1\Compat\Concerns\AuthorizesPlatformAdmin;
 use App\Http\Controllers\Controller;
 use App\Http\Traits\ApiResponse;
 use App\Models\GameMatch;
+use App\Models\User;
 use App\Support\Compat\AdminView;
 use App\Support\Compat\MatchEngine;
 use App\Support\Compat\MatchView;
@@ -76,7 +77,7 @@ class CompetitionAdminController extends Controller
             return $this->validationError($errors);
         }
 
-        /** @var \App\Models\User $admin */
+        /** @var User $admin */
         $admin = $request->user();
         $match->resolution_decision = $decision;
         $match->resolution_note = $note;
@@ -108,7 +109,7 @@ class CompetitionAdminController extends Controller
                 'dispute_settled',
                 $decision === 'keep' ? 'Disputed result kept' : 'Disputed match voided',
                 "CourtFlex looked at the dispute: {$note}",
-                "/matches/{$match->id}",
+                $match->publicPath(),
             );
         }
 
@@ -152,7 +153,7 @@ class CompetitionAdminController extends Controller
             ]);
         }
 
-        /** @var \App\Models\User $admin */
+        /** @var User $admin */
         $admin = $request->user();
         $undone = MatchEngine::reverse($match, (int) $admin->id, $reason);
         $name = $this->matchName($match);

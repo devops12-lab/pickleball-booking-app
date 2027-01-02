@@ -473,7 +473,7 @@ class BookingController extends Controller
                     'receipt_approved',
                     'Your booking is confirmed',
                     "{$club->name} checked your {$wallet} receipt. See you on court.",
-                    "/bookings/{$booking->id}",
+                    $booking->publicPath(),
                 );
             } else {
                 NotificationService::send(
@@ -482,7 +482,7 @@ class BookingController extends Controller
                     'receipt_rejected',
                     'Send another receipt',
                     "{$club->name} couldn't accept your receipt: {$rejection} The court is held for 30 more minutes.",
-                    "/bookings/{$booking->id}",
+                    $booking->publicPath(),
                 );
             }
         }

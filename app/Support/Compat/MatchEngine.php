@@ -195,7 +195,7 @@ class MatchEngine
                     'result_to_confirm',
                     'Confirm your result',
                     "{$name} submitted {$score}. Confirm it, or dispute it if it's wrong. It's official in 48 hours otherwise.",
-                    "/matches/{$match->id}",
+                    $match->publicPath(),
                 );
             }
         }
@@ -440,7 +440,7 @@ class MatchEngine
                 'result_official',
                 $won ? "You won: it's official" : 'Result is official',
                 trim($body),
-                "/matches/{$match->id}",
+                $match->publicPath(),
             );
         }
     }
@@ -603,6 +603,7 @@ class MatchEngine
             return [
                 'player' => [
                     'id' => (string) $userId,
+                    'public_path' => $user->publicPath(),
                     'name' => (string) ($profile?->display_name ?: $user->name),
                     'home_city' => $chain === null ? null : $chain['city']->name,
                     'skill' => '',
@@ -711,6 +712,7 @@ class MatchEngine
         return [
             'player' => [
                 'id' => (string) $userId,
+                'public_path' => $user->publicPath(),
                 'name' => (string) ($profile?->display_name ?: $user->name),
                 'home_city' => $chain === null ? null : $chain['city']->name,
                 'skill' => (string) ($profile?->skill_level ?: 'intermediate'),

@@ -71,7 +71,7 @@ describe('drafts, schedules and expiry', function (): void {
         $notice = AppNotification::query()->where('user_id', $this->player->id)->sole();
         expect($notice->title)->toBe('You were mentioned in a CourtFlex post')
             ->and($notice->body)->toBe('CourtFlex Official tagged you in "Summer league".')
-            ->and($notice->link)->toBe("/feed/{$id}");
+            ->and($notice->link)->toBe(FeedPost::query()->findOrFail($id)->publicPath());
     });
 
     test('a scheduled post goes live at its time and tells its tags then', function (): void {
@@ -164,7 +164,7 @@ describe('tagging', function (): void {
         expect($people->pluck('name')->sort()->values()->all())->toBe(['Pia Organizer', 'Pia Owner', 'Pia Santos'])
             ->and($people->firstWhere('name', 'Pia Owner'))->toMatchArray(['role' => 'owner', 'affiliation' => 'Riverside Courts'])
             ->and($people->firstWhere('name', 'Pia Organizer')['role'])->toBe('organizer')
-            ->and($people->firstWhere('name', 'Pia Santos')['link'])->toBe("/players/{$this->player->id}")
+            ->and($people->firstWhere('name', 'Pia Santos')['link'])->toBe($this->player->publicPath())
             ->and(array_keys($people->first()))->not->toContain('email')
             ->and(array_keys($people->first()))->not->toContain('phone');
 

@@ -533,29 +533,7 @@ class FeedController extends Controller
 
     private function findReadable(string $id, ?User $viewer): ?FeedPost
     {
-        if (! ctype_digit($id)) {
-            return null;
-        }
-
-        // Live advertisements are readable by everyone, even if created by an account later changed.
-        $adPost = FeedPost::query()
-            ->with(FeedView::WITH)
-            ->whereHas('advertisement', fn (Builder $q): Builder => $q->showing())
-            ->find($id);
-
-        if ($adPost !== null) {
-            return $adPost;
-        }
-
-        $post = FeedAccess::visibleTo(FeedPost::query()->with(FeedView::WITH), $viewer)->find($id);
-
-        if ($post !== null || $viewer === null) {
-            return $post;
-        }
-
-        $hidden = FeedPost::query()->with(FeedView::WITH)->find($id);
-
-        return $hidden !== null && FeedAccess::canManage($hidden, $viewer) ? $hidden : null;
+        return FeedAccess::readable($id, $viewer);
     }
 
     private function findOwnComment(string $id, User $user): ?FeedComment

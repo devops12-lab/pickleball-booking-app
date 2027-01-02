@@ -20,7 +20,7 @@ final class PublicPlayer
 
     /**
      * @param  bool  $isTrusted  The viewer runs the event or is this player.
-     * @return array{id: string, name: string, avatar_url: string|null, avatar_style: string|null, avatar_frame: string|null, profile_open: bool}
+     * @return array{id: string, public_path: string|null, name: string, avatar_url: string|null, avatar_style: string|null, avatar_frame: string|null, profile_open: bool}
      */
     public static function card(?User $user, bool $isTrusted = false): array
     {
@@ -30,6 +30,7 @@ final class PublicPlayer
         if (! $isOpen && ! $isTrusted) {
             return [
                 'id' => $id,
+                'public_path' => null,
                 'name' => self::firstName($user),
                 'avatar_url' => null,
                 'avatar_style' => null,
@@ -40,6 +41,7 @@ final class PublicPlayer
 
         return [
             'id' => $id,
+            'public_path' => $isOpen ? $user->publicPath() : null,
             'name' => (string) ($user?->name ?? 'Player'),
             'avatar_url' => Contract::avatarUrl($user?->avatar),
             'avatar_style' => Contract::normalizeGender($user?->gender),
